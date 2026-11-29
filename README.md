@@ -24,7 +24,7 @@ Hinny runs inside your process on memory-mapped local files—no server to deplo
 
 Built for local RAG, AI agents, desktop apps, and CLI tools where search belongs in-process rather than behind a network call.
 
-> **Alpha (`0.3.0`)** — The API and file format are still evolving. The `hinny` packages on crates.io, PyPI, and npm are empty `0.0.1` placeholders; build from source below.
+> **Alpha (`0.4.0`)** — Available on crates.io (`cargo add hinny`), PyPI (`pip install hinny`), and npm (`npm install hinny`), or built from source below. APIs and file formats may still evolve before 1.0.
 
 ## Why Hinny
 
@@ -199,9 +199,17 @@ char *hits = hinny_query(docs, "{\"text\": \"apartment lease\", "
 | **Mutations & MVCC** | Atomic batches, `patch`/`patch_where`, conditional writes (`upsert_if`, `patch_if`, `delete_if`), `delete_where`, point-in-time `snapshot()`, millisecond `fork()` |
 | **Server & extras** | Optional HTTP server ([`hinny-server`](crates/hinny-server)) with read replicas ([`hinny-replica`](crates/hinny-replica)); macOS file-name index ([`hinny-names`](crates/hinny-names)) |
 
-## Building from source
+## Install
 
-Requires **Rust 1.89+**:
+| Interface | Install | Docs |
+| :--- | :--- | :--- |
+| **Rust** | `cargo add hinny` | [`crates/hinny`](crates/hinny) |
+| **Python** (3.11+) | `pip install hinny` (prebuilt macOS & Linux wheels, zero-copy NumPy, releases GIL) | [`bindings/python`](bindings/python) |
+| **Node.js** (18+) | `npm install hinny` (prebuilt macOS & Linux N-API addons, TypeScript types included) | [`bindings/node`](bindings/node) |
+| **C** | `cargo build --profile c -p hinny-c` (`hinny.h` for Swift/Kotlin/C FFI) | [`crates/hinny-c`](crates/hinny-c) |
+| **HTTP** | `cargo install hinny-server` or `cargo run --profile server -p hinny-server -- --dir data` | [`crates/hinny-server`](crates/hinny-server) |
+
+To build from source (requires **Rust 1.89+**):
 
 ```bash
 git clone https://github.com/janekwunderlich/hinny.git
@@ -209,17 +217,9 @@ cd hinny
 cargo build --release
 ```
 
-| Interface | How to use from source | Docs |
-| :--- | :--- | :--- |
-| **Rust** | `hinny = { git = "https://github.com/janekwunderlich/hinny", tag = "v0.3.0" }` | [`crates/hinny`](crates/hinny) |
-| **Python** (3.11+) | `pip install ./bindings/python` (zero-copy NumPy, releases GIL) | [`bindings/python`](bindings/python) |
-| **Node.js** | `cd bindings/node && npm ci && npm run build` (TypeScript types included) | [`bindings/node`](bindings/node) |
-| **C** | `cargo build --release -p hinny-c` (`hinny.h` for Swift/Kotlin/C FFI) | [`crates/hinny-c`](crates/hinny-c) |
-| **HTTP** | `cargo run --profile server -p hinny-server -- --dir data` | [`crates/hinny-server`](crates/hinny-server) |
-
 ## Not yet
 
-Not yet implemented: multiple vectors per document, phrase matching, regex filters, and native boolean, datetime, or number-array attribute types. See [DESIGN.md](DESIGN.md) for architecture details, durability guarantees, and roadmap notes.
+Not yet implemented: phrase matching, ColBERT-style late interaction (scoring variable numbers of vectors per document), regex filters, and native boolean, datetime, or number-array attribute types. See [DESIGN.md](DESIGN.md) for architecture details, durability guarantees, and roadmap notes.
 
 ## License
 

@@ -44,17 +44,18 @@ cd /tmp && /tmp/hinny-check/bin/python -m unittest discover -s "$OLDPWD/tests"
 
 `.github/workflows/python-wheels.yml` builds the four wheels and the sdist, tests the macOS arm64
 and Linux x86_64 wheels on Python 3.11 and the newest release, builds and tests the sdist on
-Linux, and keeps everything as one `dist` artifact. It runs
-when a `py-v*` tag is pushed, or by hand: `gh workflow run python-wheels.yml`.
+Linux, keeps everything as one `dist` artifact, and publishes to PyPI via Trusted Publishing on
+`v*` or `py-v*` tags. It can also be triggered by hand without publishing:
+`gh workflow run python-wheels.yml`.
 
-## Publishing (when it's time)
+## Publishing
 
-1. Bump `version` in `bindings/python/Cargo.toml`, commit, tag `py-v<version>`, push the tag.
-2. Download the `dist` artifact from the workflow run.
-3. Upload to TestPyPI first, install from there in a clean environment, then upload to PyPI:
-   `twine upload dist/*` (or `uv publish`). Better: set up PyPI
-   [trusted publishing](https://docs.pypi.org/trusted-publishers/) for this repository and add a
-   `publish` job to the workflow, so no token is ever stored.
+1. Configure PyPI [Trusted Publishing](https://docs.pypi.org/trusted-publishers/) for the `hinny`
+   project pointing at `.github/workflows/python-wheels.yml` and GitHub environment `pypi`.
+2. Bump `version` in `bindings/python/Cargo.toml`, commit, tag `v<version>` (or `py-v<version>`),
+   and push the tag.
+3. For manual uploads (e.g., to TestPyPI first), download the `dist` artifact from a
+   `workflow_dispatch` run and run `uv publish dist/*` (or `twine upload dist/*`).
 
 ## Not yet
 

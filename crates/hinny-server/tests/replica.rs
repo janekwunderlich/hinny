@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -47,6 +47,8 @@ struct Taps {
     gone: AtomicUsize,
     /// File requests from this many on fail with a 500 (0: none do).
     fail_from: AtomicUsize,
+    /// Return an internally consistent listing with a manifest from an unsupported version.
+    incompatible: AtomicBool,
     /// A namespace to optimize just before the next file request: its listed files are merged
     /// away under the replica copying them.
     merge_first: Mutex<Option<String>>,
@@ -112,7 +114,17 @@ impl Primary {
             let (taps, server) = (tapped.clone(), merging.clone());
             async move {
                 if !request.uri().path().contains("/replica/files/") {
-                    return next.run(request).await;
+                    let listing = request.uri().path().ends_with("/replica");
+                    let response = next.run(request).await;
+                    if listing && response.status().is_success() && taps.incompatible.load(Ordering::SeqCst) {
+                        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                        let mut listing: Value = serde_json::from_slice(&body).unwrap();
+                        let manifest = "fugudb-index 99\n";
+                        listing["manifest"] = json!(manifest);
+                        listing["state"] = json!(hinny_replica::state(listing["schema"].as_str().unwrap(), manifest.as_bytes()));
+                        return axum::Json(listing).into_response();
+                    }
+                    return response;
                 }
                 let n = taps.files.fetch_add(1, Ordering::SeqCst) + 1;
                 let from = taps.fail_from.load(Ordering::SeqCst);
@@ -148,7 +160,7 @@ fn schema() -> Schema {
 
 fn doc(key: u64, word: &str) -> Document {
     let angle = key as f32 * 0.1;
-    Document::new(key).text("body", format!("{word} number {key}")).int("n", key as i64).tags("labels", [word, if key % 2 == 0 { "even" } else { "odd" }]).vector(vec![angle.cos(), angle.sin()])
+    Document::new(key).text("body", format!("{word} number {key}")).int("n", key as i64).tags("labels", [word, if key.is_multiple_of(2) { "even" } else { "odd" }]).vector(vec![angle.cos(), angle.sin()])
 }
 
 /// Everything a namespace holds, as its answers: every document's attributes and text by key,
@@ -436,6 +448,7 @@ fn an_interrupted_sync_leaves_the_state_before_it() {
     }
     ns.optimize().unwrap();
     ns.upsert_many((900..910).map(|k| doc(k, "third"))).unwrap();
+    let have = copied_files(&local.0.join("docs"));
     primary.taps.fail_from.store(primary.files_asked() + 2, Ordering::SeqCst);
     let e = replica.sync("docs").unwrap_err();
     assert!(e.to_string().contains("made to fail"), "{e}");
@@ -454,14 +467,55 @@ fn an_interrupted_sync_leaves_the_state_before_it() {
 
     // Once the primary answers again, both catch up, fetching only what they lack.
     primary.taps.fail_from.store(0, Ordering::SeqCst);
-    let have = copied_files(&local.0.join("docs"));
     let asked = primary.files_asked();
     let changed = replica.sync_all().unwrap();
     assert_eq!(changed, ["docs", "fresh"]);
     let missing = listed_files(&ns).difference(&have).count() + listed_files(&fresh).len();
-    assert_eq!(primary.files_asked() - asked, missing);
+    assert_eq!(primary.files_asked() - asked, missing - 1, "one completed download was reused from staging");
     assert_eq!(state(&replica.namespace("docs").unwrap()), state(&ns));
     assert_eq!(state(&replica.namespace("fresh").unwrap()), state(&fresh));
+}
+
+#[test]
+fn an_incompatible_generation_preserves_the_previous_copy() {
+    for recreate in [false, true] {
+        let primary = Primary::new(if recreate { "incompatible-replacement" } else { "incompatible-update" });
+        let local = Dir::new(if recreate { "incompatible-replacement-replica" } else { "incompatible-update-replica" });
+        let replica = Replica::new(&primary.url(), Some(TOKEN), &local.0).unwrap();
+        let ns = primary.server.create("docs", schema()).unwrap();
+        ns.upsert(doc(1, "first")).unwrap();
+        assert!(replica.sync("docs").unwrap());
+        let held = replica.namespace("docs").unwrap();
+        let dir = held.dir();
+        let metadata = |file: &str| std::fs::read(dir.join(file)).unwrap();
+        let (schema_before, manifest_before, files_before) = (metadata("schema"), metadata("manifest"), copied_files(&dir));
+        let ns = if recreate {
+            drop(ns);
+            primary.server.delete("docs").unwrap();
+            primary.server.create("docs", schema().vector_named("image", 2)).unwrap()
+        } else {
+            ns
+        };
+        ns.upsert(doc(2, "second")).unwrap();
+        ns.optimize().unwrap();
+        primary.taps.incompatible.store(true, Ordering::SeqCst);
+        let error = replica.sync("docs").unwrap_err();
+        assert!(error.to_string().contains("validating replica generation"), "{error}");
+        assert_eq!((metadata("schema"), metadata("manifest"), copied_files(&dir)), (schema_before, manifest_before, files_before));
+        assert!(Arc::ptr_eq(&replica.namespace("docs").unwrap(), &held));
+        let db = hinny::Database::open(&local.0).unwrap();
+        let fresh = db.open_read_only("docs").unwrap();
+        for copy in [&*held, &fresh] {
+            assert!(copy.document(1).is_some());
+            assert!(copy.document(2).is_none());
+        }
+        primary.taps.incompatible.store(false, Ordering::SeqCst);
+        assert!(replica.sync("docs").unwrap());
+        let copy = replica.namespace("docs").unwrap();
+        assert_eq!(state(&copy), state(&ns));
+        assert_eq!(Arc::ptr_eq(&copy, &held), !recreate);
+        assert!(!replica.sync("docs").unwrap());
+    }
 }
 
 #[test]
@@ -600,4 +654,75 @@ fn a_replica_server_answers_reads_and_refuses_writes() {
         std::thread::sleep(Duration::from_millis(20));
         waited += Duration::from_millis(20);
     }
+}
+
+/// A document of a namespace with named vector fields: the default vector (cosine) as `doc` has
+/// it, a "title" compared by dot product (of lengths 1 to 5) and an "image" by Euclidean distance
+/// (every third document has none).
+fn named_doc(key: u64) -> Document {
+    let angle = key as f32 * 0.1;
+    let by = 1.0 + (key % 5) as f32;
+    let d = doc(key, "first").vector_named("title", vec![by * angle.sin(), by * angle.cos()]);
+    if key.is_multiple_of(3) { d } else { d.vector_named("image", vec![angle.cos(), (key % 7) as f32, angle.sin()]) }
+}
+
+/// Named vector fields of three metrics, from segments (each field's vectors in the segment's
+/// extension directory) and from what was still in memory: the replica has each document's
+/// vectors, and its server answers the queries of one field, of several weighted, and hybrid,
+/// with each field's scores, as the primary's does.
+#[test]
+fn a_replica_serves_named_vector_fields_as_the_primary_does() {
+    let primary = Primary::new("named");
+    let schema = Schema::new().text("body", 1.0).int("n").tags("labels").vector(2).vector_named_with("title", 2, Metric::Dot).vector_named_with("image", 3, Metric::Euclidean);
+    let ns = primary.server.create("docs", schema).unwrap();
+    ns.upsert_many((0..200).map(named_doc)).unwrap();
+    ns.flush().unwrap();
+    ns.upsert_many((200..240).map(named_doc)).unwrap();
+    assert!(ns.patch(7, &Patch::new().remove("image").vector_named("title", vec![9.0, 0.0])).unwrap());
+
+    let local = Dir::new("named-replica");
+    let server = Server::replica_of(&local.0, &primary.url(), Some(TOKEN)).unwrap();
+    assert_eq!(server.replica().unwrap().sync_all().unwrap(), ["docs"]);
+    let copy = server.namespace("docs").unwrap();
+    assert_eq!(copy.schema().vectors, ns.schema().vectors);
+    for key in [0, 7, 100, 230] {
+        assert_eq!(copy.document(key), ns.document(key), "document {key}");
+    }
+    let doc7 = copy.document(7).unwrap();
+    assert_eq!((doc7.vector_named("title"), doc7.vector_named("image")), (Some(&[9.0f32, 0.0][..]), None));
+
+    let running = Running::new(hinny_server::router(server.clone(), &Options::default()));
+    let (here, there) = (running.address, primary.running.address);
+    let both = |method: &str, path: &str, body: Value| {
+        let mine = send_json(here, method, path, None, Some(&body));
+        let theirs = send_json(there, method, path, Some(TOKEN), Some(&body));
+        assert_eq!(mine.0, 200, "{method} {path}: {}", mine.1);
+        assert_eq!(mine, theirs, "{method} {path} {body}");
+        mine.1
+    };
+    let described = send_json(here, "GET", "/v1/namespaces/docs", None, None).1;
+    assert_eq!(described["schema"]["vectors"], json!([{"name": "title", "dimensions": 2, "metric": "dot"}, {"name": "image", "dimensions": 3, "metric": "euclidean"}]));
+    let full = both("GET", "/v1/namespaces/docs/documents/7?full=true", Value::Null);
+    assert_eq!(full["vectors"], json!({"title": [9.0, 0.0]}));
+    both("GET", "/v1/namespaces/docs/documents/230?full=true", Value::Null);
+
+    let title = both("POST", "/v1/namespaces/docs/query", json!({"vectors": {"title": [1.0, 0.0]}, "limit": 20}));
+    assert_eq!(title["hits"][0]["key"], 7, "the patched title is the longest: {title}");
+    assert_eq!(title["hits"][0]["vector_scores"], json!({"title": 9.0}));
+    both("POST", "/v1/namespaces/docs/query", json!({"vectors": {"image": [1.0, 3.0, 0.0]}, "limit": 20}));
+    let weighted = json!({"vector": [1.0, 0.0], "vectors": {"title": [0.0, 1.0], "image": [0.0, 1.0, 1.0]}, "vector_weights": {"": 0.5, "title": 2, "image": 1}, "limit": 20});
+    let hits = both("POST", "/v1/namespaces/docs/query", weighted.clone());
+    assert!(hits["hits"].as_array().unwrap().iter().any(|h| h["vector_scores"].as_object().is_some_and(|s| s.len() == 3)), "{hits}");
+    let explained = both("POST", "/v1/namespaces/docs/explain", weighted);
+    assert_eq!(explained["fusion"]["vectors"].as_object().unwrap().keys().collect::<Vec<_>>(), ["", "image", "title"]);
+    both("POST", "/v1/namespaces/docs/explain", json!({"text": "first number", "vectors": {"title": [0.3, 2.0]}, "fusion": "rrf", "filter": {"eq": ["labels", "even"]}, "limit": 10}));
+    let stats = send_json(here, "GET", "/v1/namespaces/docs", None, None).1["stats"]["vector_fields"].clone();
+    assert_eq!(stats.as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(), ["", "title", "image"]);
+
+    // A named vector removed on the primary is gone here after the next sync.
+    assert!(ns.patch(230, &Patch::new().remove("title")).unwrap());
+    assert_eq!(server.replica().unwrap().sync_all().unwrap(), ["docs"]);
+    let full = both("GET", "/v1/namespaces/docs/documents/230?full=true", Value::Null);
+    assert!(full["vectors"].get("title").is_none() && full["vectors"].get("image").is_some(), "{full}");
+    both("POST", "/v1/namespaces/docs/query", json!({"vectors": {"title": [1.0, 0.0]}, "limit": 50}));
 }

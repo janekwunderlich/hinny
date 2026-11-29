@@ -13,7 +13,7 @@ fn dir(name: &str) -> std::path::PathBuf {
 }
 
 fn doc(key: u64) -> Doc {
-    Doc { key, version: 1, passages: vec![vec![format!("item number{key} common")]], attrs: vec![], vector: None }
+    Doc { key, version: 1, passages: vec![vec![format!("item number{key} common")]], attrs: vec![], vectors: Vec::new() }
 }
 
 #[test]

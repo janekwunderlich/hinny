@@ -4,7 +4,7 @@
 //! attributes with filters, in your process, live as you write.
 //!
 //! - **Namespaces** of **documents** with a [`Schema`]: text fields, integer, float and string
-//!   attributes, and a vector.
+//!   attributes, and vectors (a default one, named ones, or both: [`Schema::vector_named`]).
 //! - **One query builder** ([`Namespace::query`]) for text, vectors, or both: hybrid queries fuse
 //!   BM25 and vector scores (a convex combination, or rank fusion), with the same filter applied
 //!   inside both searches. Vectors are compared by cosine, or by Euclidean distance or dot
@@ -20,8 +20,8 @@
 //!
 //! let db = Database::open("data")?;
 //! let docs = db.namespace("docs", Schema::new().text("title", 2.0).text("body", 1.0).int("year").vector(384))?;
-//! docs.upsert(Document::new(1).text("title", "Lease").text("body", "The apartment lease").int("year", 2025).vector(vec![0.0; 384]))?;
-//! let hits = docs.query().text("apartment lease").vector(vec![0.0; 384]).filter(attr("year").gte(2025)).limit(10).run()?;
+//! docs.upsert(Document::new(1).text("title", "Lease").text("body", "The apartment lease").int("year", 2025).vector(vec![0.1; 384]))?;
+//! let hits = docs.query().text("apartment lease").vector(vec![0.1; 384]).filter(attr("year").gte(2025)).limit(10).run()?;
 //! # Ok::<(), std::io::Error>(())
 //! ```
 //!
@@ -57,7 +57,7 @@ pub const B: f32 = 0.75;
 pub use hinny_names as names;
 
 pub use analysis::{Analyzer, Language};
-pub use api::{Attr, Change, Database, Document, Files, Fusion, FusionStats, Hit, Namespace, Number, Patch, Query, Retrieved, Schema, Snapshot, attr, valid_name};
+pub use api::{Attr, Change, Database, Document, Files, Fusion, FusionStats, Hit, Namespace, Number, Patch, Query, Retrieved, Schema, Snapshot, StoredDocument, VectorField, VectorFieldStats, attr, key, valid_name};
 pub use attrs::{Filter, Kind, Value};
 pub use snippet::Snippet;
 pub use stop::Cancel;

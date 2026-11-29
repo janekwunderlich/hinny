@@ -24,12 +24,12 @@ hinny_free_string(years);
 ## Building
 
 ```bash
-cargo build --release -p hinny-c
-# target/release/libhinny_c.a   static library (for embedding into native apps)
-# target/release/libhinny_c.so  shared library (.dylib on macOS)
+cargo build --profile c -p hinny-c
+# target/c/libhinny_c.a   static library (for embedding into native apps)
+# target/c/libhinny_c.so  shared library (.dylib on macOS)
 ```
 
-Link the static library with `-lpthread -ldl -lm` on Linux, or `-framework Accelerate` on macOS. Run `sh crates/hinny-c/tests/run-c.sh` to build and execute the C smoke test.
+Build with `--profile c` (defined in the workspace `Cargo.toml`) so any unexpected Rust panic unwinds into `*error` rather than aborting the host process. Link the static library with `-lpthread -ldl -lm` on Linux, or `-framework Accelerate` on macOS. Run `sh crates/hinny-c/tests/run-c.sh` to build and execute the C smoke test.
 
 ## Status
 

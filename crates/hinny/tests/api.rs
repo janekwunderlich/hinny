@@ -658,6 +658,11 @@ fn a_last_word_being_typed() {
         assert_eq!(keys(ns.query().text("ta return").typing(32).all_words()), Vec::<u64>::new(), "{when}");
         // The complete word is found too, and ranks first when it is what was typed.
         assert_eq!(ns.query().text("return").typing(32).limit(1).run().unwrap()[0].key, 1, "{when}");
+        // Snippets highlight the prefix-expanded completion too.
+        let hits = ns.query().text("tax ret").typing(32).all_words().run().unwrap();
+        let (_, s) = hits.iter().find(|h| h.key == 1).unwrap().snippet.as_ref().unwrap();
+        let marked: Vec<&str> = s.highlights.iter().map(|r| &s.text[r.clone()]).collect();
+        assert_eq!(marked, ["tax", "return"], "{when}");
         ns.flush().unwrap();
     }
     drop(ns);
@@ -713,6 +718,367 @@ fn equal_scores_come_in_key_order() {
         assert_eq!(by_vector(), [2, 5, 7, 9, 4], "{when}");
         assert_eq!(by_text(), [2, 5, 7, 9], "{when}");
         ns.flush().unwrap();
+    }
+    drop(ns);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn schema_evolution_adds_stemmed_and_sparse_fields_and_merges() {
+    let (db, dir) = db("evolve-analyzers");
+    // 1. Start with one English text field, write and flush a segment.
+    {
+        let ns = db.namespace("docs", Schema::new().analyzer(hinny::Analyzer::english()).text("title", 2.0)).unwrap();
+        ns.upsert(Document::new(1).text("title", "Filing taxes")).unwrap();
+        ns.flush().unwrap();
+    }
+    // Changing the existing non-empty field's analyzer is still refused.
+    assert!(db.namespace("docs", Schema::new().text("title", 2.0).text_with("body", 1.0, hinny::Analyzer::english())).is_err());
+    // Appending a new stemmed text field and a sparse field succeeds, persists, and merges cleanly
+    // with the older 1-field segment.
+    {
+        let evolved = Schema::new()
+            .analyzer(hinny::Analyzer::english())
+            .text("title", 2.0)
+            .text("body", 1.0)
+            .sparse("terms");
+        let ns = db.namespace("docs", evolved).unwrap();
+        ns.upsert(Document::new(2).text("title", "Lease").text("body", "The runners were running").sparse("terms", &[("sprint", 1.5)])).unwrap();
+        ns.flush().unwrap();
+        ns.optimize().unwrap();
+        assert_eq!(ns.query().text("taxed").run().unwrap().iter().map(|h| h.key).collect::<Vec<_>>(), [1]);
+        assert_eq!(ns.query().text("run").run().unwrap().iter().map(|h| h.key).collect::<Vec<_>>(), [2]);
+        assert_eq!(ns.query().sparse("terms", [("sprint", 1.0)]).run().unwrap().iter().map(|h| h.key).collect::<Vec<_>>(), [2]);
+    }
+    // 2. A namespace that began with no text fields can also add a stemmed text field later.
+    {
+        let ns = db.namespace("vec", Schema::new().int("n").vector(2)).unwrap();
+        ns.upsert(Document::new(1).int("n", 1).vector(vec![1.0, 0.0])).unwrap();
+        ns.flush().unwrap();
+    }
+    {
+        let ns = db.namespace("vec", Schema::new().text_with("body", 1.0, hinny::Analyzer::english()).int("n").vector(2)).unwrap();
+        ns.upsert(Document::new(2).text("body", "Filing taxes").int("n", 2).vector(vec![0.0, 1.0])).unwrap();
+        ns.flush().unwrap();
+        ns.optimize().unwrap();
+        assert_eq!(ns.query().text("taxed").run().unwrap().iter().map(|h| h.key).collect::<Vec<_>>(), [2]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sparse_queries_respect_order_by() {
+    let (db, dir) = db("sparse-order");
+    let ns = db.namespace("docs", Schema::new().sparse("terms").int("year")).unwrap();
+    ns.upsert_many([
+        Document::new(1).sparse("terms", &[("lease", 3.0)]).int("year", 2022),
+        Document::new(2).sparse("terms", &[("lease", 1.0)]).int("year", 2026),
+        Document::new(3).sparse("terms", &[("lease", 2.0)]).int("year", 2024),
+    ])
+    .unwrap();
+    for when in ["memory", "segment"] {
+        let desc: Vec<u64> = ns.query().sparse("terms", [("lease", 1.0)]).order_by("year", true).run().unwrap().iter().map(|h| h.key).collect();
+        let asc: Vec<u64> = ns.query().sparse("terms", [("lease", 1.0)]).order_by("year", false).run().unwrap().iter().map(|h| h.key).collect();
+        assert_eq!(desc, [2, 3, 1], "{when}");
+        assert_eq!(asc, [1, 3, 2], "{when}");
+        ns.flush().unwrap();
+    }
+    drop(ns);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn patch_where_validates_patch_even_with_zero_matches() {
+    use hinny::Patch;
+    let (db, dir) = db("patch-validate");
+    let ns = db.namespace("docs", Schema::new().text("body", 1.0).sparse("terms").int("year").vector(2)).unwrap();
+    ns.upsert(Document::new(1).text("body", "hi").sparse("terms", &[("a", 1.0)]).int("year", 2025).vector(vec![1.0, 0.0])).unwrap();
+    let none = attr("year").eq(1999);
+    assert!(ns.patch_where(&none, &Patch::new().int("unknown", 1).sparse("terms", &[("a", 1.0)])).is_err());
+    assert!(ns.patch_where(&none, &Patch::new().string("year", "bad").sparse("terms", &[("a", 1.0)])).is_err());
+    assert!(ns.patch_where(&none, &Patch::new().int("year", 2026)).unwrap_err().to_string().contains("sparse"));
+    assert!(ns.patch_where(&none, &Patch::new().vector(vec![1.0]).sparse("terms", &[("a", 1.0)])).is_err());
+    assert_eq!(ns.patch_where(&none, &Patch::new().int("year", 2026).sparse("terms", &[("a", 1.0)])).unwrap(), 0);
+    // Non-finite vectors report a clear non-finite error, not a dimension mismatch.
+    let e = ns.upsert(Document::new(2).vector(vec![f32::NAN, 1.0])).unwrap_err().to_string();
+    assert!(e.contains("non-finite") || e.contains("NaN"), "{e}");
+    drop(ns);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cancel_stops_filter_only_and_memory_queries() {
+    let (db, dir) = db("cancel-paths");
+    let ns = db.namespace("docs", Schema::new().text("body", 1.0).int("n").vector(2)).unwrap();
+    ns.upsert_many((0..50u64).map(|k| Document::new(k).text("body", "hello world").int("n", k as i64).vector(vec![1.0, k as f32]))).unwrap();
+    let c = hinny::Cancel::new();
+    c.cancel();
+    assert_eq!(ns.query().filter(attr("n").gte(0)).order_by("n", true).cancel(&c).run().unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(ns.query().text("hello").cancel(&c).run().unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(ns.query().vector(vec![1.0, 0.0]).cancel(&c).run().unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    drop(ns);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pages_of_a_query_are_its_results_cut() {
+    let (db, dir) = db("offset");
+    let ns = db.namespace("docs", schema()).unwrap();
+    let words = ["lease", "apartment", "contract", "rent", "deposit", "keys"];
+    for key in 0..80u64 {
+        let w = |i: u64| words[((key * 7 + i * 3) % words.len() as u64) as usize];
+        // Some twins, so equal scores have to be cut in key order.
+        let body = if key % 5 == 0 { "lease rent lease".to_string() } else { format!("{} {} {}", w(0), w(1), w(2)) };
+        ns.upsert(Document::new(key).text("title", w(3)).text("body", &body).int("year", 2000 + (key % 9) as i64).vector(vec![(key % 10) as f32 / 10.0, 0.5, 1.0])).unwrap();
+        if key == 40 {
+            ns.flush().unwrap();
+        }
+    }
+    let keys = |q: hinny::Query, offset: usize, limit: usize| -> Vec<u64> { q.offset(offset).limit(limit).snippet(0).run().unwrap().iter().map(|h| h.key).collect() };
+    let queries: [fn(&hinny::Namespace) -> hinny::Query<'_>; 6] = [
+        |ns| ns.query().text("lease rent"),
+        |ns| ns.query().vector(vec![0.3, 0.5, 1.0]),
+        |ns| ns.query().text("lease rent").vector(vec![0.3, 0.5, 1.0]),
+        |ns| ns.query().text("lease rent").vector(vec![0.3, 0.5, 1.0]).candidates(40, 40),
+        |ns| ns.query().filter(attr("year").gte(2003)),
+        |ns| ns.query().filter(attr("year").gte(2003)).order_by("year", true),
+    ];
+    for (i, q) in queries.iter().enumerate() {
+        let q = || q(&ns);
+        let all = keys(q(), 0, 30);
+        assert_eq!(all.len(), 30, "query {i}");
+        let pages: Vec<u64> = (0..6).flat_map(|p| keys(q(), p * 5, 5)).collect();
+        assert_eq!(pages, all, "query {i}: six pages of five are the first thirty");
+        let every = keys(q(), 0, 1000);
+        assert_eq!(keys(q(), every.len() - 3, 10), every[every.len() - 3..], "query {i}: a page past the end is what's left");
+        assert!(keys(q(), 1000, 10).is_empty(), "query {i}");
+        assert!(keys(q(), 5, 0).is_empty(), "query {i}: a limit of 0 is nothing, whatever the offset");
+    }
+    // Scores don't move with the page: each hit scores what it does on the first page.
+    let first: Vec<(u64, f32)> = ns.query().text("lease").vector(vec![0.3, 0.5, 1.0]).limit(20).run().unwrap().iter().map(|h| (h.key, h.score)).collect();
+    let second: Vec<(u64, f32)> = ns.query().text("lease").vector(vec![0.3, 0.5, 1.0]).offset(10).limit(10).run().unwrap().iter().map(|h| (h.key, h.score)).collect();
+    assert_eq!(second, first[10..]);
+    // Text order_by reorders the best offset + limit, then cuts.
+    let ordered = |offset: usize, limit: usize| -> Vec<u64> { ns.query().text("lease rent").order_by("year", false).offset(offset).limit(limit).run().unwrap().iter().map(|h| h.key).collect() };
+    assert_eq!(ordered(4, 6), ordered(0, 10)[4..]);
+    // On a snapshot and with explain too.
+    let snap = ns.snapshot();
+    ns.upsert(Document::new(999).text("title", "lease").text("body", "lease rent lease rent").vector(vec![0.3, 0.5, 1.0])).unwrap();
+    let paged = keys(snap.query().text("lease rent"), 3, 4);
+    assert_eq!(paged, keys(snap.query().text("lease rent"), 0, 7)[3..]);
+    assert_eq!(keys(ns.query().text("lease rent"), 0, 1), [999]);
+    assert!(!keys(snap.query().text("lease rent"), 0, 100).contains(&999));
+    // Within the budgets, a page fuses the same candidates as the first; past them, more.
+    let (hits, stats) = ns.query().text("lease").vector(vec![0.3, 0.5, 1.0]).offset(5).limit(5).snippet(0).explain().unwrap();
+    assert_eq!(hits.iter().map(|h| h.key).collect::<Vec<_>>(), keys(ns.query().text("lease").vector(vec![0.3, 0.5, 1.0]), 5, 5));
+    assert_eq!(stats.unwrap().lexical.depth, hinny::api::TEXT_CANDIDATES);
+    let (hits, stats) = ns.query().text("lease").vector(vec![0.3, 0.5, 1.0]).offset(195).limit(10).explain().unwrap();
+    assert!(hits.is_empty(), "81 documents");
+    let stats = stats.unwrap();
+    assert_eq!((stats.lexical.depth, stats.vector.depth), (205, 205), "candidates grow to offset + limit");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn documents_come_back_whole() {
+    let (db, dir) = db("document");
+    let ns = db.namespace("docs", Schema::new().text("title", 2.0).text("body", 1.0).int("year").tags("labels").vector(2)).unwrap();
+    ns.upsert(Document::new(1).version(4).text("title", "Lease").text("body", "the flat").int("year", 2025).tags("labels", ["a"]).vector(vec![0.6, 0.8])).unwrap();
+    ns.upsert(Document::new(2).text("body", "no title, no vector").int("year", 2024)).unwrap();
+    let check = |doc: hinny::StoredDocument| {
+        assert_eq!((doc.key, doc.version), (1, 4));
+        assert_eq!(doc.attr("year"), Some(&Value::Int(2025)));
+        assert_eq!(doc.attr("labels"), Some(&Value::Tags(vec!["a".into()])));
+        assert_eq!((doc.text("title"), doc.text("body"), doc.text("nothing")), (Some("Lease"), Some("the flat"), None));
+        let v = doc.vector.unwrap();
+        assert!((v[0] - 0.6).abs() < 1e-3 && (v[1] - 0.8).abs() < 1e-3, "{v:?}");
+    };
+    check(ns.document(1).unwrap());
+    let snap = ns.snapshot();
+    // In a segment as in memory, and as a snapshot saw it.
+    ns.flush().unwrap();
+    check(ns.document(1).unwrap());
+    ns.upsert(Document::new(1).text("title", "Replaced")).unwrap();
+    check(snap.document(1).unwrap());
+    assert_eq!(ns.document(1).unwrap().text, vec![("title".to_string(), "Replaced".to_string())]);
+    let two = ns.document(2).unwrap();
+    assert_eq!((two.version, two.vector.is_none(), two.text("title"), two.text("body")), (0, true, None, Some("no title, no vector")));
+    assert!(ns.document(3).is_none() && snap.document(3).is_none());
+    ns.delete(2).unwrap();
+    assert!(ns.document(2).is_none());
+    assert!(snap.document(2).is_some());
+    drop((snap, ns));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_patch_clears_the_vector() {
+    use hinny::Patch;
+    let (db, dir) = db("clear-vector");
+    let ns = db.namespace("docs", Schema::new().text("body", 1.0).int("rev").vector(2)).unwrap();
+    for key in 1..=3u64 {
+        ns.upsert(Document::new(key).text("body", "the lease").int("rev", 1).vector(vec![1.0, key as f32 / 10.0])).unwrap();
+    }
+    ns.flush().unwrap();
+    let near = || -> Vec<u64> {
+        let mut keys: Vec<u64> = ns.query().vector(vec![1.0, 0.0]).limit(10).run().unwrap().iter().map(|h| h.key).collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(near(), [1, 2, 3]);
+    assert!(ns.patch(2, &Patch::new().clear_vector().int("rev", 2)).unwrap());
+    let two = ns.document(2).unwrap();
+    assert_eq!((two.vector.is_none(), two.attr("rev"), two.text("body")), (true, Some(&Value::Int(2)), Some("the lease")));
+    assert_eq!(near(), [1, 3], "no longer found by a vector");
+    assert!(ns.query().text("lease").run().unwrap().iter().any(|h| h.key == 2), "still by its text");
+    // A vector and no vector at once is refused, before anything is looked at.
+    for p in [Patch::new().vector(vec![1.0, 0.0]).clear_vector(), Patch::new().clear_vector().vector(vec![1.0, 0.0])] {
+        assert_eq!(ns.patch(1, &p).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(ns.patch_where(&attr("rev").eq(99), &p).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+    assert!(ns.document(1).unwrap().vector.is_some());
+    // Every document that passes a filter; clearing none is nothing; one can be given again.
+    assert_eq!(ns.patch_where(&attr("rev").eq(1), &Patch::new().clear_vector()).unwrap(), 2);
+    assert!(near().is_empty());
+    assert!(ns.patch(2, &Patch::new().clear_vector()).unwrap());
+    assert!(ns.patch(3, &Patch::new().vector(vec![1.0, 0.0])).unwrap());
+    assert_eq!(near(), [3]);
+    ns.optimize().unwrap();
+    drop(ns);
+    let ns = db.open_namespace("docs").unwrap();
+    assert_eq!((ns.document(1).unwrap().vector, ns.document(2).unwrap().vector.is_none(), ns.document(3).unwrap().vector.is_some()), (None, true, true));
+    drop(ns);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn patch_after_enabling_stored_text_preserves_indexed_fields() {
+    use hinny::Patch;
+    let (db, dir) = db("evolved-storage");
+    let schema = Schema::new().text("title", 1.0).text("other", 1.0).vector(2).int("n");
+    let ns = db.namespace("docs", schema.clone().store_text(false)).unwrap();
+    ns.upsert(Document::new(3).text("title", "needle").vector(vec![0.0, 1.0])).unwrap();
+    drop(ns);
+    let ns = db.namespace("docs", schema.store_text(true)).unwrap();
+    for patch in [Patch::new().clear_vector(), Patch::new().int("n", 2), Patch::new().text("other", "irrelevant")] {
+        assert_eq!(ns.patch(3, &patch).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(ns.query().text("needle").run().unwrap()[0].key, 3);
+    }
+    assert!(ns.patch(3, &Patch::new().text("title", "replacement")).unwrap());
+    assert_eq!(ns.query().text("replacement").run().unwrap()[0].key, 3);
+    drop(ns);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pages_use_public_keys_and_consistent_ordered_candidates() {
+    let (db, dir) = db("consistent-pages");
+    let ns = db.namespace("docs", schema()).unwrap();
+    ns.upsert_many((0..40).rev().map(|k| Document::new(k).text("title", "lease").vector(vec![1.0, 0.0, 0.0]).int("year", k as i64))).unwrap();
+    for flushed in [false, true] {
+        if flushed { ns.flush().unwrap(); }
+        for (text, order) in [(false, false), (false, true), (true, true)] {
+            let page = |offset, limit| {
+                let q = ns.query();
+                let q = if text { q.text("lease") } else { q.vector(vec![1.0, 0.0, 0.0]) };
+                let q = if order { q.order_by("year", true) } else { q };
+                q.offset(offset).limit(limit).run().unwrap().into_iter().map(|h| h.key).collect::<Vec<_>>()
+            };
+            let both = page(0, 6);
+            assert_eq!([page(0, 3), page(3, 3)].concat(), both);
+            assert_eq!(both, if order { vec![39, 38, 37, 36, 35, 34] } else { vec![0, 1, 2, 3, 4, 5] });
+        }
+    }
+    drop(ns);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn snapshot_releases_writer_and_keeps_its_reads() {
+    let (db, dir) = db("snapshot-owner");
+    let ns = db.namespace("docs", schema()).unwrap();
+    ns.upsert(Document::new(7).text("body", "old")).unwrap();
+    let snap = ns.snapshot();
+    drop(ns);
+    let ns = db.open_namespace("docs").unwrap();
+    ns.delete(7).unwrap();
+    assert!(ns.get(7).is_none());
+    assert_eq!(snap.query().text("old").run().unwrap()[0].key, 7);
+    assert!(snap.document(7).is_some());
+    drop((ns, snap));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn partial_limit_updates_compose_across_writers() {
+    let (db, dir) = db("partial-limits");
+    let ns = db.namespace("docs", schema()).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| ns.update_limits(Some(19), None));
+        s.spawn(|| ns.update_limits(None, Some(29)));
+    });
+    assert_eq!(ns.limits(), (19, 29));
+    ns.update_limits(None, None);
+    assert_eq!(ns.limits(), (19, 29));
+    drop(ns);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn query_and_patch_validation_precedes_empty_results() {
+    use hinny::{Fusion, Metric, Patch};
+    let (db, dir) = db("validate-empty");
+    let ns = db.namespace("docs", Schema::new().text("body", 1.0).int("n").vector_with(2, Metric::Dot)).unwrap();
+    for q in [ns.query().order_by("absent", false), ns.query().sparse("absent", [("word", 1.0)]), ns.query().text_weight(f32::NAN),
+        ns.query().fusion(Fusion::Rrf { k: 0.0 }), ns.query().fusion(Fusion::Rrf { k: f32::INFINITY })] {
+        assert_eq!(q.limit(0).run().unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+    for patch in [Patch::new().vector(vec![65505.0, 0.0]), Patch::new().int("n", 0).remove("n"), Patch::new().text("body", "hello").remove("body")] {
+        assert_eq!(ns.patch(99, &patch).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+    let sparse = db.namespace("sparse", Schema::new().sparse("terms")).unwrap();
+    assert_eq!(sparse.patch(99, &Patch::new().sparse("terms", &[("word", 1.0)]).remove("terms")).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    drop((ns, sparse));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn large_vector_weights_keep_their_proportions() {
+    let (db, dir) = db("large-weights");
+    let ns = db.namespace("docs", Schema::new().vector(2).vector_named("other", 2)).unwrap();
+    for (k, v) in [(2, vec![1.0, 0.0]), (1, vec![0.0, 1.0])] {
+        ns.upsert(Document::new(k).vector(v.clone()).vector_named("other", v)).unwrap();
+    }
+    let run = |weight| ns.query().vector(vec![1.0, 0.0]).vector_named("other", vec![1.0, 0.0]).vector_weight("", weight).vector_weight("other", weight).run().unwrap().into_iter().map(|h| (h.key, h.score)).collect::<Vec<_>>();
+    assert_eq!(run(2e38), run(1.0));
+    drop(ns);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn typing_expands_the_last_word_even_when_repeated() {
+    let (db, dir) = db("repeat-prefix");
+    let ns = db.namespace("docs", schema()).unwrap();
+    ns.upsert(Document::new(4).text("body", "rent condo")).unwrap();
+    let hits = ns.query().text("co rent co").all_words().typing(8).run().unwrap();
+    assert_eq!(hits[0].key, 4);
+    let (_, snippet) = hits[0].snippet.as_ref().unwrap();
+    assert!(snippet.highlights.iter().any(|r| &snippet.text[r.clone()] == "condo"));
+    drop(ns);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exclusive_integer_bounds_match_fractional_attributes() {
+    let (db, dir) = db("float-exclusive");
+    let ns = db.namespace("docs", Schema::new().float("price")).unwrap();
+    for (k, x) in [1.0, 1.5, 2.0].into_iter().enumerate() {
+        ns.upsert(Document::new(k as u64).float("price", x)).unwrap();
+    }
+    for flushed in [false, true] {
+        if flushed { ns.flush().unwrap(); }
+        let hits = ns.query().filter(attr("price").gt(1)).filter(attr("price").lt(2)).run().unwrap();
+        assert_eq!(hits.iter().map(|h| h.key).collect::<Vec<_>>(), [1]);
     }
     drop(ns);
     std::fs::remove_dir_all(dir).unwrap();

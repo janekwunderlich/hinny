@@ -20,6 +20,7 @@ fn err(e: std::io::Error) -> PyErr {
         std::io::ErrorKind::AlreadyExists => pyo3::exceptions::PyFileExistsError::new_err(e.to_string()),
         std::io::ErrorKind::NotFound => pyo3::exceptions::PyFileNotFoundError::new_err(e.to_string()),
         std::io::ErrorKind::WouldBlock => pyo3::exceptions::PyBlockingIOError::new_err(e.to_string()),
+        std::io::ErrorKind::PermissionDenied => pyo3::exceptions::PyPermissionError::new_err(e.to_string()),
         _ => PyOSError::new_err(e.to_string()),
     }
 }
@@ -56,6 +57,80 @@ fn vector(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     Ok(v.into_iter().map(|x| x as f32).collect())
 }
 
+/// What "" means as a vector field's name in `vectors`, refused: the default vector is `vector`.
+const UNNAMED: &str = "vectors are by field name; the default vector has none: pass it as vector=";
+
+/// Named vector fields' vectors: a dict of field name → vector (as `vector` takes it), in its
+/// order. None is none.
+fn named_vectors(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<(String, Vec<f32>)>> {
+    let Some(obj) = obj.filter(|o| !o.is_none()) else { return Ok(Vec::new()) };
+    let dict = obj.cast::<PyDict>().map_err(|_| PyTypeError::new_err("vectors is a dict of vector field → vector"))?;
+    let mut out = Vec::with_capacity(dict.len());
+    for (k, v) in dict.iter() {
+        let name: String = k.extract().map_err(|_| PyTypeError::new_err("vectors' keys are vector field names (strings)"))?;
+        if name.is_empty() {
+            return Err(PyValueError::new_err(UNNAMED));
+        }
+        out.push((name, vector(&v)?));
+    }
+    Ok(out)
+}
+
+/// A query's weights among the vector fields it searches: a dict of field name ("" for the
+/// default vector) → weight. None is none.
+fn vector_weights(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<(String, f32)>> {
+    let Some(obj) = obj.filter(|o| !o.is_none()) else { return Ok(Vec::new()) };
+    let dict = obj.cast::<PyDict>().map_err(|_| PyTypeError::new_err("vector_weights is a dict of vector field (\"\" for the default vector) → weight"))?;
+    dict.iter().map(|(k, v)| Ok((k.extract::<String>()?, v.extract::<f32>()?))).collect()
+}
+
+fn metric_of(name: &str) -> PyResult<hinny::Metric> {
+    hinny::Metric::from_name(name).ok_or_else(|| PyValueError::new_err(format!("no vector metric {name:?}: cosine, euclidean or dot")))
+}
+
+/// A schema's vector fields, in dict order, with "" marking the default vector's position.
+fn vector_fields(mut schema: hinny::Schema, obj: Option<&Bound<'_, PyAny>>, default: Option<(usize, hinny::Metric)>) -> PyResult<hinny::Schema> {
+    let dict = obj.filter(|o| !o.is_none()).map(|o| {
+        o.cast::<PyDict>().map_err(|_| PyTypeError::new_err("vectors is a dict of vector field → dimensions, or → {\"dimensions\", \"metric\"}"))
+    }).transpose()?;
+    let placed = dict.map(|d| d.contains("")).transpose()?.unwrap_or(false);
+    if let Some((dims, metric)) = default.filter(|_| !placed) {
+        schema = schema.vector_with(dims, metric);
+    }
+    for (k, v) in dict.into_iter().flat_map(|d| d.iter()) {
+        let name: String = k.extract().map_err(|_| PyTypeError::new_err("vectors' keys are vector field names (strings)"))?;
+        let (dims, metric) = if let Ok(cfg) = v.cast::<PyDict>() {
+            for (ck, _) in cfg.iter() {
+                let option: String = ck.extract()?;
+                if !["dimensions", "metric"].contains(&option.as_str()) {
+                    return Err(PyValueError::new_err(format!("vector field {name:?} has no option {option:?} (dimensions, metric)")));
+                }
+            }
+            let dims = cfg.get_item("dimensions")?.ok_or_else(|| PyValueError::new_err(format!("vector field {name:?} needs its \"dimensions\"")))?;
+            let metric = match cfg.get_item("metric")? {
+                Some(m) if !m.is_none() => metric_of(&m.extract::<String>()?)?,
+                _ => hinny::Metric::Cosine,
+            };
+            (dims, metric)
+        } else {
+            (v, hinny::Metric::Cosine)
+        };
+        if dims.is_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err(format!("vector field {name:?}'s dimensions are an int")));
+        }
+        let dims: usize = dims.extract().map_err(|_| PyTypeError::new_err(format!("vector field {name:?}'s dimensions are an int, 1 or more")))?;
+        schema = if name.is_empty() {
+            if default.is_some_and(|v| v != (dims, metric)) {
+                return Err(PyValueError::new_err("vector and vectors[\"\"] specify different dimensions or metrics for the default vector"));
+            }
+            schema.vector_with(dims, metric)
+        } else {
+            schema.vector_named_with(&name, dims, metric)
+        };
+    }
+    Ok(schema)
+}
+
 fn value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     if obj.is_instance_of::<PyBool>() {
         return Ok(Value::Int(obj.extract::<bool>()? as i64));
@@ -84,8 +159,10 @@ fn tags(obj: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
 }
 
 /// A patch from what `ns.patch` takes: `text` a dict of field → text, `attrs` as for `upsert`,
-/// `vector`, `version`, `sparse` as for `upsert`, and the names to `remove`.
-fn patch_of(text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, vec: Option<&Bound<'_, PyAny>>, version: Option<u64>, remove: &[String], sparse: Option<&Bound<'_, PyAny>>) -> PyResult<hinny::Patch> {
+/// `vector`, `version`, `sparse` as for `upsert`, the names to `remove`, whether to
+/// `clear_vector`, and named vector fields' `vectors`.
+#[allow(clippy::too_many_arguments)]
+fn patch_of(text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, vec: Option<&Bound<'_, PyAny>>, version: Option<u64>, remove: &[String], sparse: Option<&Bound<'_, PyAny>>, clear_vector: bool, vectors: Option<&Bound<'_, PyAny>>) -> PyResult<hinny::Patch> {
     let mut p = hinny::Patch::new();
     if let Some(v) = version {
         p = p.version(v);
@@ -117,8 +194,14 @@ fn patch_of(text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, 
     if let Some(v) = vec.filter(|v| !v.is_none()) {
         p = p.vector(vector(v)?);
     }
+    for (name, v) in named_vectors(vectors)? {
+        p = p.vector_named(&name, v);
+    }
     for name in remove {
         p = p.remove(name);
+    }
+    if clear_vector {
+        p = p.clear_vector();
     }
     Ok(p)
 }
@@ -155,6 +238,27 @@ fn attrs_dict<'py>(py: Python<'py>, attrs: &[(String, Value)]) -> PyResult<Bound
     for (k, v) in attrs {
         d.set_item(k, to_py(py, v)?)?;
     }
+    Ok(d)
+}
+
+/// A document whole: {"key", "version", "attrs", "text", "vector"} (None without one), and
+/// "vectors": named vector field → vector, those it has, in the schema's order.
+fn document_dict<'py>(py: Python<'py>, doc: hinny::StoredDocument) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("key", doc.key)?;
+    d.set_item("version", doc.version)?;
+    d.set_item("attrs", attrs_dict(py, &doc.attributes)?)?;
+    let text = PyDict::new(py);
+    for (field, t) in doc.text {
+        text.set_item(field, t)?;
+    }
+    d.set_item("text", text)?;
+    d.set_item("vector", doc.vector)?;
+    let vectors = PyDict::new(py);
+    for (name, v) in doc.vectors {
+        vectors.set_item(name, v)?;
+    }
+    d.set_item("vectors", vectors)?;
     Ok(d)
 }
 
@@ -286,25 +390,22 @@ fn attr(name: &str) -> PyAttr {
 /// A stable integer key for a string id (FNV-1a, 63 bits): `ns.upsert(hinny.key("doc-17"), …)`.
 #[pyfunction]
 fn key(id: &str) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in id.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h & (u64::MAX >> 1)
+    hinny::key(id)
 }
 
 // MARK: Results
 
 /// A result: `key`, `score` (BM25, cosine, or fused), the parts it came from, `attrs`, the stored
 /// `text` by field, and a `snippet` of the best-matching field with `highlights`: (start, end)
-/// indices of the query's words in it.
+/// indices of the query's words in it. `vector_scores`: each vector field the query searched and
+/// found it by → its score there ("" for the default vector), in the schema's order.
 #[pyclass(module = "hinny", frozen, get_all, name = "Hit")]
 pub struct PyHit {
     key: u64,
     score: f32,
     text_score: Option<f32>,
     vector_score: Option<f32>,
+    vector_scores: Py<PyDict>,
     attrs: Py<PyDict>,
     text: Py<PyDict>,
     snippet: Option<String>,
@@ -327,7 +428,11 @@ impl PyHit {
             }
             None => (None, None, Vec::new()),
         };
-        Ok(PyHit { key: h.key, score: h.score, text_score: h.text_score, vector_score: h.vector_score, attrs: attrs_dict(py, &h.attributes)?.unbind(), text: text.unbind(), snippet, snippet_field, highlights })
+        let vector_scores = PyDict::new(py);
+        for (name, s) in &h.vector_scores {
+            vector_scores.set_item(name, s)?;
+        }
+        Ok(PyHit { key: h.key, score: h.score, text_score: h.text_score, vector_score: h.vector_score, vector_scores: vector_scores.unbind(), attrs: attrs_dict(py, &h.attributes)?.unbind(), text: text.unbind(), snippet, snippet_field, highlights })
     }
 }
 
@@ -369,22 +474,53 @@ impl PyDatabase {
     /// `floats`: names of attributes that are numbers with a fraction.
     /// `tags`: names of attributes that are several strings (labels, owners), filtered with
     /// `attr(name).has(tag)`.
-    #[pyo3(signature = (name, text=None, ints=Vec::new(), strings=Vec::new(), vector=None, store_text=true, language=None, stopwords=true, sparse=Vec::new(), floats=Vec::new(), tags=Vec::new(), metric="cosine"))]
+    /// `vectors`: field → dimensions (cosine), or → {"dimensions": int, "metric": …},
+    /// declared in the dict's order. Use "" to place the default vector, matching `vector`
+    /// and `metric` if supplied with `vector`. Fields can be added later, at the end.
+    #[pyo3(signature = (name, text=None, ints=Vec::new(), strings=Vec::new(), vector=None, store_text=true, language=None, stopwords=true, sparse=Vec::new(), floats=Vec::new(), tags=Vec::new(), metric=None, vectors=None))]
     #[allow(clippy::too_many_arguments)]
-    fn namespace(&self, name: &str, text: Option<&Bound<'_, PyAny>>, ints: Vec<String>, strings: Vec<String>, vector: Option<usize>, store_text: bool, language: Option<&str>, stopwords: bool, sparse: Vec<String>, floats: Vec<String>, tags: Vec<String>, metric: &str) -> PyResult<PyNamespace> {
-        let metric = hinny::Metric::from_name(metric).ok_or_else(|| PyValueError::new_err(format!("no vector metric {metric:?}: cosine, euclidean or dot")))?;
+    fn namespace(&self, name: &str, text: Option<&Bound<'_, PyAny>>, ints: Vec<String>, strings: Vec<String>, vector: Option<usize>, store_text: bool, language: Option<&str>, stopwords: bool, sparse: Vec<String>, floats: Vec<String>, tags: Vec<String>, metric: Option<&str>, vectors: Option<&Bound<'_, PyAny>>) -> PyResult<PyNamespace> {
+        let metric = metric.map(metric_of).transpose()?.unwrap_or(hinny::Metric::Cosine);
         if vector.is_none() && metric != hinny::Metric::Cosine {
             return Err(PyValueError::new_err("a metric is for a vector: give its dimensions as vector="));
         }
-        let mut schema = hinny::Schema::new().store_text(store_text);
-        if let Some(l) = language {
-            let l = hinny::Language::from_name(l).ok_or_else(|| PyValueError::new_err(format!("no stemmer for {l:?}: arabic, danish, dutch, english, finnish, french, german, greek, hungarian, italian, norwegian, portuguese, romanian, russian, spanish, swedish, tamil or turkish")))?;
-            schema = schema.analyzer(hinny::Analyzer::language(l).without_stopwords(stopwords));
-        }
+        let parse_lang = |l: &str| -> PyResult<hinny::Language> {
+            hinny::Language::from_name(l).ok_or_else(|| PyValueError::new_err(format!("no stemmer for {l:?}: arabic, danish, dutch, english, finnish, french, german, greek, hungarian, italian, norwegian, portuguese, romanian, russian, spanish, swedish, tamil or turkish")))
+        };
+        let default_analyzer = match language {
+            Some(l) => hinny::Analyzer::language(parse_lang(l)?).without_stopwords(stopwords),
+            None => hinny::Analyzer::PLAIN,
+        };
+        let mut schema = hinny::Schema::new().store_text(store_text).analyzer(default_analyzer);
         if let Some(text) = text {
             if let Ok(d) = text.cast::<PyDict>() {
                 for (k, v) in d.iter() {
-                    schema = schema.text(&k.extract::<String>()?, v.extract::<f32>()?);
+                    let field = k.extract::<String>()?;
+                    if let Ok(cfg) = v.cast::<PyDict>() {
+                        for (ck, _) in cfg.iter() {
+                            let cname: String = ck.extract()?;
+                            if !["boost", "language", "stopwords"].contains(&cname.as_str()) {
+                                return Err(PyValueError::new_err(format!("text field {field:?} has no option {cname:?} (boost, language, stopwords)")));
+                            }
+                        }
+                        let boost = match cfg.get_item("boost")? {
+                            Some(b) if !b.is_none() => b.extract::<f32>()?,
+                            _ => 1.0,
+                        };
+                        let field_stopwords = match cfg.get_item("stopwords")? {
+                            Some(s) if !s.is_none() => s.extract::<bool>()?,
+                            _ => stopwords,
+                        };
+                        let analyzer = match cfg.get_item("language")? {
+                            None if default_analyzer.language.is_some() => default_analyzer.without_stopwords(field_stopwords),
+                            None => default_analyzer,
+                            Some(l) if l.is_none() => hinny::Analyzer::PLAIN,
+                            Some(l) => hinny::Analyzer::language(parse_lang(&l.extract::<String>()?)?).without_stopwords(field_stopwords),
+                        };
+                        schema = schema.text_with(&field, boost, analyzer);
+                    } else {
+                        schema = schema.text(&field, v.extract::<f32>()?);
+                    }
                 }
             } else if let Ok(s) = text.extract::<String>() {
                 schema = schema.text(&s, 1.0);
@@ -409,9 +545,7 @@ impl PyDatabase {
         for n in &tags {
             schema = schema.tags(n);
         }
-        if let Some(d) = vector {
-            schema = schema.vector_with(d, metric);
-        }
+        let schema = vector_fields(schema, vectors, vector.map(|dims| (dims, metric)))?;
         Ok(PyNamespace(self.0.namespace(name, schema).map_err(err)?))
     }
 
@@ -419,6 +553,12 @@ impl PyDatabase {
     /// Raises if there is none of that name.
     fn open(&self, name: &str) -> PyResult<PyNamespace> {
         Ok(PyNamespace(self.0.open_namespace(name).map_err(err)?))
+    }
+
+    /// Opens an existing namespace for reading only: takes no lock, writes raise PermissionError,
+    /// and sees the state as of opening until `refresh()` reloads changes from disk.
+    fn open_read_only(&self, name: &str) -> PyResult<PyNamespace> {
+        Ok(PyNamespace(self.0.open_read_only(name).map_err(err)?))
     }
 
     fn namespaces(&self) -> PyResult<Vec<String>> {
@@ -441,7 +581,7 @@ pub struct PyNamespace(hinny::Namespace);
 
 impl PyNamespace {
     /// Documents from an iterable of dicts with "key" and any of "text", "attrs", "vector",
-    /// "version", "sparse".
+    /// "vectors", "version", "sparse".
     fn documents(&self, docs: &Bound<'_, PyAny>) -> PyResult<Vec<hinny::Document>> {
         let mut batch = Vec::new();
         for item in docs.try_iter()? {
@@ -454,12 +594,14 @@ impl PyNamespace {
             let vec = d.get_item("vector")?;
             let version: u64 = d.get_item("version")?.map(|v| v.extract()).transpose()?.unwrap_or(0);
             let sparse = d.get_item("sparse")?;
-            batch.push(self.document(key, text.as_ref(), attrs, vec.as_ref(), version, sparse.as_ref())?);
+            let vectors = d.get_item("vectors")?;
+            batch.push(self.to_document(key, text.as_ref(), attrs, vec.as_ref(), version, sparse.as_ref(), vectors.as_ref())?);
         }
         Ok(batch)
     }
 
-    fn document(&self, key: u64, text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, vec: Option<&Bound<'_, PyAny>>, version: u64, sparse: Option<&Bound<'_, PyAny>>) -> PyResult<hinny::Document> {
+    #[allow(clippy::too_many_arguments)]
+    fn to_document(&self, key: u64, text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, vec: Option<&Bound<'_, PyAny>>, version: u64, sparse: Option<&Bound<'_, PyAny>>, vectors: Option<&Bound<'_, PyAny>>) -> PyResult<hinny::Document> {
         let mut d = hinny::Document::new(key).version(version);
         if let Some(sp) = sparse.filter(|s| !s.is_none()) {
             let dict = sp.cast::<PyDict>().map_err(|_| PyTypeError::new_err("sparse is a dict of field → {term: weight}"))?;
@@ -499,6 +641,9 @@ impl PyNamespace {
         if let Some(v) = vec.filter(|v| !v.is_none()) {
             d = d.vector(vector(v)?);
         }
+        for (name, v) in named_vectors(vectors)? {
+            d = d.vector_named(&name, v);
+        }
         Ok(d)
     }
 }
@@ -516,31 +661,56 @@ impl PyNamespace {
         let s = self.0.schema();
         let d = PyDict::new(py);
         let text = PyDict::new(py);
-        for (n, b) in &s.text {
-            text.set_item(n, b)?;
+        let mut sparse = Vec::new();
+        for ((n, b), a) in s.text.iter().zip(&s.analysis) {
+            if a.sparse {
+                sparse.push(n.clone());
+            } else if let Some(language) = a.language {
+                let field = PyDict::new(py);
+                field.set_item("boost", b)?;
+                field.set_item("language", language.name())?;
+                field.set_item("stopwords", a.stopwords)?;
+                text.set_item(n, field)?;
+            } else {
+                text.set_item(n, b)?;
+            }
         }
         d.set_item("text", text)?;
+        d.set_item("sparse", sparse)?;
         d.set_item("ints", s.attrs.iter().filter(|(_, k)| *k == hinny::Kind::Int).map(|(n, _)| n.clone()).collect::<Vec<_>>())?;
         d.set_item("floats", s.attrs.iter().filter(|(_, k)| *k == hinny::Kind::Float).map(|(n, _)| n.clone()).collect::<Vec<_>>())?;
         d.set_item("strings", s.attrs.iter().filter(|(_, k)| *k == hinny::Kind::Str).map(|(n, _)| n.clone()).collect::<Vec<_>>())?;
         d.set_item("tags", s.attrs.iter().filter(|(_, k)| *k == hinny::Kind::Tags).map(|(n, _)| n.clone()).collect::<Vec<_>>())?;
         d.set_item("vector", s.vector)?;
         d.set_item("metric", s.vector.map(|_| s.metric.name()))?;
+        d.set_item("store_text", s.store_text)?;
+        // Include the default vector when its position needs to be specified.
+        if s.vectors.iter().any(|f| !f.name.is_empty()) {
+            let vectors = PyDict::new(py);
+            for f in s.vectors.iter().skip_while(|f| f.name.is_empty()) {
+                let field = PyDict::new(py);
+                field.set_item("dimensions", f.dims)?;
+                field.set_item("metric", f.metric.name())?;
+                vectors.set_item(&f.name, field)?;
+            }
+            d.set_item("vectors", vectors)?;
+        }
         Ok(d)
     }
 
     /// Adds or replaces document `key`. `text`: a string (one text field) or field → text;
     /// `attrs`: name → int, float or str; `vector`: a NumPy array or a sequence of numbers.
-    /// `sparse`: sparse field → {term: weight} (a learned sparse model's output).
-    #[pyo3(signature = (key, text=None, attrs=None, vector=None, version=0, sparse=None))]
+    /// `sparse`: sparse field → {term: weight} (a learned sparse model's output). `vectors`:
+    /// named vector field → vector (any of the schema's).
+    #[pyo3(signature = (key, text=None, attrs=None, vector=None, version=0, sparse=None, vectors=None))]
     #[allow(clippy::too_many_arguments)]
-    fn upsert(&self, py: Python<'_>, key: u64, text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, vector: Option<&Bound<'_, PyAny>>, version: u64, sparse: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
-        let d = self.document(key, text, attrs, vector, version, sparse)?;
+    fn upsert(&self, py: Python<'_>, key: u64, text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, vector: Option<&Bound<'_, PyAny>>, version: u64, sparse: Option<&Bound<'_, PyAny>>, vectors: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let d = self.to_document(key, text, attrs, vector, version, sparse, vectors)?;
         py.detach(|| self.0.upsert(d)).map_err(err)
     }
 
     /// Many documents at once: an iterable of dicts with "key" and any of "text", "attrs",
-    /// "vector", "version", "sparse". Converted first, then written as one batch (all or none of
+    /// "vector", "vectors", "version", "sparse". Converted first, then written as one batch (all or none of
     /// it, after a crash too) without the GIL.
     fn upsert_many(&self, py: Python<'_>, docs: &Bound<'_, PyAny>) -> PyResult<usize> {
         let batch = self.documents(docs)?;
@@ -595,6 +765,14 @@ impl PyNamespace {
         .transpose()
     }
 
+    /// A document whole, as stored: {"key", "version", "attrs", "text", "vector", "vectors"} (the
+    /// vector None if it has none; "vectors" its named vector fields' → vector), read at once;
+    /// None if there is no such document.
+    fn document<'py>(&self, py: Python<'py>, key: u64) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let doc = py.detach(|| self.0.document(key));
+        doc.map(|d| document_dict(py, d)).transpose()
+    }
+
     /// key → version, for syncing only what changed.
     fn versions(&self, py: Python<'_>) -> HashMap<u64, u64> {
         py.detach(|| self.0.versions())
@@ -622,15 +800,17 @@ impl PyNamespace {
     /// away, `version` sets a new version, and the document's other fields and its version stay
     /// as they were. A sparse field's terms aren't kept as they were given, so in a namespace with
     /// sparse fields a patch gives each one's terms again in `sparse` or names it in `remove`;
-    /// one that does neither raises ValueError. With `condition` (a `Filter`)
+    /// one that does neither raises ValueError. `clear_vector=True` takes the vector away (not with
+    /// a `vector`: ValueError). `vectors`: named vector field → vector, replaced; a named field
+    /// in `remove` is taken away. With `condition` (a `Filter`)
     /// the document is changed only if it passes, checked and written together. Returns False,
     /// and writes nothing, if there is no such document or it doesn't pass. The document is read
     /// and written again whole, so a patch costs what an upsert does, and it needs the text to
     /// have been stored.
-    #[pyo3(signature = (key, text=None, attrs=None, vector=None, version=None, remove=Vec::new(), condition=None, sparse=None))]
+    #[pyo3(signature = (key, text=None, attrs=None, vector=None, version=None, remove=Vec::new(), condition=None, sparse=None, clear_vector=false, vectors=None))]
     #[allow(clippy::too_many_arguments)]
-    fn patch(&self, py: Python<'_>, key: u64, text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, vector: Option<&Bound<'_, PyAny>>, version: Option<u64>, remove: Vec<String>, condition: Option<&PyFilter>, sparse: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
-        let patch = patch_of(text, attrs, vector, version, &remove, sparse)?;
+    fn patch(&self, py: Python<'_>, key: u64, text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, vector: Option<&Bound<'_, PyAny>>, version: Option<u64>, remove: Vec<String>, condition: Option<&PyFilter>, sparse: Option<&Bound<'_, PyAny>>, clear_vector: bool, vectors: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
+        let patch = patch_of(text, attrs, vector, version, &remove, sparse, clear_vector, vectors)?;
         let condition = condition.map(|c| c.0.clone());
         py.detach(|| match &condition {
             Some(c) => self.0.patch_if(key, &patch, c),
@@ -641,10 +821,10 @@ impl PyNamespace {
 
     /// `patch`, for every document that passes `filter` now (in batches of 10,000, each all or
     /// nothing); returns how many that was.
-    #[pyo3(signature = (filter, text=None, attrs=None, vector=None, version=None, remove=Vec::new(), sparse=None))]
+    #[pyo3(signature = (filter, text=None, attrs=None, vector=None, version=None, remove=Vec::new(), sparse=None, clear_vector=false, vectors=None))]
     #[allow(clippy::too_many_arguments)]
-    fn patch_where(&self, py: Python<'_>, filter: &PyFilter, text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, vector: Option<&Bound<'_, PyAny>>, version: Option<u64>, remove: Vec<String>, sparse: Option<&Bound<'_, PyAny>>) -> PyResult<u64> {
-        let patch = patch_of(text, attrs, vector, version, &remove, sparse)?;
+    fn patch_where(&self, py: Python<'_>, filter: &PyFilter, text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, vector: Option<&Bound<'_, PyAny>>, version: Option<u64>, remove: Vec<String>, sparse: Option<&Bound<'_, PyAny>>, clear_vector: bool, vectors: Option<&Bound<'_, PyAny>>) -> PyResult<u64> {
+        let patch = patch_of(text, attrs, vector, version, &remove, sparse, clear_vector, vectors)?;
         let filter = filter.0.clone();
         py.detach(|| self.0.patch_where(&filter, &patch)).map_err(err)
     }
@@ -653,10 +833,10 @@ impl PyNamespace {
     /// `Filter`): written if there is none yet or if the one there passes (say a revision below
     /// the new one). Checked and written together, so two writers that both read revision 4 can't
     /// both write revision 5. Returns whether it was written.
-    #[pyo3(signature = (key, condition, text=None, attrs=None, vector=None, version=0, sparse=None))]
+    #[pyo3(signature = (key, condition, text=None, attrs=None, vector=None, version=0, sparse=None, vectors=None))]
     #[allow(clippy::too_many_arguments)]
-    fn upsert_if(&self, py: Python<'_>, key: u64, condition: &PyFilter, text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, vector: Option<&Bound<'_, PyAny>>, version: u64, sparse: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
-        let d = self.document(key, text, attrs, vector, version, sparse)?;
+    fn upsert_if(&self, py: Python<'_>, key: u64, condition: &PyFilter, text: Option<&Bound<'_, PyAny>>, attrs: Option<&Bound<'_, PyDict>>, vector: Option<&Bound<'_, PyAny>>, version: u64, sparse: Option<&Bound<'_, PyAny>>, vectors: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
+        let d = self.to_document(key, text, attrs, vector, version, sparse, vectors)?;
         let condition = condition.0.clone();
         py.detach(|| self.0.upsert_if(d, &condition)).map_err(err)
     }
@@ -689,6 +869,23 @@ impl PyNamespace {
     /// to this one's). Raises FileExistsError if there is a namespace of that name.
     fn fork(&self, py: Python<'_>, name: &str) -> PyResult<PyNamespace> {
         py.detach(|| self.0.fork(name)).map(PyNamespace).map_err(err)
+    }
+
+    /// As `fork`, into another `Database` (copied across filesystems if hard links aren't possible).
+    fn fork_into(&self, py: Python<'_>, database: &PyDatabase, name: &str) -> PyResult<PyNamespace> {
+        py.detach(|| self.0.fork_into(&database.0, name)).map(PyNamespace).map_err(err)
+    }
+
+    /// Whether this handle was opened read-only (`Database.open_read_only`).
+    #[getter]
+    fn read_only(&self) -> bool {
+        self.0.read_only()
+    }
+
+    /// For a read-only handle: reloads files if they changed on disk; returns whether anything
+    /// changed. On a writable handle this always returns False.
+    fn refresh(&self, py: Python<'_>) -> PyResult<bool> {
+        py.detach(|| self.0.refresh()).map_err(err)
     }
 
     /// Synchronizes writes and writes memory as a segment (also happens on its own).
@@ -730,6 +927,21 @@ impl PyNamespace {
         d.set_item("kept_filter_bytes", s.kept_filter_bytes)?;
         d.set_item("vector_generations", s.vector_generations)?;
         d.set_item("vector_clusters", s.vector_clusters)?;
+        // The same by vector field, in the schema's order ("" for the default vector).
+        let fields = s
+            .vector_fields
+            .iter()
+            .map(|f| {
+                let fd = PyDict::new(py);
+                fd.set_item("name", &f.name)?;
+                fd.set_item("dims", f.dims)?;
+                fd.set_item("metric", f.metric.name())?;
+                fd.set_item("generations", f.generations)?;
+                fd.set_item("clusters", f.clusters)?;
+                Ok(fd)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        d.set_item("vector_fields", fields)?;
         Ok(d)
     }
 
@@ -738,10 +950,7 @@ impl PyNamespace {
     /// (default 256 MiB). Omitted ones stay as they are.
     #[pyo3(signature = (max_batch_bytes=None, flush_bytes=None))]
     fn set_limits(&self, py: Python<'_>, max_batch_bytes: Option<usize>, flush_bytes: Option<usize>) {
-        py.detach(|| {
-            let s = self.0.limits();
-            self.0.set_limits(max_batch_bytes.unwrap_or(s.0), flush_bytes.unwrap_or(s.1));
-        })
+        py.detach(|| self.0.update_limits(max_batch_bytes, flush_bytes))
     }
 
     fn __len__(&self, py: Python<'_>) -> usize {
@@ -760,19 +969,24 @@ impl PyNamespace {
     /// seconds before the query gives up with TimeoutError (never partial results). `typing`:
     /// the text's last word is still being typed (a search box): it also matches the `typing`
     /// most common words that start with it (32 is plenty), so "tax ret" finds "tax return".
-    #[pyo3(signature = (text=None, vector=None, filter=None, limit=10, order_by=None, all_words=false, nprobe=0, snippet=240, with_text=true, text_weight=0.5, fusion="convex", sparse=None, text_candidates=0, vector_candidates=0, sparse_candidates=0, timeout=None, typing=0))]
+    /// `offset`: results skipped first, for a page (`offset=10, limit=10` is results 11 to 20).
+    /// `vectors`: named vector field → query vector, each searched by its metric; several (and
+    /// `vector` with them) are fused as `fusion` says, sharing the vectors' part of a hybrid
+    /// query by `vector_weights` (field, "" for the default vector, → weight; 1 each unless said).
+    #[pyo3(signature = (text=None, vector=None, filter=None, limit=10, order_by=None, all_words=false, nprobe=0, snippet=240, with_text=true, text_weight=0.5, fusion="convex", sparse=None, text_candidates=0, vector_candidates=0, sparse_candidates=0, timeout=None, typing=0, offset=0, vectors=None, vector_weights=None))]
     #[allow(clippy::too_many_arguments)]
-    fn query(&self, py: Python<'_>, text: Option<String>, vector: Option<&Bound<'_, PyAny>>, filter: Option<&PyFilter>, limit: usize, order_by: Option<String>, all_words: bool, nprobe: usize, snippet: usize, with_text: bool, text_weight: f32, fusion: &str, sparse: Option<&Bound<'_, PyAny>>, text_candidates: usize, vector_candidates: usize, sparse_candidates: usize, timeout: Option<f64>, typing: usize) -> PyResult<Vec<PyHit>> {
-        run_query(py, &self.0, None, text, vector, filter, limit, order_by, all_words, nprobe, snippet, with_text, text_weight, fusion, sparse, text_candidates, vector_candidates, sparse_candidates, timeout, typing, false).map(|(h, _)| h)
+    fn query(&self, py: Python<'_>, text: Option<String>, vector: Option<&Bound<'_, PyAny>>, filter: Option<&PyFilter>, limit: usize, order_by: Option<String>, all_words: bool, nprobe: usize, snippet: usize, with_text: bool, text_weight: f32, fusion: &str, sparse: Option<&Bound<'_, PyAny>>, text_candidates: usize, vector_candidates: usize, sparse_candidates: usize, timeout: Option<f64>, typing: usize, offset: usize, vectors: Option<&Bound<'_, PyAny>>, vector_weights: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<PyHit>> {
+        run_query(py, &self.0, None, text, vector, filter, limit, order_by, all_words, nprobe, snippet, with_text, text_weight, fusion, sparse, text_candidates, vector_candidates, sparse_candidates, timeout, typing, offset, vectors, vector_weights, false).map(|(h, _)| h)
     }
 
-    /// As `query`, returning {"hits": [...], "fusion": ...}: for a hybrid query, what each retriever
-    /// found before fusion (depth, found, scores: (lowest, highest)), how many both found, and how
-    /// many were fused.
-    #[pyo3(signature = (text=None, vector=None, filter=None, limit=10, order_by=None, all_words=false, nprobe=0, snippet=240, with_text=true, text_weight=0.5, fusion="convex", sparse=None, text_candidates=0, vector_candidates=0, sparse_candidates=0, timeout=None, typing=0))]
+    /// As `query`, returning {"hits": [...], "fusion": ...}: for a fused query (hybrid, or of
+    /// several vector fields), what each retriever found before fusion (depth, found, scores:
+    /// (lowest, highest)), "vectors" each vector field's, how many more than one found ("both"),
+    /// and how many were fused.
+    #[pyo3(signature = (text=None, vector=None, filter=None, limit=10, order_by=None, all_words=false, nprobe=0, snippet=240, with_text=true, text_weight=0.5, fusion="convex", sparse=None, text_candidates=0, vector_candidates=0, sparse_candidates=0, timeout=None, typing=0, offset=0, vectors=None, vector_weights=None))]
     #[allow(clippy::too_many_arguments)]
-    fn explain(&self, py: Python<'_>, text: Option<String>, vector: Option<&Bound<'_, PyAny>>, filter: Option<&PyFilter>, limit: usize, order_by: Option<String>, all_words: bool, nprobe: usize, snippet: usize, with_text: bool, text_weight: f32, fusion: &str, sparse: Option<&Bound<'_, PyAny>>, text_candidates: usize, vector_candidates: usize, sparse_candidates: usize, timeout: Option<f64>, typing: usize) -> PyResult<Py<PyDict>> {
-        run_query(py, &self.0, None, text, vector, filter, limit, order_by, all_words, nprobe, snippet, with_text, text_weight, fusion, sparse, text_candidates, vector_candidates, sparse_candidates, timeout, typing, true).and_then(|r| explained(py, r))
+    fn explain(&self, py: Python<'_>, text: Option<String>, vector: Option<&Bound<'_, PyAny>>, filter: Option<&PyFilter>, limit: usize, order_by: Option<String>, all_words: bool, nprobe: usize, snippet: usize, with_text: bool, text_weight: f32, fusion: &str, sparse: Option<&Bound<'_, PyAny>>, text_candidates: usize, vector_candidates: usize, sparse_candidates: usize, timeout: Option<f64>, typing: usize, offset: usize, vectors: Option<&Bound<'_, PyAny>>, vector_weights: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyDict>> {
+        run_query(py, &self.0, None, text, vector, filter, limit, order_by, all_words, nprobe, snippet, with_text, text_weight, fusion, sparse, text_candidates, vector_candidates, sparse_candidates, timeout, typing, offset, vectors, vector_weights, true).and_then(|r| explained(py, r))
     }
 
     /// The namespace as of now: queries and reads on it see exactly the writes before it, however
@@ -787,7 +1001,7 @@ impl PyNamespace {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_query(py: Python<'_>, ns: &hinny::Namespace, snap: Option<&hinny::Snapshot>, text: Option<String>, vector: Option<&Bound<'_, PyAny>>, filter: Option<&PyFilter>, limit: usize, order_by: Option<String>, all_words: bool, nprobe: usize, snippet: usize, with_text: bool, text_weight: f32, fusion: &str, sparse: Option<&Bound<'_, PyAny>>, text_candidates: usize, vector_candidates: usize, sparse_candidates: usize, timeout: Option<f64>, typing: usize, explain: bool) -> PyResult<(Vec<PyHit>, Option<hinny::FusionStats>)> {
+fn run_query(py: Python<'_>, ns: &hinny::Namespace, snap: Option<&hinny::Snapshot>, text: Option<String>, vector: Option<&Bound<'_, PyAny>>, filter: Option<&PyFilter>, limit: usize, order_by: Option<String>, all_words: bool, nprobe: usize, snippet: usize, with_text: bool, text_weight: f32, fusion: &str, sparse: Option<&Bound<'_, PyAny>>, text_candidates: usize, vector_candidates: usize, sparse_candidates: usize, timeout: Option<f64>, typing: usize, offset: usize, vectors: Option<&Bound<'_, PyAny>>, vector_weights: Option<&Bound<'_, PyAny>>, explain: bool) -> PyResult<(Vec<PyHit>, Option<hinny::FusionStats>)> {
     let timeout = match timeout {
         Some(t) if !(t.is_finite() && t >= 0.0) => return Err(PyValueError::new_err("timeout is a number of seconds, 0 or more")),
         t => t.map(std::time::Duration::from_secs_f64),
@@ -805,6 +1019,8 @@ fn run_query(py: Python<'_>, ns: &hinny::Namespace, snap: Option<&hinny::Snapsho
         other => return Err(PyValueError::new_err(format!("fusion is \"convex\" or \"rrf\", not {other:?}"))),
     };
     let v = vector.filter(|v| !v.is_none()).map(self::vector).transpose()?;
+    let named = named_vectors(vectors)?;
+    let weights = self::vector_weights(vector_weights)?;
     let filter = filter.map(|f| f.0.clone());
     let hits = py
         .detach(|| {
@@ -816,12 +1032,18 @@ fn run_query(py: Python<'_>, ns: &hinny::Namespace, snap: Option<&hinny::Snapsho
             for (field, terms) in &sparse_terms {
                 base = base.sparse(field, terms.iter().map(|(t, w)| (t.as_str(), *w)));
             }
-            let mut q = base.limit(limit).nprobe(nprobe).snippet(snippet).with_text(with_text).fusion(fusion).candidates(text_candidates, vector_candidates).sparse_candidates(sparse_candidates);
+            let mut q = base.limit(limit).offset(offset).nprobe(nprobe).snippet(snippet).with_text(with_text).fusion(fusion).candidates(text_candidates, vector_candidates).sparse_candidates(sparse_candidates);
             if let Some(t) = text {
                 q = q.text(t);
             }
             if let Some(v) = v {
                 q = q.vector(v);
+            }
+            for (name, v) in named {
+                q = q.vector_named(&name, v);
+            }
+            for (name, w) in &weights {
+                q = q.vector_weight(name, *w);
             }
             if let Some(f) = filter {
                 q = q.filter(f);
@@ -856,13 +1078,14 @@ fn explained(py: Python<'_>, (hits, stats): (Vec<PyHit>, Option<hinny::FusionSta
     match stats {
         Some(s) => {
             let fusion = PyDict::new(py);
-            for (name, r) in [("lexical", s.lexical), ("vector", s.vector)] {
-                let d = PyDict::new(py);
-                d.set_item("depth", r.depth)?;
-                d.set_item("found", r.found)?;
-                d.set_item("scores", r.scores)?;
-                fusion.set_item(name, d)?;
+            fusion.set_item("lexical", retrieved(py, &s.lexical)?)?;
+            fusion.set_item("vector", retrieved(py, &s.vector)?)?;
+            // Each vector field's retriever, in the schema's order ("" for the default vector).
+            let vectors = PyDict::new(py);
+            for (name, r) in &s.vectors {
+                vectors.set_item(name, retrieved(py, r)?)?;
             }
+            fusion.set_item("vectors", vectors)?;
             fusion.set_item("both", s.both)?;
             fusion.set_item("fused", s.fused)?;
             out.set_item("fusion", fusion)?;
@@ -872,6 +1095,14 @@ fn explained(py: Python<'_>, (hits, stats): (Vec<PyHit>, Option<hinny::FusionSta
     Ok(out.unbind())
 }
 
+/// What one retriever found before fusion: {"depth", "found", "scores": (lowest, highest) | None}.
+fn retrieved<'py>(py: Python<'py>, r: &hinny::Retrieved) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("depth", r.depth)?;
+    d.set_item("found", r.found)?;
+    d.set_item("scores", r.scores)?;
+    Ok(d)
+}
 
 /// The namespace as of one moment (`Namespace.snapshot()`).
 #[pyclass(module = "hinny", frozen, name = "Snapshot")]
@@ -883,19 +1114,20 @@ pub struct PySnapshot {
 #[pymethods]
 impl PySnapshot {
     /// As `Namespace.query`, on the snapshot.
-    #[pyo3(signature = (text=None, vector=None, filter=None, limit=10, order_by=None, all_words=false, nprobe=0, snippet=240, with_text=true, text_weight=0.5, fusion="convex", sparse=None, text_candidates=0, vector_candidates=0, sparse_candidates=0, timeout=None, typing=0))]
+    #[pyo3(signature = (text=None, vector=None, filter=None, limit=10, order_by=None, all_words=false, nprobe=0, snippet=240, with_text=true, text_weight=0.5, fusion="convex", sparse=None, text_candidates=0, vector_candidates=0, sparse_candidates=0, timeout=None, typing=0, offset=0, vectors=None, vector_weights=None))]
     #[allow(clippy::too_many_arguments)]
-    fn query(&self, py: Python<'_>, text: Option<String>, vector: Option<&Bound<'_, PyAny>>, filter: Option<&PyFilter>, limit: usize, order_by: Option<String>, all_words: bool, nprobe: usize, snippet: usize, with_text: bool, text_weight: f32, fusion: &str, sparse: Option<&Bound<'_, PyAny>>, text_candidates: usize, vector_candidates: usize, sparse_candidates: usize, timeout: Option<f64>, typing: usize) -> PyResult<Vec<PyHit>> {
-        run_query(py, &self.ns, Some(&self.snap), text, vector, filter, limit, order_by, all_words, nprobe, snippet, with_text, text_weight, fusion, sparse, text_candidates, vector_candidates, sparse_candidates, timeout, typing, false).map(|(h, _)| h)
+    fn query(&self, py: Python<'_>, text: Option<String>, vector: Option<&Bound<'_, PyAny>>, filter: Option<&PyFilter>, limit: usize, order_by: Option<String>, all_words: bool, nprobe: usize, snippet: usize, with_text: bool, text_weight: f32, fusion: &str, sparse: Option<&Bound<'_, PyAny>>, text_candidates: usize, vector_candidates: usize, sparse_candidates: usize, timeout: Option<f64>, typing: usize, offset: usize, vectors: Option<&Bound<'_, PyAny>>, vector_weights: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<PyHit>> {
+        run_query(py, &self.ns, Some(&self.snap), text, vector, filter, limit, order_by, all_words, nprobe, snippet, with_text, text_weight, fusion, sparse, text_candidates, vector_candidates, sparse_candidates, timeout, typing, offset, vectors, vector_weights, false).map(|(h, _)| h)
     }
 
-    /// As `query`, returning {"hits": [...], "fusion": ...}: for a hybrid query, what each retriever
-    /// found before fusion (depth, found, scores: (lowest, highest)), how many both found, and how
-    /// many were fused.
-    #[pyo3(signature = (text=None, vector=None, filter=None, limit=10, order_by=None, all_words=false, nprobe=0, snippet=240, with_text=true, text_weight=0.5, fusion="convex", sparse=None, text_candidates=0, vector_candidates=0, sparse_candidates=0, timeout=None, typing=0))]
+    /// As `query`, returning {"hits": [...], "fusion": ...}: for a fused query (hybrid, or of
+    /// several vector fields), what each retriever found before fusion (depth, found, scores:
+    /// (lowest, highest)), "vectors" each vector field's, how many more than one found ("both"),
+    /// and how many were fused.
+    #[pyo3(signature = (text=None, vector=None, filter=None, limit=10, order_by=None, all_words=false, nprobe=0, snippet=240, with_text=true, text_weight=0.5, fusion="convex", sparse=None, text_candidates=0, vector_candidates=0, sparse_candidates=0, timeout=None, typing=0, offset=0, vectors=None, vector_weights=None))]
     #[allow(clippy::too_many_arguments)]
-    fn explain(&self, py: Python<'_>, text: Option<String>, vector: Option<&Bound<'_, PyAny>>, filter: Option<&PyFilter>, limit: usize, order_by: Option<String>, all_words: bool, nprobe: usize, snippet: usize, with_text: bool, text_weight: f32, fusion: &str, sparse: Option<&Bound<'_, PyAny>>, text_candidates: usize, vector_candidates: usize, sparse_candidates: usize, timeout: Option<f64>, typing: usize) -> PyResult<Py<PyDict>> {
-        run_query(py, &self.ns, Some(&self.snap), text, vector, filter, limit, order_by, all_words, nprobe, snippet, with_text, text_weight, fusion, sparse, text_candidates, vector_candidates, sparse_candidates, timeout, typing, true).and_then(|r| explained(py, r))
+    fn explain(&self, py: Python<'_>, text: Option<String>, vector: Option<&Bound<'_, PyAny>>, filter: Option<&PyFilter>, limit: usize, order_by: Option<String>, all_words: bool, nprobe: usize, snippet: usize, with_text: bool, text_weight: f32, fusion: &str, sparse: Option<&Bound<'_, PyAny>>, text_candidates: usize, vector_candidates: usize, sparse_candidates: usize, timeout: Option<f64>, typing: usize, offset: usize, vectors: Option<&Bound<'_, PyAny>>, vector_weights: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyDict>> {
+        run_query(py, &self.ns, Some(&self.snap), text, vector, filter, limit, order_by, all_words, nprobe, snippet, with_text, text_weight, fusion, sparse, text_candidates, vector_candidates, sparse_candidates, timeout, typing, offset, vectors, vector_weights, true).and_then(|r| explained(py, r))
     }
 
     fn get<'py>(&self, py: Python<'py>, key: u64) -> PyResult<Option<Bound<'py, PyDict>>> {
@@ -913,6 +1145,12 @@ impl PySnapshot {
             Ok(d)
         })
         .transpose()
+    }
+
+    /// As `Namespace.document`, on the snapshot.
+    fn document<'py>(&self, py: Python<'py>, key: u64) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let doc = py.detach(|| self.snap.document(key));
+        doc.map(|d| document_dict(py, d)).transpose()
     }
 
     fn versions(&self, py: Python<'_>) -> HashMap<u64, u64> {

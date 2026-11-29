@@ -16,7 +16,7 @@ fn dir(name: &str) -> std::path::PathBuf {
 }
 
 fn doc(key: u64, text: &str) -> Doc {
-    Doc { key, version: 1, passages: vec![vec![text.to_string()]], attrs: Vec::new(), vector: None }
+    Doc { key, version: 1, passages: vec![vec![text.to_string()]], attrs: Vec::new(), vectors: Vec::new() }
 }
 
 #[test]

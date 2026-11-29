@@ -32,7 +32,7 @@ extern "C" {
 typedef struct hinny_db hinny_db;
 typedef struct hinny_namespace hinny_namespace;
 
-/* The library's version, "0.3.0". Not to be freed. */
+/* The library's version, "0.4.0". Not to be freed. */
 const char *hinny_version(void);
 
 /* Frees a string a function here returned (or stored in `error`). NULL is fine. */
@@ -54,7 +54,7 @@ char *hinny_namespaces(hinny_db *db, char **error);
  * Opens a namespace, creating it with this schema or checking the schema against the one it has
  * (fields and attributes may be added; kinds and vector dimensions can't change). The schema:
  *
- *   {"text":    [{"name": "title", "boost": 2.0}, {"name": "body", "language": "english"}],
+ *   {"text":    [{"name": "title", "boost": 2.0}, {"name": "body", "language": "english", "stopwords": true}],
  *    "sparse":  ["terms"],            learned-sparse fields: weighted terms, not text
  *    "ints":    ["year"],             64-bit integer attributes
  *    "floats":  ["score"],            64-bit floating-point attributes
@@ -64,7 +64,10 @@ char *hinny_namespaces(hinny_db *db, char **error);
  *    "store_text": true}              keep the text for results and snippets (the default)
  *
  * Every part is optional. "boost" defaults to 1; "language" (english, german, french, ...) stems
- * words and drops its stopwords, and without it words are matched as written, lowercased.
+ * words and drops its stopwords (unless "stopwords": false), and without it words are matched as
+ * written, lowercased.
+ * To put a sparse field before a text field, include {"name": "terms", "sparse": true} in
+ * "text" at that position. The top-level "sparse" array appends fields after the inline fields.
  *
  * Vectors are compared by cosine similarity unless the schema names another metric, the one the
  * model that made them was trained for:
@@ -77,9 +80,38 @@ char *hinny_namespaces(hinny_db *db, char **error);
  * the dot product for "dot". Under "euclidean" and "dot" vectors are kept as they are given, not
  * normalized, in half precision.
  *
+ * A document can have more than one embedding (of its title and of its body, of an image and of
+ * its caption): named vector fields, beside the default "vector" or without it, each with its own
+ * dimensions and metric:
+ *
+ *    "vectors": [{"name": "title", "dimensions": 384, "metric": "dot"},
+ *                {"name": "image", "dimensions": 512}]                 metric: cosine unless named
+ *
+ * The array's order is the fields' order in the index: fields may be added at the end, never
+ * moved or changed. For convenience "vectors" may be an object, {"image": 512, "title":
+ * {"dimensions": 384, "metric": "dot"}}, whose fields are taken in the order of their names. A
+ * vector field's name is its own: no text field or attribute may have it. hinny_namespace_schema
+ * writes a default vector declared after named fields as an entry named "" in "vectors", at its
+ * place (with "vector" too); given back, the two must agree.
+ *
  * With a NULL schema, opens a namespace that exists as it is (an error if there is none).
  */
 hinny_namespace *hinny_namespace_open(hinny_db *db, const char *name, const char *schema, char **error);
+
+/*
+ * Opens an existing namespace for reading only: takes no lock, writes fail with an error, and
+ * sees the state as of opening until hinny_namespace_refresh reloads changes from disk.
+ */
+hinny_namespace *hinny_namespace_open_read_only(hinny_db *db, const char *name, char **error);
+
+/*
+ * Refreshes a read-only namespace handle if files on disk have changed. Returns 1 if reloaded,
+ * 0 if unchanged (or on a writable handle), -1 on an error.
+ */
+int hinny_namespace_refresh(hinny_namespace *ns, char **error);
+
+/* The namespace's schema as JSON (free with hinny_free_string). */
+char *hinny_namespace_schema(hinny_namespace *ns, char **error);
 
 /*
  * Deletes a namespace and everything in it. It must not be open: close every handle of it first
@@ -103,14 +135,18 @@ void hinny_namespace_close(hinny_namespace *ns);
  *    "floats":  {"score": 0.75},
  *    "strings": {"kind": "pdf"},
  *    "tags":    {"labels": ["tax", "2025"]},
- *    "vector":  [0.1, 0.9, 0.0]}      optional, instead of the `vector` argument (see below)
+ *    "vector":  [0.1, 0.9, 0.0],      optional, instead of the `vector` argument (see below)
+ *    "vectors": {"title": [0.2, 0.8]},             named vector fields' vectors, as numbers
+ *    "vectors_b64": {"image": "AACAPwAAAAA="}}     or as base64 (see below), each field in one
  *
  * `vector` is the document's embedding, `dimensions` floats (NULL and 0 for none). 0 on success.
  * A document may carry its embedding inside instead, as "vector" (numbers) or "vector_b64"
  * (base64 of the little-endian 32-bit floats: a quarter of the bytes of the same numbers in
  * JSON, and no number parsing): how documents in a batch (hinny_apply) have theirs. Inside or
  * as the argument, not both: a document with an embedding inside and a `vector` argument too is
- * an error.
+ * an error. The argument and "vector" are the default vector; named vector fields' vectors are
+ * always inside, in "vectors" or "vectors_b64" (a field in both is an error, and so is one named
+ * "": the default vector is "vector"). A document may have any of the schema's vector fields.
  */
 int hinny_upsert(hinny_namespace *ns, const char *document, const float *vector, size_t dimensions, char **error);
 
@@ -125,16 +161,19 @@ int hinny_delete(hinny_namespace *ns, uint64_t key, char **error);
 
 /*
  * Changes part of the document with a key and leaves the rest: the text fields, attributes and
- * vector the patch names are replaced, those it lists in "remove" are taken away, and the
- * document's other fields and its version stay as they are. The patch has a document's parts
- * but the key, and "remove":
+ * vector the patch names are replaced, those it lists in "remove" are taken away (the vector
+ * with "clear_vector"), and the document's other fields and its version stay as they are. The
+ * patch has a document's parts but the key, "remove" and "clear_vector":
  *
  *   {"strings": {"state": "final"},
  *    "text":    {"body": "..."},
  *    "ints":    {"year": 2026},       also "floats", "tags", "vector" or "vector_b64"
+ *    "vectors": {"title": [0.2, 0.8]},     named vectors replaced (or "vectors_b64"); the
+ *                                     document's other vectors stay as they are
  *    "sparse":  {"terms": {"lease": 1.4}},
  *    "version": 8,                    optional: a new version
- *    "remove":  ["owner", "note"]}    attributes or text fields to take away
+ *    "remove":  ["owner", "image"],   attributes, text fields or named vectors to take away
+ *    "clear_vector": true}            takes the default vector away; not with one given
  *
  * A sparse field's terms aren't kept as they were given, so in a namespace with sparse fields a
  * patch must give each one's terms again in "sparse" or name the field in "remove": one that does
@@ -176,6 +215,19 @@ int hinny_delete_if(hinny_namespace *ns, uint64_t key, const char *condition, ch
 char *hinny_get(hinny_namespace *ns, uint64_t key, char **error);
 
 /*
+ * A document whole, as stored, or NULL without an error if there is no document with that key:
+ *
+ *   {"key": 1, "version": 7, "attributes": {"year": 2025}, "text": {"body": "..."},
+ *    "vector": [0.6, 0.8],            only when it has one
+ *    "vectors": {"title": [1.0, 0.0]}}    named vectors, in the schema's order: only when it has some
+ *
+ * Vectors are as stored: in half precision, and normalized for cosine.
+ * Keys and versions are 64-bit JSON numbers. Use a lossless parser for values above
+ * JavaScript's safe integer limit (2^53 - 1).
+ */
+char *hinny_document(hinny_namespace *ns, uint64_t key, char **error);
+
+/*
  * Searches. Any of text, vector, sparse terms and a filter, together or alone; with more than
  * one retriever the results are fused into one ranking.
  *
@@ -183,6 +235,8 @@ char *hinny_get(hinny_namespace *ns, uint64_t key, char **error);
  *    "sparse": {"terms": {"lease": 1.0}},
  *    "filter": {"and": [{"eq": ["kind", "pdf"]}, {"range": ["year", 2020, null]}]},
  *    "limit": 10,                     default 10
+ *    "offset": 0,                     results skipped first, for a page: offset 10 and limit 10
+ *                                     are results 11 to 20 of a limit of 20
  *    "all_words": false,              every word must match
  *    "typing": 32,                    the last word is still being typed: it also matches the
  *                                     words that start with it, the 32 most common ("tax ret"
@@ -192,17 +246,25 @@ char *hinny_get(hinny_namespace *ns, uint64_t key, char **error);
  *    "text_weight": 0.5,              the text's share in a convex fusion
  *    "with_text": true, "snippet": 240,
  *    "nprobe": 0,                     clusters to probe; 0 for the calibrated default
+ *    "vectors": {"title": [0.2, 0.8]},     named vector fields to search, by their vectors
+ *    "vectors_b64": {"image": "..."},      (or base64), each field in one of the two
+ *    "vector_weights": {"title": 2, "": 1},    each field's share of the vectors' part ("" is the
+ *                                     default vector; 1 for each unless given)
  *    "timeout_ms": 50}                give up (with an error) after this long
  *
- * Filters: {"eq": [name, value]}, {"in": [name, [values]]}, {"range": [name, min, max]} (numbers,
- * inclusive, null for an open end), {"prefix": [name, "..."]}, {"contains": [name, "..."]},
- * {"glob": [name, "pattern"]}, {"iglob": [name, "pattern"]} (the whole string matches the pattern:
- * "*" is any run of characters, "?" any one, a backslash takes the next as itself; iglob ignores
- * case),
- * {"exists": name}, {"and": [..]}, {"or": [..]}, {"not": {..}}. On tags a condition holds if it
- * holds for one of them: {"eq": ["labels", "tax"]} is "has the tag", {"in": [..]} "has one of".
+ * Filters: {"eq": [name, value]}, {"ne": [name, value]}, {"in": [name, [values]]},
+ * {"gt": [name, number]}, {"gte": [name, number]}, {"lt": [name, number]}, {"lte": [name, number]},
+ * {"range": [name, min, max]} (numbers, inclusive, null for an open end), {"prefix": [name, "..."]},
+ * {"contains": [name, "..."]}, {"glob": [name, "pattern"]}, {"iglob": [name, "pattern"]} (the whole
+ * string matches the pattern: "*" is any run of characters, "?" any one, a backslash takes the next
+ * as itself; iglob ignores case), {"has_all": [name, [tags]]}, {"exists": name}, {"and": [..]},
+ * {"or": [..]}, {"not": {..}}. On tags a condition holds if it holds for one of them:
+ * {"eq": ["labels", "tax"]} is "has the tag", {"in": [..]} "has one of", {"has_all": [..]} "has all".
  *
- * `vector` is the query's embedding, `dimensions` floats (NULL and 0 for none).
+ * `vector` is the query's embedding, `dimensions` floats (NULL and 0 for none): the default
+ * vector's. One vector field searched alone ranks by its scores; several (the default vector
+ * among them if `vector` is given) are fused as "fusion" says, and with text the query is hybrid:
+ * the text has "text_weight" and the vector fields share the rest by "vector_weights".
  *
  * Returns a JSON array, best first:
  *
@@ -210,9 +272,35 @@ char *hinny_get(hinny_namespace *ns, uint64_t key, char **error);
  *     "attributes": {"year": 2025, "kind": "pdf"}, "text": {"body": "..."},
  *     "snippet": {"field": "body", "text": "...", "highlights": [[4, 9]]}}]
  *
+ * "vector_score" is the default vector's score when the query searched it, else the one named
+ * field's it searched alone. If the query searches a named field, each hit with a vector score
+ * has "vector_scores" with the scores of the fields that found it, for example
+ * {"": 0.77, "title": 0.91} or {"": 0.77} ("" is the default vector).
+ *
+ * Highlight ranges `[start, end]` are UTF-8 byte offsets into `snippet.text`.
  * Keys are JSON numbers up to 2^64 - 1: read them as 64-bit integers, not as doubles.
  */
 char *hinny_query(hinny_namespace *ns, const char *query, const float *vector, size_t dimensions, char **error);
+
+/*
+ * As hinny_query, returning {"hits": [...], "fusion": ...} with per-retriever depths, counts,
+ * raw score ranges, and overlap for hybrid queries (fusion is null for single-retriever queries):
+ *
+ *   {"lexical": {"depth": 40, "found": 12, "scores": [1.2, 7.9]}, "vector": {..},
+ *    "vectors": {"": {..}, "title": {..}},    each vector field searched, with named ones only
+ *    "both": 5, "fused": 30}
+ *
+ * "both" counts the candidates more than one retriever found.
+ */
+char *hinny_explain(hinny_namespace *ns, const char *query, const float *vector, size_t dimensions, char **error);
+
+/* Every document's version as JSON: {"<key>": version, ...} (free with hinny_free_string).
+ * Versions are 64-bit JSON numbers and can exceed JavaScript's safe integer limit (2^53 - 1).
+ */
+char *hinny_versions(hinny_namespace *ns, char **error);
+
+/* Sets writer limits (max_batch_bytes, flush_bytes); pass 0 to leave a limit unchanged. */
+int hinny_set_limits(hinny_namespace *ns, size_t max_batch_bytes, size_t flush_bytes, char **error);
 
 /*
  * Deletes every document that passes a filter (as in a query): a user's, the expired. All of
@@ -255,7 +343,11 @@ hinny_namespace *hinny_namespace_fork(hinny_namespace *ns, const char *name, cha
 /* Merges everything into one segment: the fastest layout to search, after a bulk load. */
 int hinny_optimize(hinny_namespace *ns, char **error);
 
-/* Counts, as JSON: {"documents": .., "segments": .., "in_memory": .., "merging": .., ...}. */
+/*
+ * Counts, as JSON: {"documents": .., "segments": .., "in_memory": .., "merging": .., ...}. With
+ * named vector fields, "vector_fields": [{"name", "dimensions", "metric", "generations",
+ * "clusters"}, ...] in the index's order.
+ */
 char *hinny_stats(hinny_namespace *ns, char **error);
 
 /*

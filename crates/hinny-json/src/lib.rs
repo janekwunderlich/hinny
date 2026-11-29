@@ -7,8 +7,10 @@
 //! what was wrong and what was expected. The engine's own errors (`std::io::Error`) come from the
 //! calls the caller makes with what this crate builds.
 
+use std::collections::HashMap;
+
 use hinny::index::{Stats, Verified};
-use hinny::{Analyzer, Change, Document, Filter, Fusion, Hit, Language, Metric, Namespace, Patch, Query, Schema, Value};
+use hinny::{Analyzer, Change, Document, Filter, Fusion, FusionStats, Hit, Language, Metric, Namespace, Number, Patch, Query, Schema, StoredDocument, Value};
 use hinny::{Kind, Snippet};
 use serde_json::{Map, Value as Json, json};
 
@@ -48,24 +50,44 @@ pub fn schema_from(value: &Json) -> Fallible<Schema> {
     let fields = object(value, "the schema")?;
     let mut schema = Schema::new();
     for (name, _) in fields {
-        if !["text", "sparse", "ints", "floats", "strings", "tags", "vector", "store_text"].contains(&name.as_str()) {
-            return Err(format!("the schema has no part {name:?} (text, sparse, ints, floats, strings, tags, vector, store_text)"));
+        if !["text", "sparse", "ints", "floats", "strings", "tags", "vector", "vectors", "store_text"].contains(&name.as_str()) {
+            return Err(format!("the schema has no part {name:?} (text, sparse, ints, floats, strings, tags, vector, vectors, store_text)"));
         }
     }
     if let Some(texts) = fields.get("text") {
         for field in texts.as_array().ok_or("the schema's text must be an array")? {
-            // A name alone, or {"name", "boost", "language"}.
-            let (name, boost, language) = match field {
-                Json::String(name) => (name.as_str(), 1.0, None),
-                Json::Object(f) => (
-                    f.get("name").and_then(Json::as_str).ok_or("a text field needs a name")?,
-                    f.get("boost").map(|b| b.as_f64().ok_or("a text field's boost must be a number")).transpose()?.unwrap_or(1.0) as f32,
-                    f.get("language").filter(|l| !l.is_null()).map(|l| l.as_str().ok_or("a text field's language must be a name")).transpose()?,
-                ),
+            // A name alone, a text analyzer, or an inline sparse field.
+            let (name, boost, language, stopwords) = match field {
+                Json::String(name) => (name.as_str(), 1.0, None, None),
+                Json::Object(f) => {
+                    for k in f.keys() {
+                        if !["name", "boost", "language", "stopwords", "sparse"].contains(&k.as_str()) {
+                            return Err(format!("a text field has no part {k:?} (name, boost, language, stopwords, sparse)"));
+                        }
+                    }
+                    let name = f.get("name").and_then(Json::as_str).ok_or("a text field needs a name")?;
+                    if f.get("sparse").map(|s| s.as_bool().ok_or("a text field's sparse must be true or false")).transpose()? == Some(true) {
+                        if f.keys().any(|k| k != "name" && k != "sparse") {
+                            return Err("an inline sparse field takes only name and sparse".into());
+                        }
+                        schema = schema.sparse(name);
+                        continue;
+                    }
+                    (
+                        name,
+                        f.get("boost").map(|b| b.as_f64().ok_or("a text field's boost must be a number")).transpose()?.unwrap_or(1.0) as f32,
+                        f.get("language").filter(|l| !l.is_null()).map(|l| l.as_str().ok_or("a text field's language must be a name")).transpose()?,
+                        f.get("stopwords").filter(|s| !s.is_null()).map(|s| s.as_bool().ok_or("a text field's stopwords must be true or false")).transpose()?,
+                    )
+                }
                 _ => return Err("a text field must be a name or an object".to_string()),
             };
             schema = match language {
-                Some(l) => schema.text_with(name, boost, Analyzer::language(Language::from_name(l).ok_or_else(|| format!("no analyzer for the language {l:?}"))?)),
+                Some(l) => {
+                    let lang = Language::from_name(l).ok_or_else(|| format!("no analyzer for the language {l:?}"))?;
+                    let analyzer = Analyzer::language(lang).without_stopwords(stopwords.unwrap_or(true));
+                    schema.text_with(name, boost, analyzer)
+                }
                 None => schema.text(name, boost),
             };
         }
@@ -85,9 +107,17 @@ pub fn schema_from(value: &Json) -> Fallible<Schema> {
     for name in names(fields.get("tags"), "the schema's tags")? {
         schema = schema.tags(&name);
     }
-    if let Some(v) = fields.get("vector").filter(|d| !d.is_null()) {
-        let (dims, metric) = vector_part(v)?;
-        schema = schema.vector_with(dims, metric);
+    let default = fields.get("vector").filter(|d| !d.is_null()).map(|v| vector_part(v, "the schema's vector")).transpose()?;
+    let named = vector_fields(fields.get("vectors"))?;
+    // The default vector goes first, unless "vectors" names its place with an entry named "".
+    let placed = named.iter().find(|(n, _, _)| n.is_empty());
+    match (default, placed) {
+        (Some((dims, metric)), Some((_, d, m))) if (dims, metric) != (*d, *m) => return Err(format!("the schema's vector is {} and its vectors' \"\" entry is {}: the default vector given twice, differently; give one", vector_described(dims, metric), vector_described(*d, *m))),
+        (Some((dims, metric)), None) => schema = schema.vector_with(dims, metric),
+        _ => {}
+    }
+    for (name, dims, metric) in named {
+        schema = if name.is_empty() { schema.vector_with(dims, metric) } else { schema.vector_named_with(&name, dims, metric) };
     }
     if let Some(store) = fields.get("store_text") {
         schema = schema.store_text(store.as_bool().ok_or("the schema's store_text must be true or false")?);
@@ -95,24 +125,73 @@ pub fn schema_from(value: &Json) -> Fallible<Schema> {
     Ok(schema)
 }
 
-/// A schema's vector: a number of dimensions (compared by cosine), or {"dimensions", "metric"}
-/// with the metric "cosine", "euclidean" or "dot".
-fn vector_part(value: &Json) -> Fallible<(usize, Metric)> {
-    let dimensions = |d: Option<&Json>| -> Fallible<usize> { d.and_then(Json::as_u64).filter(|d| *d > 0).map(|d| d as usize).ok_or_else(|| "the schema's vector must be a number of dimensions, or {\"dimensions\": n, \"metric\": name}".to_string()) };
+/// A schema's vector (`what` says which): a number of dimensions (compared by cosine), or
+/// {"dimensions", "metric"} with the metric "cosine", "euclidean" or "dot".
+fn vector_part(value: &Json, what: &str) -> Fallible<(usize, Metric)> {
+    vector_part_with(value, what, &[])
+}
+
+/// `vector_part`, with the other parts an object may have besides dimensions and metric (which
+/// the caller reads).
+fn vector_part_with(value: &Json, what: &str, also: &[&str]) -> Fallible<(usize, Metric)> {
+    let dimensions = |d: Option<&Json>| -> Fallible<usize> { d.and_then(Json::as_u64).filter(|d| *d > 0).map(|d| d as usize).ok_or_else(|| format!("{what} must be a number of dimensions, or {{\"dimensions\": n, \"metric\": name}}")) };
     let Json::Object(parts) = value else { return Ok((dimensions(Some(value))?, Metric::Cosine)) };
     for name in parts.keys() {
-        if !["dimensions", "metric"].contains(&name.as_str()) {
-            return Err(format!("the schema's vector has no part {name:?} (dimensions, metric)"));
+        if !["dimensions", "metric"].contains(&name.as_str()) && !also.contains(&name.as_str()) {
+            let known: Vec<&str> = also.iter().copied().chain(["dimensions", "metric"]).collect();
+            return Err(format!("{what} has no part {name:?} ({})", known.join(", ")));
         }
     }
     let metric = match parts.get("metric").filter(|m| !m.is_null()) {
         None => Metric::Cosine,
         Some(m) => {
-            let name = m.as_str().ok_or("the schema's vector metric must be a name (cosine, euclidean, dot)")?;
+            let name = m.as_str().ok_or_else(|| format!("{what}'s metric must be a name (cosine, euclidean, dot)"))?;
             Metric::from_name(name).ok_or_else(|| format!("no vector metric {name:?} (cosine, euclidean, dot)"))?
         }
     };
     Ok((dimensions(parts.get("dimensions"))?, metric))
+}
+
+/// A vector's dimensions and metric in words, for an error: `384 (cosine)`.
+fn vector_described(dims: usize, metric: Metric) -> String {
+    format!("{dims} ({})", metric.name())
+}
+
+/// A schema's named vector fields, in the order the index numbers them: an array of
+/// {"name", "dimensions", "metric"} (the metric optional: cosine), or for convenience an object
+/// {"name": dimensions or {"dimensions", "metric"}}, whose fields come in the order of their
+/// names (a JSON object's own order isn't kept). An entry named "" is the default vector's place
+/// among them (`schema_json` writes one when the default vector isn't the first field).
+fn vector_fields(value: Option<&Json>) -> Fallible<Vec<(String, usize, Metric)>> {
+    let shape = "the schema's vectors must be an array of {\"name\", \"dimensions\", \"metric\"}, or an object of {\"name\": dimensions}";
+    let fields: Vec<(String, usize, Metric)> = match value.filter(|v| !v.is_null()) {
+        None => return Ok(Vec::new()),
+        Some(Json::Array(entries)) => entries
+            .iter()
+            .map(|entry| {
+                if !entry.is_object() {
+                    return Err(shape.to_string());
+                }
+                let name = entry.get("name").ok_or("each of the schema's vectors needs a name")?.as_str().ok_or("a vector field's name must be a string")?;
+                let (dims, metric) = vector_part_with(entry, &format!("the schema's vector field {name:?}"), &["name"])?;
+                Ok((name.to_string(), dims, metric))
+            })
+            .collect::<Fallible<_>>()?,
+        Some(Json::Object(entries)) => entries
+            .iter()
+            .map(|(name, part)| {
+                let (dims, metric) = vector_part(part, &format!("the schema's vector field {name:?}"))?;
+                Ok((name.clone(), dims, metric))
+            })
+            .collect::<Fallible<_>>()?,
+        Some(_) => return Err(shape.to_string()),
+    };
+    for (i, (name, _, _)) in fields.iter().enumerate() {
+        if fields[..i].iter().any(|(n, _, _)| n == name) {
+            return Err(format!("the schema's vectors have {name:?} twice"));
+        }
+    }
+    Ok(fields)
 }
 
 /// Weighted terms, {"term": weight}.
@@ -135,7 +214,7 @@ pub fn vector_b64(value: &Json, what: &str) -> Fallible<Vec<f32>> {
     if bytes.len() % 4 != 0 {
         return Err(format!("{what} holds {} bytes, not a whole number of 32-bit floats (4 bytes each)", bytes.len()));
     }
-    Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+    Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
 }
 
 /// Decodes standard base64; `None` if it isn't. A dozen lines instead of a dependency.
@@ -180,10 +259,35 @@ pub fn take_vector(parts: &mut Map<String, Json>, what: &str) -> Fallible<Option
     }
 }
 
-/// A document; `vector` is its embedding when it isn't in the JSON.
+/// The named vectors of a document, patch or query (`what`): "vectors" {"name": [numbers]} and
+/// "vectors_b64" {"name": "<base64>"}, each field in one of them. The default vector isn't one of
+/// them: it is "vector" or "vector_b64", so "" is refused here.
+pub fn named_vectors(parts: &Map<String, Json>, what: &str) -> Fallible<Vec<(String, Vec<f32>)>> {
+    let mut out: Vec<(String, Vec<f32>)> = Vec::new();
+    for (part, encoded) in [("vectors", false), ("vectors_b64", true)] {
+        let Some(given) = parts.get(part).filter(|v| !v.is_null()) else { continue };
+        let shape = if encoded { "{\"name\": \"<base64>\"}" } else { "{\"name\": [numbers]}" };
+        let fields = given.as_object().ok_or_else(|| format!("{what}'s {part} must be an object, {shape}"))?;
+        for (name, v) in fields {
+            if name.is_empty() {
+                let default = if encoded { "vector_b64" } else { "vector" };
+                return Err(format!("{what}'s {part} has a vector named \"\": the default vector is {default}, not one of {part}"));
+            }
+            if out.iter().any(|(n, _)| n == name) {
+                return Err(format!("{what} has the vector {name:?} in both vectors and vectors_b64; give one"));
+            }
+            let field = format!("{what}'s {part} {name:?}");
+            out.push((name.clone(), if encoded { vector_b64(v, &field)? } else { vector(v, &field)? }));
+        }
+    }
+    Ok(out)
+}
+
 /// The most completions of a last word a query in JSON may ask for (`"typing"`).
 pub const MAX_TYPING: usize = 1000;
 
+/// A document; `vector` is its default vector when it isn't in the JSON. Its named vectors are
+/// "vectors" and "vectors_b64" (`named_vectors`).
 pub fn document(value: &Json, vector: Option<Vec<f32>>) -> Fallible<Document> {
     let fields = object(value, "a document")?;
     let mut doc = Document::new(key(fields.get("key").ok_or("a document needs a key")?)?);
@@ -197,7 +301,7 @@ pub fn document(value: &Json, vector: Option<Vec<f32>>) -> Fallible<Document> {
     for (name, part) in fields {
         match name.as_str() {
             "key" => {}
-            "version" => doc = doc.version(part.as_u64().ok_or("a document's version must be a non-negative integer")?),
+            "version" => doc = doc.version(key(part).map_err(|_| "a document's version must be a non-negative integer".to_string())?),
             "text" => {
                 for (field, text) in object(part, "a document's text")? {
                     doc = doc.text(field, text.as_str().ok_or_else(|| format!("the text of {field:?} must be a string"))?);
@@ -230,8 +334,12 @@ pub fn document(value: &Json, vector: Option<Vec<f32>>) -> Fallible<Document> {
             }
             "vector" => doc = doc.vector(self::vector(part, "a document's vector")?),
             "vector_b64" => doc = doc.vector(vector_b64(part, "a document's vector_b64")?),
-            other => return Err(format!("a document has no part {other:?} (key, version, text, sparse, ints, floats, strings, tags, vector, vector_b64)")),
+            "vectors" | "vectors_b64" => {}
+            other => return Err(format!("a document has no part {other:?} (key, version, text, sparse, ints, floats, strings, tags, vector, vector_b64, vectors, vectors_b64)")),
         }
+    }
+    for (name, v) in named_vectors(fields, "a document")? {
+        doc = doc.vector_named(&name, v);
     }
     Ok(match vector {
         Some(v) => doc.vector(v),
@@ -240,19 +348,34 @@ pub fn document(value: &Json, vector: Option<Vec<f32>>) -> Fallible<Document> {
 }
 
 /// A patch: the parts of a document that are to change, as a document's but without the key
-/// (`version`, `text`, `sparse`, `ints`, `floats`, `strings`, `tags`, `vector` or `vector_b64`),
-/// and `"remove": [names]` of the text fields and attributes to take away. `vector` is the patch's
-/// embedding when it isn't in the JSON. In a namespace with sparse fields, a patch gives each
-/// one's terms again or removes it: they aren't kept as they were given.
+/// (`version`, `text`, `sparse`, `ints`, `floats`, `strings`, `tags`, `vector` or `vector_b64`,
+/// `vectors`, `vectors_b64`), `"remove": [names]` of the text fields, attributes and named
+/// vectors to take away, and `"clear_vector": true` to take the default vector away. `vector` is the patch's embedding when it isn't in the JSON. In a
+/// namespace with sparse fields, a patch gives each one's terms again or removes it: they aren't
+/// kept as they were given.
 pub fn patch(value: &Json, vector: Option<Vec<f32>>) -> Fallible<Patch> {
     let fields = object(value, "a patch")?;
     let mut patch = Patch::new();
     if fields.contains_key("vector") && fields.contains_key("vector_b64") {
         return Err("a patch has both vector and vector_b64; give one".to_string());
     }
+    if vector.is_some() && (fields.contains_key("vector") || fields.contains_key("vector_b64")) {
+        return Err("a patch's vector is given twice: inside the patch and beside it; give one".to_string());
+    }
+    let clear = match fields.get("clear_vector") {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(b)) => *b,
+        Some(_) => return Err("a patch's clear_vector must be true or false".to_string()),
+    };
+    if clear && (vector.is_some() || fields.contains_key("vector") || fields.contains_key("vector_b64")) {
+        return Err("a patch both gives a vector and clears it (clear_vector); give one".to_string());
+    }
+    if clear {
+        patch = patch.clear_vector();
+    }
     for (name, part) in fields {
         match name.as_str() {
-            "version" => patch = patch.version(part.as_u64().ok_or("a patch's version must be a non-negative integer")?),
+            "version" => patch = patch.version(key(part).map_err(|_| "a patch's version must be a non-negative integer".to_string())?),
             "text" => {
                 for (field, text) in object(part, "a patch's text")? {
                     patch = patch.text(field, text.as_str().ok_or_else(|| format!("the text of {field:?} must be a string"))?);
@@ -285,13 +408,18 @@ pub fn patch(value: &Json, vector: Option<Vec<f32>>) -> Fallible<Patch> {
             }
             "vector" => patch = patch.vector(self::vector(part, "a patch's vector")?),
             "vector_b64" => patch = patch.vector(vector_b64(part, "a patch's vector_b64")?),
+            "vectors" | "vectors_b64" => {}
             "remove" => {
                 for name in names(Some(part), "a patch's remove")? {
                     patch = patch.remove(&name);
                 }
             }
-            other => return Err(format!("a patch has no part {other:?} (version, text, sparse, ints, floats, strings, tags, vector, vector_b64, remove)")),
+            "clear_vector" => {}
+            other => return Err(format!("a patch has no part {other:?} (version, text, sparse, ints, floats, strings, tags, vector, vector_b64, vectors, vectors_b64, remove, clear_vector)")),
         }
+    }
+    for (name, v) in named_vectors(fields, "a patch")? {
+        patch = patch.vector_named(&name, v);
     }
     Ok(match vector {
         Some(v) => patch.vector(v),
@@ -323,13 +451,19 @@ pub fn scalar(value: &Json) -> Fallible<Value> {
 
 pub fn filter(value: &Json) -> Fallible<Filter> {
     let parts = object(value, "a filter")?;
-    let (op, arg) = parts.iter().next().filter(|_| parts.len() == 1).ok_or("a filter is an object with one of eq, in, range, prefix, contains, glob, iglob, exists, and, or, not")?;
+    let (op, arg) = parts.iter().next().filter(|_| parts.len() == 1).ok_or("a filter is an object with one of eq, ne, in, gt, gte, lt, lte, range, prefix, contains, glob, iglob, has_all, exists, and, or, not")?;
     // [name, ...]: the attribute and the rest.
     let named = |n: usize| -> Fallible<(String, &[Json])> {
         let a = arg.as_array().filter(|a| a.len() == n).ok_or_else(|| format!("{op} takes [name{}]", if n == 3 { ", min, max" } else { ", value" }))?;
         Ok((a[0].as_str().ok_or_else(|| format!("{op}: the attribute's name must be a string"))?.to_string(), &a[1..]))
     };
     let string = |v: &Json| v.as_str().map(str::to_string).ok_or_else(|| format!("{op} takes a string"));
+    let number = |v: &Json| -> Fallible<Number> {
+        match v {
+            Json::Number(n) => n.as_i64().map(Number::Int).or_else(|| n.as_f64().map(Number::Float)).ok_or_else(|| format!("{op} takes a number")),
+            _ => Err(format!("{op} takes a number")),
+        }
+    };
     let list = || -> Fallible<Vec<Filter>> { arg.as_array().ok_or_else(|| format!("{op} takes an array of filters"))?.iter().map(filter).collect() };
     let whole = |v: &Json| v.is_null() || v.as_i64().is_some();
     let end = |v: &Json| -> Fallible<Option<i64>> { if v.is_null() { Ok(None) } else { v.as_i64().map(Some).ok_or_else(|| "a range's ends must be numbers or null".to_string()) } };
@@ -339,9 +473,29 @@ pub fn filter(value: &Json) -> Fallible<Filter> {
             let (name, rest) = named(2)?;
             Filter::Eq(name, scalar(&rest[0])?)
         }
+        "ne" => {
+            let (name, rest) = named(2)?;
+            Filter::Not(Box::new(Filter::Eq(name, scalar(&rest[0])?)))
+        }
         "in" => {
             let (name, rest) = named(2)?;
             Filter::In(name, rest[0].as_array().ok_or("in takes [name, [values]]")?.iter().map(scalar).collect::<Fallible<_>>()?)
+        }
+        "gt" => {
+            let (name, rest) = named(2)?;
+            hinny::attr(&name).gt(number(&rest[0])?)
+        }
+        "gte" => {
+            let (name, rest) = named(2)?;
+            hinny::attr(&name).gte(number(&rest[0])?)
+        }
+        "lt" => {
+            let (name, rest) = named(2)?;
+            hinny::attr(&name).lt(number(&rest[0])?)
+        }
+        "lte" => {
+            let (name, rest) = named(2)?;
+            hinny::attr(&name).lte(number(&rest[0])?)
         }
         "range" => {
             let (name, rest) = named(3)?;
@@ -362,24 +516,36 @@ pub fn filter(value: &Json) -> Fallible<Filter> {
             let (name, rest) = named(2)?;
             Filter::Glob(name, string(&rest[0])?, op == "iglob")
         }
+        "has_all" => {
+            let (name, rest) = named(2)?;
+            hinny::attr(&name).has_all(names(Some(&rest[0]), "has_all's tags")?)
+        }
         "exists" => Filter::Exists(string(arg)?),
         "and" => Filter::And(list()?),
         "or" => Filter::Or(list()?),
         "not" => Filter::Not(Box::new(filter(arg)?)),
-        other => return Err(format!("no filter {other:?} (eq, in, range, prefix, contains, glob, iglob, exists, and, or, not)")),
+        other => return Err(format!("no filter {other:?} (eq, ne, in, gt, gte, lt, lte, range, prefix, contains, glob, iglob, has_all, exists, and, or, not)")),
     })
 }
 
-/// A query on `ns`, built from its JSON; `vector` is the query's embedding. A vector inside the
-/// JSON isn't one of its parts here: a caller that allows one takes it out first (`take_vector`).
+/// A query on `ns`, built from its JSON; `vector` is the query's default vector. A default vector
+/// inside the JSON isn't one of its parts here: a caller that allows one takes it out first
+/// (`take_vector`). Named vector fields' query vectors are "vectors" and "vectors_b64"
+/// (`named_vectors`), and "vector_weights" {"name": weight} weighs the fields searched ("" the
+/// default vector).
 pub fn query<'a>(ns: &'a Namespace, value: &Json, vector: Option<Vec<f32>>) -> Fallible<Query<'a>> {
+    query_with_scores(ns, value, vector).map(|(query, _)| query)
+}
+
+/// Builds a query and reports whether its results should include per-field vector scores.
+pub fn query_with_scores<'a>(ns: &'a Namespace, value: &Json, vector: Option<Vec<f32>>) -> Fallible<(Query<'a>, bool)> {
     let parts = object(value, "the query")?;
     let mut q = ns.query();
     let number = |name: &str| -> Fallible<Option<f64>> { parts.get(name).filter(|v| !v.is_null()).map(|v| v.as_f64().ok_or_else(|| format!("the query's {name} must be a number"))).transpose() };
     let count = |name: &str| -> Fallible<Option<usize>> { parts.get(name).filter(|v| !v.is_null()).map(|v| v.as_u64().map(|n| n as usize).ok_or_else(|| format!("the query's {name} must be a non-negative integer"))).transpose() };
     let flag = |name: &str| -> Fallible<Option<bool>> { parts.get(name).filter(|v| !v.is_null()).map(|v| v.as_bool().ok_or_else(|| format!("the query's {name} must be true or false"))).transpose() };
     for name in parts.keys() {
-        if !["text", "sparse", "filter", "limit", "all_words", "typing", "order_by", "fusion", "text_weight", "with_text", "snippet", "nprobe", "timeout_ms", "text_candidates", "vector_candidates", "sparse_candidates"].contains(&name.as_str()) {
+        if !["text", "sparse", "filter", "limit", "offset", "all_words", "typing", "order_by", "fusion", "text_weight", "with_text", "snippet", "nprobe", "timeout_ms", "text_candidates", "vector_candidates", "sparse_candidates", "vectors", "vectors_b64", "vector_weights"].contains(&name.as_str()) {
             return Err(format!("a query has no part {name:?}"));
         }
     }
@@ -394,11 +560,24 @@ pub fn query<'a>(ns: &'a Namespace, value: &Json, vector: Option<Vec<f32>>) -> F
     if let Some(v) = vector {
         q = q.vector(v);
     }
+    let named = named_vectors(parts, "the query")?;
+    let include_vector_scores = !named.is_empty();
+    for (name, v) in named {
+        q = q.vector_named(&name, v);
+    }
+    if let Some(w) = parts.get("vector_weights").filter(|v| !v.is_null()) {
+        for (name, weight) in object(w, "the query's vector_weights")? {
+            q = q.vector_weight(name, weight.as_f64().ok_or_else(|| format!("the query's vector_weights: the weight of {name:?} must be a number"))? as f32);
+        }
+    }
     if let Some(f) = parts.get("filter").filter(|v| !v.is_null()) {
         q = q.filter(filter(f)?);
     }
     if let Some(n) = count("limit")? {
         q = q.limit(n);
+    }
+    if let Some(n) = count("offset")? {
+        q = q.offset(n);
     }
     if flag("all_words")? == Some(true) {
         q = q.all_words();
@@ -443,23 +622,30 @@ pub fn query<'a>(ns: &'a Namespace, value: &Json, vector: Option<Vec<f32>>) -> F
     if let Some(ms) = number("timeout_ms")? {
         q = q.deadline(std::time::Duration::from_secs_f64(ms.max(0.0) / 1000.0));
     }
-    Ok(q)
+    Ok((q, include_vector_scores))
 }
 
 // MARK: JSON out
 
-/// A schema in the form `schema` reads, so what comes out goes back in. Text fields come before
-/// sparse ones there; a schema built in Rust with a sparse field between text fields comes out
-/// in that order and can't go back in as it is. A language's analyzer is written as its name,
+/// A schema in the form `schema` reads, so what comes out goes back in. Sparse fields before
+/// the last text field are written inline to preserve their order. A language's analyzer is written as its name,
 /// which reads back with its stopwords (`Analyzer::language`). A vector compared by cosine is
-/// its number of dimensions; by another metric, {"dimensions", "metric"}.
+/// its number of dimensions; by another metric, {"dimensions", "metric"}. Named vector fields
+/// are "vectors", an array in the index's order of {"name", "dimensions"} and "metric" unless it
+/// is cosine (only when there are some, so a schema without them comes out as it always did); a
+/// default vector after a named one has its place there too, as an entry named "".
 pub fn schema_json(schema: &Schema) -> Json {
     let mut text = Vec::new();
     let mut sparse = Vec::new();
+    let last_text = (0..schema.text.len()).rfind(|&i| !schema.analysis.get(i).copied().unwrap_or_default().sparse);
     for (i, (name, boost)) in schema.text.iter().enumerate() {
         let analyzer = schema.analysis.get(i).copied().unwrap_or_default();
         if analyzer.sparse {
-            sparse.push(json!(name));
+            if last_text.is_some_and(|last| i < last) {
+                text.push(json!({"name": name, "sparse": true}));
+            } else {
+                sparse.push(json!(name));
+            }
             continue;
         }
         let mut field = Map::new();
@@ -467,6 +653,9 @@ pub fn schema_json(schema: &Schema) -> Json {
         field.insert("boost".into(), json!(boost));
         if let Some(language) = analyzer.language {
             field.insert("language".into(), json!(language.name()));
+            if !analyzer.stopwords {
+                field.insert("stopwords".into(), json!(false));
+            }
         }
         text.push(Json::Object(field));
     }
@@ -475,7 +664,7 @@ pub fn schema_json(schema: &Schema) -> Json {
         Some(d) if schema.metric != Metric::Cosine => json!({"dimensions": d, "metric": schema.metric.name()}),
         d => json!(d),
     };
-    json!({
+    let mut out = json!({
         "text": text,
         "sparse": sparse,
         "ints": of(Kind::Int),
@@ -484,7 +673,25 @@ pub fn schema_json(schema: &Schema) -> Json {
         "tags": of(Kind::Tags),
         "vector": vector,
         "store_text": schema.store_text,
-    })
+    });
+    if schema.vectors.iter().any(|f| !f.name.is_empty()) {
+        // The default vector reads back first unless its place is written.
+        let placed = schema.vectors.iter().position(|f| f.name.is_empty()).is_some_and(|i| i > 0);
+        let fields: Vec<Json> = schema
+            .vectors
+            .iter()
+            .filter(|f| placed || !f.name.is_empty())
+            .map(|f| {
+                let mut field = json!({"name": f.name, "dimensions": f.dims});
+                if f.metric != Metric::Cosine {
+                    field["metric"] = json!(f.metric.name());
+                }
+                field
+            })
+            .collect();
+        out["vectors"] = Json::Array(fields);
+    }
+    out
 }
 
 pub fn attribute_json(value: &Value) -> Json {
@@ -510,12 +717,39 @@ pub fn stored(attrs: &[(String, Value)], text: &[(String, String)]) -> Json {
     json!({"attributes": attributes(attrs), "text": texts(text)})
 }
 
+/// A document whole, as `hinny_document` returns it: {"key", "version", "attributes", "text"},
+/// "vector" when it has a default vector, and "vectors" {"name": [numbers]} when it has named ones.
+pub fn stored_document(doc: &StoredDocument) -> Json {
+    let mut out = Map::new();
+    out.insert("key".into(), json!(doc.key));
+    out.insert("version".into(), json!(doc.version));
+    out.insert("attributes".into(), attributes(&doc.attributes));
+    out.insert("text".into(), texts(&doc.text));
+    if let Some(v) = &doc.vector {
+        out.insert("vector".into(), json!(v));
+    }
+    if !doc.vectors.is_empty() {
+        out.insert("vectors".into(), Json::Object(doc.vectors.iter().map(|(n, v)| (n.clone(), json!(v))).collect()));
+    }
+    Json::Object(out)
+}
+
+/// Whether by-field results are worth writing beside the single ones: more than one field, or a
+/// named one (a namespace with only the default vector answers as it always did).
+fn by_field<T>(fields: &[(String, T)]) -> bool {
+    fields.len() > 1 || fields.iter().any(|(n, _)| !n.is_empty())
+}
+
 fn snippet(field: &str, snippet: &Snippet) -> Json {
     let highlights: Vec<Json> = snippet.highlights.iter().map(|r| json!([r.start, r.end])).collect();
     json!({"field": field, "text": snippet.text, "highlights": highlights})
 }
 
 pub fn hit(h: &Hit) -> Json {
+    hit_with_scores(h, by_field(&h.vector_scores))
+}
+
+fn hit_with_scores(h: &Hit, include_vector_scores: bool) -> Json {
     let mut out = Map::new();
     out.insert("key".into(), json!(h.key));
     out.insert("score".into(), json!(h.score));
@@ -524,6 +758,9 @@ pub fn hit(h: &Hit) -> Json {
     }
     if let Some(s) = h.vector_score {
         out.insert("vector_score".into(), json!(s));
+    }
+    if include_vector_scores && !h.vector_scores.is_empty() {
+        out.insert("vector_scores".into(), Json::Object(h.vector_scores.iter().map(|(n, s)| (n.clone(), json!(s))).collect()));
     }
     out.insert("attributes".into(), attributes(&h.attributes));
     if !h.text.is_empty() {
@@ -536,7 +773,38 @@ pub fn hit(h: &Hit) -> Json {
 }
 
 pub fn hits(hits: &[Hit]) -> Json {
-    Json::Array(hits.iter().map(hit).collect())
+    hits_with_scores(hits, hits.iter().any(|h| by_field(&h.vector_scores)))
+}
+
+pub fn hits_with_scores(hits: &[Hit], include_vector_scores: bool) -> Json {
+    Json::Array(hits.iter().map(|h| hit_with_scores(h, include_vector_scores)).collect())
+}
+
+/// `explain`'s answer: `{"hits": [...], "fusion": ...}` (null when nothing was fused). A query
+/// that searched named vector fields has each field's retriever in `fusion.vectors`, by name
+/// ("" the default vector).
+pub fn explained(hits: &[Hit], stats: Option<FusionStats>) -> Json {
+    let include_vector_scores = stats.as_ref().is_some_and(|s| by_field(&s.vectors)) || hits.iter().any(|h| by_field(&h.vector_scores));
+    explained_with_scores(hits, stats, include_vector_scores)
+}
+
+pub fn explained_with_scores(hits: &[Hit], stats: Option<FusionStats>, include_vector_scores: bool) -> Json {
+    let fusion = stats.map(|s| {
+        let part = |r: &hinny::Retrieved| json!({"depth": r.depth, "found": r.found, "scores": r.scores.map(|(lo, hi)| json!([lo, hi]))});
+        let mut out = json!({"lexical": part(&s.lexical), "vector": part(&s.vector), "both": s.both, "fused": s.fused});
+        if by_field(&s.vectors) {
+            out["vectors"] = Json::Object(s.vectors.iter().map(|(n, r)| (n.clone(), part(r))).collect());
+        }
+        out
+    });
+    json!({"hits": hits_with_scores(hits, include_vector_scores), "fusion": fusion})
+}
+
+/// `versions`'s answer: `{"<key>": version}` (keys as strings so 64-bit keys never lose precision).
+pub fn versions(versions: &HashMap<u64, u64>) -> Json {
+    let mut pairs: Vec<(u64, u64)> = versions.iter().map(|(&k, &v)| (k, v)).collect();
+    pairs.sort_unstable();
+    Json::Object(pairs.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect())
 }
 
 /// `count_by`'s answer: [[value, count]], the most frequent first.
@@ -544,8 +812,10 @@ pub fn counts(counts: &[(Value, u64)]) -> Json {
     Json::Array(counts.iter().map(|(value, n)| json!([attribute_json(value), n])).collect())
 }
 
+/// A namespace's statistics. With named vector fields (or more than one), "vector_fields" has
+/// each field's generations and clusters, in the index's order.
 pub fn stats(s: &Stats) -> Json {
-    json!({
+    let mut out = json!({
         "documents": s.passages - s.deleted,
         "segments": s.segments,
         "in_memory": s.memory,
@@ -555,7 +825,18 @@ pub fn stats(s: &Stats) -> Json {
         "log_bytes": s.log_bytes,
         "pinned_segments": s.pinned_segments,
         "pinned_bytes": s.pinned_bytes,
-    })
+        "vector_caches": s.vector_caches,
+        "vector_cache_bytes": s.vector_cache_bytes,
+        "kept_filters": s.kept_filters,
+        "kept_filter_bytes": s.kept_filter_bytes,
+        "vector_generations": s.vector_generations,
+        "vector_clusters": s.vector_clusters,
+    });
+    if s.vector_fields.len() > 1 || s.vector_fields.iter().any(|f| !f.name.is_empty()) {
+        let fields: Vec<Json> = s.vector_fields.iter().map(|f| json!({"name": f.name, "dimensions": f.dims, "metric": f.metric.name(), "generations": f.generations, "clusters": f.clusters})).collect();
+        out["vector_fields"] = Json::Array(fields);
+    }
+    out
 }
 
 pub fn verified(v: &Verified) -> Json {
@@ -575,7 +856,7 @@ mod tests {
                 out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
             }
         }
-        while out.len() % 4 != 0 {
+        while !out.len().is_multiple_of(4) {
             out.push('=');
         }
         out
@@ -729,5 +1010,333 @@ mod tests {
         assert!(filter(&json!({"iglob": "path"})).unwrap_err().contains("takes [name, value]"));
         let m = filter(&json!({"like": ["path", "a"]})).unwrap_err();
         assert!(m.contains("glob") && m.contains("iglob"), "{m}");
+    }
+
+    #[test]
+    fn stopwords_false_new_filters_string_versions_and_dual_patch_vector() {
+        // Schema with stopwords: false round-trips losslessly.
+        let s_json = json!({"text": [{"name": "body", "boost": 1.0, "language": "english", "stopwords": false}], "ints": ["year"], "floats": ["score"], "tags": ["labels"]});
+        let s = schema_from(&s_json).unwrap();
+        assert!(!s.analysis[0].stopwords);
+        let out = schema_json(&s);
+        assert_eq!(out["text"][0]["stopwords"], json!(false));
+        assert_eq!(schema_from(&out).unwrap(), s);
+        assert!(schema_from(&json!({"text": [{"name": "body", "unknown": 1}]})).is_err());
+
+        // String version on document and patch, and dual vector rejection on patch.
+        assert!(document(&json!({"key": "1", "version": "18446744073709551615"}), None).is_ok());
+        assert!(patch(&json!({"version": "42"}), None).is_ok());
+        assert!(patch(&json!({"vector": [1.0]}), Some(vec![1.0])).unwrap_err().contains("given twice"));
+
+        // New filters: ne, gt, gte, lt, lte, has_all.
+        assert_eq!(filter(&json!({"ne": ["year", 2025]})).unwrap(), hinny::attr("year").ne(2025i64));
+        assert_eq!(filter(&json!({"gt": ["score", 0.5]})).unwrap(), hinny::attr("score").gt(0.5f64));
+        assert_eq!(filter(&json!({"gte": ["year", 2020]})).unwrap(), hinny::attr("year").gte(2020i64));
+        assert_eq!(filter(&json!({"lt": ["score", 1.0]})).unwrap(), hinny::attr("score").lt(1.0f64));
+        assert_eq!(filter(&json!({"lte": ["year", 2025]})).unwrap(), hinny::attr("year").lte(2025i64));
+        assert_eq!(filter(&json!({"has_all": ["labels", ["a", "b"]]})).unwrap(), hinny::attr("labels").has_all(["a", "b"]));
+
+        // Extended stats keys and versions helper.
+        let st = stats(&Stats::default());
+        for k in ["vector_caches", "vector_cache_bytes", "kept_filters", "kept_filter_bytes", "vector_generations", "vector_clusters"] {
+            assert!(st.get(k).is_some(), "missing stats key {k}");
+        }
+        let mut vs = HashMap::new();
+        vs.insert(1u64, 7u64);
+        vs.insert(2u64, 9u64);
+        assert_eq!(versions(&vs), json!({"1": 7, "2": 9}));
+    }
+
+    #[test]
+    fn offsets_page_documents_cleared_vectors_and_whole() {
+        let dir = scratch("offset-document");
+        let db = hinny::Database::open(&dir).unwrap();
+        let ns = db.namespace("docs", schema_from(&json!({"text": ["body"], "ints": ["year"], "vector": 2})).unwrap()).unwrap();
+        for key in 1..=6u64 {
+            ns.upsert(document(&json!({"key": key, "version": key * 10, "text": {"body": "the lease"}, "ints": {"year": 2020 + key}, "vector": [1.0, key as f32]}), None).unwrap()).unwrap();
+        }
+        let keys = |q: Json| -> Vec<u64> { query(&ns, &q, None).unwrap().run().unwrap().iter().map(|h| h.key).collect() };
+        let order = json!({"attribute": "year", "descending": true});
+        assert_eq!(keys(json!({"order_by": order, "limit": 6})), [6, 5, 4, 3, 2, 1]);
+        assert_eq!(keys(json!({"order_by": order, "offset": 2, "limit": 3})), [4, 3, 2]);
+        assert_eq!(keys(json!({"text": "lease", "offset": 4, "limit": 10})).len(), 2);
+        assert_eq!(keys(json!({"text": "lease", "offset": null})).len(), 6);
+        assert!(query(&ns, &json!({"offset": -1}), None).err().unwrap().contains("non-negative integer"));
+        assert!(query(&ns, &json!({"offset": "2"}), None).err().unwrap().contains("offset"));
+
+        // A document whole: the vector only when it has one.
+        let whole = stored_document(&ns.document(2).unwrap());
+        assert_eq!((&whole["key"], &whole["version"], &whole["attributes"], &whole["text"]), (&json!(2), &json!(20), &json!({"year": 2022}), &json!({"body": "the lease"})));
+        assert_eq!(whole["vector"].as_array().unwrap().len(), 2);
+
+        // clear_vector: on its own, never with a vector given.
+        assert!(ns.patch(2, &patch(&json!({"clear_vector": true}), None).unwrap()).unwrap());
+        let whole = stored_document(&ns.document(2).unwrap());
+        assert!(whole.get("vector").is_none(), "{whole}");
+        assert_eq!(whole["attributes"], json!({"year": 2022}));
+        assert!(!query(&ns, &json!({"limit": 10}), Some(vec![1.0, 2.0])).unwrap().run().unwrap().iter().any(|h| h.key == 2));
+        assert!(patch(&json!({"clear_vector": false, "vector": [1.0, 0.0]}), None).is_ok());
+        assert!(patch(&json!({"clear_vector": null}), None).is_ok());
+        assert!(patch(&json!({"clear_vector": true, "vector": [1.0, 0.0]}), None).unwrap_err().contains("clears it"));
+        assert!(patch(&json!({"clear_vector": true, "vector_b64": "AAAAAA=="}), None).unwrap_err().contains("clears it"));
+        assert!(patch(&json!({"clear_vector": true}), Some(vec![1.0, 0.0])).unwrap_err().contains("clears it"));
+        assert!(patch(&json!({"clear_vector": 1}), None).unwrap_err().contains("true or false"));
+        drop(ns);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn floats_b64(v: &[f32]) -> String {
+        b64(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+    }
+
+    #[test]
+    fn named_vector_fields_keep_their_order_in_and_out() {
+        // An array keeps the order given; the metric defaults to cosine.
+        let given = json!({"vector": 2, "vectors": [{"name": "title", "dimensions": 3, "metric": "dot"}, {"name": "image", "dimensions": 4}]});
+        let schema = schema_from(&given).unwrap();
+        let fields: Vec<(&str, usize, Metric)> = schema.vectors.iter().map(|f| (f.name.as_str(), f.dims, f.metric)).collect();
+        assert_eq!(fields, [("", 2, Metric::Cosine), ("title", 3, Metric::Dot), ("image", 4, Metric::Cosine)]);
+        let out = schema_json(&schema);
+        assert_eq!(out["vector"], json!(2));
+        assert_eq!(out["vectors"], json!([{"name": "title", "dimensions": 3, "metric": "dot"}, {"name": "image", "dimensions": 4}]));
+        assert_eq!(schema_from(&out).unwrap(), schema);
+
+        // Without a default vector: "vector" stays null.
+        let only = schema_from(&json!({"vectors": [{"name": "b", "dimensions": 2}, {"name": "a", "dimensions": 2, "metric": "euclidean"}]})).unwrap();
+        assert_eq!(only.vector, None);
+        let out = schema_json(&only);
+        assert_eq!((&out["vector"], &out["vectors"]), (&Json::Null, &json!([{"name": "b", "dimensions": 2}, {"name": "a", "dimensions": 2, "metric": "euclidean"}])));
+        assert_eq!(schema_from(&out).unwrap(), only);
+
+        // A default vector declared after a named field keeps its place, as an entry named "".
+        let late = Schema::new().vector_named("title", 3).vector_with(2, Metric::Dot).vector_named("image", 4);
+        let out = schema_json(&late);
+        assert_eq!(out["vector"], json!({"dimensions": 2, "metric": "dot"}));
+        assert_eq!(out["vectors"], json!([{"name": "title", "dimensions": 3}, {"name": "", "dimensions": 2, "metric": "dot"}, {"name": "image", "dimensions": 4}]));
+        let back = schema_from(&out).unwrap();
+        assert_eq!(back.vectors, late.vectors);
+        assert_eq!(schema_json(&back), out);
+        // The "" entry alone places and declares the default vector.
+        let placed = schema_from(&json!({"vectors": [{"name": "title", "dimensions": 3}, {"name": "", "dimensions": 2}]})).unwrap();
+        assert_eq!((placed.vector, placed.vectors[1].name.as_str()), (Some(2), ""));
+        let m = schema_from(&json!({"vector": 5, "vectors": [{"name": "title", "dimensions": 3}, {"name": "", "dimensions": 2}]})).unwrap_err();
+        assert!(m.contains("given twice"), "{m}");
+
+        // A schema without named fields has no "vectors", as before.
+        assert!(schema_json(&schema_from(&json!({"vector": 3})).unwrap()).get("vectors").is_none());
+        assert!(schema_json(&Schema::new()).get("vectors").is_none());
+    }
+
+    #[test]
+    fn named_vector_fields_as_an_object_come_in_the_order_of_their_names() {
+        let schema = schema_from(&json!({"vectors": {"title": {"dimensions": 3, "metric": "dot"}, "image": 4}})).unwrap();
+        let fields: Vec<(&str, usize, Metric)> = schema.vectors.iter().map(|f| (f.name.as_str(), f.dims, f.metric)).collect();
+        assert_eq!(fields, [("image", 4, Metric::Cosine), ("title", 3, Metric::Dot)]);
+        assert_eq!(schema_from(&schema_json(&schema)).unwrap(), schema);
+        assert!(schema_from(&json!({"vectors": {"image": 0}})).unwrap_err().contains("\"image\" must be a number of dimensions"));
+        assert!(schema_from(&json!({"vectors": {"image": {"dimensions": 2, "name": "x"}}})).unwrap_err().contains("no part \"name\""));
+        assert!(schema_from(&json!({"vectors": {"image": {"dimensions": 2, "metric": "manhattan"}}})).unwrap_err().contains("\"manhattan\""));
+    }
+
+    #[test]
+    fn named_vector_fields_are_checked() {
+        let err = |v: Json| schema_from(&json!({"vectors": v})).unwrap_err();
+        assert!(err(json!(3)).contains("must be an array"));
+        assert!(err(json!([3])).contains("must be an array"));
+        assert!(err(json!([{"dimensions": 3}])).contains("needs a name"));
+        assert!(err(json!([{"name": 1, "dimensions": 3}])).contains("name must be a string"));
+        assert!(err(json!([{"name": "a"}])).contains("number of dimensions"));
+        assert!(err(json!([{"name": "a", "dimensions": 3, "dims": 3}])).contains("no part \"dims\" (name, dimensions, metric)"));
+        assert!(err(json!([{"name": "a", "dimensions": 3}, {"name": "a", "dimensions": 4}])).contains("\"a\" twice"));
+        assert!(err(json!([{"name": "a", "dimensions": 3, "metric": "l1"}])).contains("no vector metric \"l1\""));
+        assert!(schema_from(&json!({"vectors": null})).unwrap().vectors.is_empty());
+        // A name the engine refuses is refused when the namespace opens.
+        let dir = scratch("named-schema");
+        let db = hinny::Database::open(&dir).unwrap();
+        let m = db.namespace("docs", schema_from(&json!({"text": ["title"], "vectors": [{"name": "title", "dimensions": 2}]})).unwrap()).err().unwrap().to_string();
+        assert!(m.contains("twice"), "{m}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn documents_patches_and_queries_take_named_vectors_in_either_form() {
+        let both = json!({"key": 1, "vector": [1.0, 0.0], "vectors": {"title": [0.0, 1.0]}, "vectors_b64": {"image": floats_b64(&[0.5, 0.5, 0.0])}});
+        assert!(document(&both, None).is_ok());
+        assert!(document(&json!({"key": 1, "vectors": {"title": [1.0]}}), Some(vec![1.0])).is_ok(), "a default vector beside, named ones inside");
+        let m = document(&json!({"key": 1, "vectors": {"title": [1.0]}, "vectors_b64": {"title": floats_b64(&[1.0])}}), None).unwrap_err();
+        assert!(m.contains("\"title\" in both vectors and vectors_b64"), "{m}");
+        let m = document(&json!({"key": 1, "vectors": {"": [1.0]}}), None).unwrap_err();
+        assert!(m.contains("named \"\"") && m.contains("is vector,"), "{m}");
+        let m = document(&json!({"key": 1, "vectors_b64": {"": "AAAAAA=="}}), None).unwrap_err();
+        assert!(m.contains("is vector_b64"), "{m}");
+        assert!(document(&json!({"key": 1, "vectors": [[1.0]]}), None).unwrap_err().contains("vectors must be an object"));
+        assert!(document(&json!({"key": 1, "vectors": {"title": "x"}}), None).unwrap_err().contains("\"title\" must be an array of numbers"));
+        assert!(document(&json!({"key": 1, "vectors_b64": {"title": "A"}}), None).unwrap_err().contains("isn't base64"));
+        assert!(document(&json!({"key": 1, "vectors": null, "vectors_b64": null}), None).is_ok());
+        assert!(document(&json!({"key": 1, "named": {}}), None).unwrap_err().contains("vectors_b64)"));
+
+        assert!(patch(&json!({"vectors": {"title": [1.0]}, "vectors_b64": {"image": floats_b64(&[1.0])}, "remove": ["other"]}), None).is_ok());
+        assert!(patch(&json!({"clear_vector": true, "vectors": {"title": [1.0]}}), None).is_ok(), "clearing the default vector leaves the named ones to set");
+        assert!(patch(&json!({"vectors": {"": [1.0]}}), None).unwrap_err().contains("default vector is vector"));
+        assert!(patch(&json!({"vectors": {"t": [1.0]}, "vectors_b64": {"t": "AAAAAA=="}}), None).unwrap_err().contains("in both"));
+    }
+
+    /// Three documents with a default vector (cosine), a "title" field (dot) and an "image" field
+    /// (Euclidean), searched by each, by several, and hybrid.
+    #[test]
+    fn a_namespace_searches_returns_and_explains_named_vectors() {
+        let dir = scratch("named");
+        let db = hinny::Database::open(&dir).unwrap();
+        let schema = schema_from(&json!({"text": ["body"], "vector": 2, "vectors": [{"name": "title", "dimensions": 2, "metric": "dot"}, {"name": "image", "dimensions": 3, "metric": "euclidean"}]})).unwrap();
+        let ns = db.namespace("docs", schema).unwrap();
+        assert_eq!(schema_json(ns.schema())["vectors"], json!([{"name": "title", "dimensions": 2, "metric": "dot"}, {"name": "image", "dimensions": 3, "metric": "euclidean"}]));
+        let changes = changes(&json!([
+            {"key": 1, "text": {"body": "the lease"}, "vector": [1.0, 0.0], "vectors": {"title": [2.0, 0.0]}, "vectors_b64": {"image": floats_b64(&[0.0, 0.0, 0.0])}},
+            {"key": 2, "text": {"body": "the deed"}, "vector": [0.0, 1.0], "vectors": {"title": [1.0, 0.0], "image": [1.0, 0.0, 0.0]}},
+            {"key": 3, "text": {"body": "a lease"}, "vectors": {"title": [0.0, 1.0]}},
+        ]))
+        .unwrap();
+        ns.apply(changes).unwrap();
+
+        // Stored whole: the default vector and the named ones.
+        let whole = stored_document(&ns.document(1).unwrap());
+        assert_eq!(whole["vector"], json!([1.0, 0.0]));
+        assert_eq!(whole["vectors"], json!({"title": [2.0, 0.0], "image": [0.0, 0.0, 0.0]}));
+        let three = stored_document(&ns.document(3).unwrap());
+        assert!(three.get("vector").is_none(), "{three}");
+        assert_eq!(three["vectors"], json!({"title": [0.0, 1.0]}));
+
+        let run = |q: Json| -> Vec<Json> { query(&ns, &q, None).unwrap().run().unwrap().iter().map(hit).collect() };
+        // One named field alone ranks by its scores (dot product).
+        let hits = run(json!({"vectors": {"title": [1.0, 0.0]}}));
+        let got: Vec<(u64, f64)> = hits.iter().map(|h| (h["key"].as_u64().unwrap(), h["vector_scores"]["title"].as_f64().unwrap())).collect();
+        assert_eq!(got, [(1, 2.0), (2, 1.0), (3, 0.0)]);
+        assert_eq!(hits[0]["vector_score"], json!(2.0));
+        // Base64 the same, Euclidean: the nearest image first.
+        let hits = run(json!({"vectors_b64": {"image": floats_b64(&[0.9, 0.0, 0.0])}}));
+        assert_eq!(hits.iter().map(|h| h["key"].as_u64().unwrap()).collect::<Vec<_>>(), [2, 1]);
+        // A query of the default vector alone answers as it always did: no vector_scores.
+        let hits: Vec<Json> = query(&ns, &json!({}), Some(vec![1.0, 0.0])).unwrap().run().unwrap().iter().map(hit).collect();
+        assert_eq!(hits[0]["key"], json!(1));
+        assert!(hits[0].get("vector_scores").is_none(), "{}", hits[0]);
+
+        // The default vector and a named one together, weighted: each has its score.
+        let q = json!({"vectors": {"title": [0.0, 1.0]}, "vector_weights": {"": 1.0, "title": 3.0}, "limit": 3});
+        let (found, fused) = query(&ns, &q, Some(vec![1.0, 0.0])).unwrap().explain().unwrap();
+        let out = explained(&found, fused);
+        let first = &out["hits"][0];
+        assert_eq!(first["key"], json!(3), "title weighs three times the default: {out}");
+        assert_eq!(first["vector_scores"], json!({"title": 1.0}));
+        let by_key = |k: u64| out["hits"].as_array().unwrap().iter().find(|h| h["key"] == json!(k)).unwrap().clone();
+        assert_eq!(by_key(1)["vector_scores"].as_object().unwrap().keys().collect::<Vec<_>>(), ["", "title"]);
+        let fusion = &out["fusion"];
+        assert_eq!(fusion["vectors"].as_object().unwrap().keys().collect::<Vec<_>>(), ["", "title"], "{fusion}");
+        assert_eq!(fusion["vectors"]["title"]["found"], json!(3));
+        assert_eq!(fusion["vectors"][""]["found"], json!(2));
+        assert!(fusion.get("lexical").is_some() && fusion.get("both").is_some());
+
+        // Hybrid: text with a named field.
+        let (found, fused) = query(&ns, &json!({"text": "lease", "vectors": {"title": [1.0, 0.0]}}), None).unwrap().explain().unwrap();
+        let out = explained(&found, fused);
+        assert_eq!(out["hits"][0]["key"], json!(1), "{out}");
+        assert_eq!(out["fusion"]["vectors"]["title"]["found"], json!(3));
+        assert_eq!(out["fusion"]["lexical"]["found"], json!(2));
+
+        // Weights are the engine's to check; one that isn't a number is refused here.
+        assert!(query(&ns, &json!({"vectors": {"title": [1.0, 0.0]}, "vector_weights": {"title": "x"}}), None).err().unwrap().contains("must be a number"));
+        assert!(query(&ns, &json!({"vector_weights": [1]}), None).err().unwrap().contains("vector_weights must be an object"));
+        assert!(query(&ns, &json!({"vectors": {"title": [1.0, 0.0]}, "vector_weights": {"title": -1.0}}), None).unwrap().run().unwrap_err().to_string().contains("at least 0"));
+        assert!(query(&ns, &json!({"vectors": {"": [1.0, 0.0]}}), None).err().unwrap().contains("default vector is vector"));
+        assert!(query(&ns, &json!({"vectors": {"t": [1.0]}, "vectors_b64": {"t": "AAAAAA=="}}), None).err().unwrap().contains("in both"));
+
+        // Patched: a named vector replaced, another removed, the default cleared.
+        assert!(ns.patch(1, &patch(&json!({"vectors": {"title": [0.0, 5.0]}, "remove": ["image"], "clear_vector": true}), None).unwrap()).unwrap());
+        let whole = stored_document(&ns.document(1).unwrap());
+        assert!(whole.get("vector").is_none(), "{whole}");
+        assert_eq!(whole["vectors"], json!({"title": [0.0, 5.0]}));
+        let hits = run(json!({"vectors": {"title": [0.0, 1.0]}, "limit": 1}));
+        assert_eq!((&hits[0]["key"], &hits[0]["vector_score"]), (&json!(1), &json!(5.0)));
+
+        // Stats by field, in the index's order.
+        let st = stats(&ns.stats());
+        let names: Vec<&str> = st["vector_fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["", "title", "image"]);
+        assert_eq!(st["vector_fields"][1], json!({"name": "title", "dimensions": 2, "metric": "dot", "generations": st["vector_fields"][1]["generations"], "clusters": st["vector_fields"][1]["clusters"]}));
+        assert!(st["vector_fields"][2]["metric"] == json!("euclidean"));
+        drop(ns);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn by_field_parts_only_with_named_fields() {
+        let plain = hinny::Hit { key: 1, score: 1.0, text_score: None, vector_score: Some(1.0), vector_scores: vec![(String::new(), 1.0)], attributes: Vec::new(), text: Vec::new(), snippet: None };
+        assert!(hit(&plain).get("vector_scores").is_none());
+        let named = hinny::Hit { vector_scores: vec![("title".into(), 0.5)], ..plain.clone() };
+        assert_eq!(hit(&named)["vector_scores"], json!({"title": 0.5}));
+        let r = hinny::Retrieved { depth: 10, found: 1, scores: Some((0.5, 1.0)) };
+        let one = FusionStats { lexical: r, vector: r, vectors: vec![(String::new(), r)], both: 0, fused: 1 };
+        assert!(explained(&[], Some(one.clone()))["fusion"].get("vectors").is_none());
+        let two = FusionStats { vectors: vec![(String::new(), r), ("title".into(), r)], ..one };
+        assert_eq!(explained(&[], Some(two))["fusion"]["vectors"]["title"], json!({"depth": 10, "found": 1, "scores": [0.5, 1.0]}));
+        assert!(stats(&Stats::default()).get("vector_fields").is_none());
+        let single = Stats { vector_fields: vec![hinny::VectorFieldStats { name: String::new(), dims: 2, metric: Metric::Cosine, generations: 1, clusters: 0 }], ..Stats::default() };
+        assert!(stats(&single).get("vector_fields").is_none(), "a single default vector stays compact");
+    }
+
+    #[test]
+    fn interleaved_sparse_fields_keep_their_ordinals() {
+        let original = Schema::new().sparse("early").text("title", 2.0).sparse("middle").text("body", 1.0).sparse("late");
+        let encoded = schema_json(&original);
+        assert_eq!(encoded["text"], json!([
+            {"name": "early", "sparse": true},
+            {"name": "title", "boost": 2.0},
+            {"name": "middle", "sparse": true},
+            {"name": "body", "boost": 1.0}
+        ]));
+        assert_eq!(encoded["sparse"], json!(["late"]));
+        assert_eq!(schema_from(&encoded).unwrap(), original);
+        let trailing = Schema::new().text("title", 2.0).sparse("late");
+        assert_eq!(schema_json(&trailing)["text"], json!([{"name": "title", "boost": 2.0}]));
+        assert_eq!(schema_json(&trailing)["sparse"], json!(["late"]));
+        assert_eq!(schema_from(&schema_json(&trailing)).unwrap(), trailing);
+    }
+
+    #[test]
+    fn integer_exclusive_bounds_match_fractional_values() {
+        let dir = scratch("exclusive-integer-bounds");
+        let db = hinny::Database::open(&dir).unwrap();
+        let ns = db.namespace("docs", Schema::new().float("price")).unwrap();
+        ns.apply(changes(&json!([
+            {"key": 1, "floats": {"price": 1}},
+            {"key": 2, "floats": {"price": 1.5}},
+            {"key": 3, "floats": {"price": 2}}
+        ])).unwrap()).unwrap();
+        let keys = |filter| query(&ns, &json!({"filter": filter}), None).unwrap().run().unwrap().into_iter().map(|h| h.key).collect::<Vec<_>>();
+        let check = || {
+            assert_eq!(keys(json!({"gt": ["price", 1]})), [2, 3]);
+            assert_eq!(keys(json!({"lt": ["price", 2]})), [1, 2]);
+        };
+        check();
+        ns.flush().unwrap();
+        check();
+        drop(ns);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_multi_vector_query_keeps_default_only_scores_after_pagination() {
+        let dir = scratch("default-only-hit");
+        let db = hinny::Database::open(&dir).unwrap();
+        let ns = db.namespace("docs", Schema::new().vector(2).vector_named("image", 2)).unwrap();
+        ns.upsert(Document::new(1).vector(vec![1.0, 0.0]).vector_named("image", vec![1.0, 0.0])).unwrap();
+        ns.upsert(Document::new(2).vector(vec![1.0, 0.0])).unwrap();
+        let (q, include) = query_with_scores(&ns, &json!({"vectors": {"image": [1.0, 0.0]}, "offset": 1, "limit": 1, "fusion": "rrf"}), Some(vec![1.0, 0.0])).unwrap();
+        let (found, fusion) = q.explain().unwrap();
+        assert_eq!(found[0].key, 2);
+        let scores = json!({"": 1.0});
+        assert_eq!(hits_with_scores(&found, include)[0]["vector_scores"], scores);
+        assert_eq!(explained_with_scores(&found, fusion, include)["hits"][0]["vector_scores"], scores);
+        drop(ns);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

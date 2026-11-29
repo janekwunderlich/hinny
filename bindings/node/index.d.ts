@@ -19,6 +19,12 @@ export type AttrValue = number | bigint | string | string[]
 /** A vector: a Float32Array (copied once), a Float64Array, or an array of numbers. */
 export type Vector = Float32Array | Float64Array | readonly number[]
 
+/**
+ * Named vector fields' vectors: field name → vector (in a document, a patch or a query). `""`
+ * throws `ERR_HINNY_INVALID`: the default vector is `vector`.
+ */
+export type Vectors = Readonly<Record<string, Vector>>
+
 /** Terms with weights (from a learned sparse model): term → weight, or [term, weight] pairs. */
 export type Terms = Readonly<Record<string, number>> | ReadonlyArray<readonly [string, number]>
 
@@ -29,18 +35,36 @@ export type Terms = Readonly<Record<string, number>> | ReadonlyArray<readonly [s
  * - `ERR_HINNY_TIMEOUT`: a query ran past its `timeout`.
  * - `ERR_HINNY_LOCKED`: the namespace is open for writing elsewhere (another process, or another
  *   handle in this one).
+ * - `ERR_HINNY_READ_ONLY`: a write was attempted on a read-only namespace handle.
  * - `ERR_HINNY_CLOSED`: the namespace, snapshot or database was closed.
  * - `ERR_HINNY_IO`: reading or writing files failed.
  */
-export type ErrorCode = 'ERR_HINNY_INVALID' | 'ERR_HINNY_TIMEOUT' | 'ERR_HINNY_LOCKED' | 'ERR_HINNY_CLOSED' | 'ERR_HINNY_IO'
+export type ErrorCode = 'ERR_HINNY_INVALID' | 'ERR_HINNY_TIMEOUT' | 'ERR_HINNY_LOCKED' | 'ERR_HINNY_READ_ONLY' | 'ERR_HINNY_CLOSED' | 'ERR_HINNY_IO'
 
 /** How a namespace's vectors are compared. */
 export type Metric = 'cosine' | 'euclidean' | 'dot'
 
+/** A vector field in a `Schema`: its dimensions, and how its vectors are compared. */
+export interface VectorFieldOptions {
+  dimensions: number
+  /** Default 'cosine'. */
+  metric?: Metric
+}
+
+/** Per-field text configuration in a `Schema`. */
+export interface TextFieldOptions {
+  /** BM25 field boost (default 1). */
+  boost?: number
+  /** Stemming language for this field; `null` forces plain analysis even when the schema sets `language`. */
+  language?: string | null
+  /** Drop stopwords for this field's language (default inherits schema `stopwords`). */
+  stopwords?: boolean
+}
+
 /** What a namespace's documents hold. Every part is optional. */
 export interface Schema {
-  /** Text fields, searched with BM25: a name, names, or name → boost (1 by default). */
-  text?: string | readonly string[] | Readonly<Record<string, number>>
+  /** Text fields, searched with BM25: a name, names, or name → boost or `{ boost, language, stopwords }`. */
+  text?: string | readonly string[] | Readonly<Record<string, number | TextFieldOptions>>
   /** Sparse fields: terms with weights from a learned sparse model, scored by dot product. */
   sparse?: readonly string[]
   /** Integer attributes. */
@@ -52,7 +76,7 @@ export interface Schema {
   /** Attributes of several strings (labels, owners): given as an array, filtered with `attr(name).has(tag)`. */
   tags?: readonly string[]
   /** The vectors' dimensions. */
-  vector?: number
+  vector?: number | null
   /**
    * How vectors are compared, the one the embedding model was trained for: 'cosine' (the
    * default), 'euclidean' or 'dot'. Fixed once set: opening the namespace with another throws
@@ -60,7 +84,14 @@ export interface Schema {
    * cosine, the squared distance negated (0 for the query itself), the dot product. Under
    * 'euclidean' and 'dot' vectors are kept as given, not normalized.
    */
-  metric?: Metric
+  metric?: Metric | null
+  /**
+   * Vector fields in the object's order: name → dimensions (cosine), or
+   * `{ dimensions, metric }`. Use `""` to place the default vector. If `vector` is also
+   * supplied, its dimensions and metric must match the `""` entry. Fields can be added
+   * later at the end.
+   */
+  vectors?: Readonly<Record<string, number | VectorFieldOptions>>
   /** Keep the text, for hits' `text` and snippets (default true). */
   storeText?: boolean
   /**
@@ -74,8 +105,8 @@ export interface Schema {
 
 /** The schema of an open namespace (`ns.schema`). */
 export interface SchemaInfo {
-  /** Text field → boost. */
-  text: Record<string, number>
+  /** Text field → boost for plain analysis, or effective analyzer settings. */
+  text: Record<string, number | { boost: number; language: string; stopwords: boolean }>
   sparse: string[]
   ints: string[]
   floats: string[]
@@ -85,6 +116,8 @@ export interface SchemaInfo {
   /** How its vectors are compared; null without a vector. */
   metric: Metric | null
   storeText: boolean
+  /** Present with named vector fields. Includes `""` when the default vector follows a named field. */
+  vectors?: Record<string, { dimensions: number; metric: Metric }>
 }
 
 /** What to change of a document that is there (`ns.patch`): every part is optional. */
@@ -95,6 +128,8 @@ export interface Patch {
   attrs?: Readonly<Record<string, AttrValue | readonly string[] | boolean | null | undefined>>
   /** A new vector. */
   vector?: Vector
+  /** Named vector fields' new vectors (the others stay as they are; `remove` takes one away). */
+  vectors?: Vectors
   /**
    * Sparse fields to replace: field → terms. A sparse field's terms aren't kept as they were
    * given, so in a namespace with sparse fields a patch gives each one's terms again here or
@@ -103,8 +138,10 @@ export interface Patch {
   sparse?: Readonly<Record<string, Terms>>
   /** A new version (otherwise it stays what it was). */
   version?: Key
-  /** Names of attributes or text fields to take away. */
+  /** Names of attributes, text fields, sparse fields or named vector fields to take away. */
   remove?: readonly string[]
+  /** Takes the vector away (not with `vector`: that throws `ERR_HINNY_INVALID`). */
+  clearVector?: boolean
 }
 
 /** A document to write. */
@@ -115,6 +152,8 @@ export interface Document {
   /** Attribute → value. Undefined and null values are left out. */
   attrs?: Readonly<Record<string, AttrValue | readonly string[] | boolean | null | undefined>>
   vector?: Vector
+  /** Named vector fields' vectors: any of the schema's. */
+  vectors?: Vectors
   /** For syncing: `versions()` gives it back (default 0). */
   version?: Key
   /** Sparse field → terms with weights. */
@@ -126,12 +165,28 @@ export interface QueryOptions {
   text?: string
   /** Nearest neighbours, by the namespace's metric. With `text`, a hybrid query, fused into one ranking. */
   vector?: Vector
+  /**
+   * Named vector fields' query vectors, each searched by its metric. Several (and `vector` with
+   * them) are fused as `fusion` says, sharing the vectors' part of a hybrid query by
+   * `vectorWeights`.
+   */
+  vectors?: Vectors
+  /**
+   * Weights among the vector fields searched: field name (`""` for the default vector) →
+   * weight, finite and at least 0 (1 each unless said, so they share equally).
+   */
+  vectorWeights?: Readonly<Record<string, number>>
   /** Sparse field → terms with weights, scored by dot product. */
   sparse?: Readonly<Record<string, Terms>>
   /** Applies to every retriever. Without text, a vector or sparse terms, lists documents by it. */
   filter?: Filter
   /** Default 10. */
   limit?: number
+  /**
+   * Results skipped first, for a page (default 0): `{ offset: 10, limit: 10 }` is results 11 to
+   * 20 of `{ limit: 20 }`.
+   */
+  offset?: number
   /** An attribute to order by, "-name" for largest first (instead of by score). */
   orderBy?: string
   /** Only documents with every word of `text`. */
@@ -167,8 +222,16 @@ export interface Hit {
   score: number
   /** The text (or sparse) retriever's score, if it found this document. */
   textScore: number | null
-  /** The vector retriever's score, if it found this document. */
+  /**
+   * The vector retriever's score, if it found this document: the default vector's when the
+   * query searched it, else, with one named field alone, that field's.
+   */
   vectorScore: number | null
+  /**
+   * Each vector field the query searched and found this document by → its score there (`""`
+   * for the default vector), in the schema's order.
+   */
+  vectorScores: Record<string, number>
   attrs: Record<string, AttrValue>
   /** Stored text by field (empty with `withText: false`, or a schema with `storeText: false`). */
   text: Record<string, string>
@@ -177,6 +240,18 @@ export interface Hit {
   snippetField: string | null
   /** [start, end] of the query's words in `snippet`, in UTF-16 units: `snippet.slice(start, end)`. */
   highlights: Array<[number, number]>
+}
+
+/** A document whole, as stored (`ns.document`). */
+export interface StoredDocument {
+  key: bigint
+  version: bigint
+  attrs: Record<string, AttrValue>
+  text: Record<string, string>
+  /** As stored (in half precision, and normalized for cosine), or null without one. */
+  vector: Float32Array | null
+  /** Its named vector fields' vectors, as stored, in the schema's order (those it has). */
+  vectors: Record<string, Float32Array>
 }
 
 /** What one retriever of a hybrid query found before fusion. */
@@ -190,8 +265,13 @@ export interface Retrieved {
 
 export interface Explained {
   hits: Hit[]
-  /** For a hybrid query, how it was fused; null otherwise. */
-  fusion: { lexical: Retrieved; vector: Retrieved; both: number; fused: number } | null
+  /**
+   * For a fused query (hybrid, or of several vector fields), how it was fused; null otherwise.
+   * `vector` is the default vector's retriever when searched, else the first vector field's;
+   * `vectors` has each vector field's (`""` for the default vector), in the schema's order;
+   * `both` counts candidates more than one retriever found.
+   */
+  fusion: { lexical: Retrieved; vector: Retrieved; vectors: Record<string, Retrieved>; both: number; fused: number } | null
 }
 
 /** What `verify` read. */
@@ -220,6 +300,17 @@ export interface Stats {
   keptFilterBytes: number
   vectorGenerations: number
   vectorClusters: number
+  /** The same by vector field, in the schema's order (`""` for the default vector). */
+  vectorFields: VectorFieldStats[]
+}
+
+/** A vector field's centroid generations and clusters (`stats().vectorFields`). */
+export interface VectorFieldStats {
+  name: string
+  dims: number
+  metric: Metric
+  generations: number
+  clusters: number
 }
 
 export interface Limits {
@@ -295,6 +386,11 @@ export declare class Database {
    * Throws if there is none of that name.
    */
   open(name: string): Namespace
+  /**
+   * Opens an existing namespace for reading only without taking a writer lock. Writes throw
+   * `ERR_HINNY_READ_ONLY`; call `ns.refresh()` to reload changes from disk.
+   */
+  openReadOnly(name: string): Namespace
   /** The namespaces in the directory. */
   namespaces(): string[]
   /**
@@ -314,6 +410,8 @@ export declare class Namespace {
   private constructor()
   readonly name: string
   readonly schema: SchemaInfo
+  /** Whether this handle was opened read-only (`db.openReadOnly`). */
+  readonly readOnly: boolean
   /** The number of documents. */
   readonly size: number
   readonly closed: boolean
@@ -334,6 +432,8 @@ export declare class Namespace {
   get(key: Key): Record<string, AttrValue> | null
   /** A document's stored text, field → text, or null. */
   text(key: Key): Record<string, string> | null
+  /** A document whole, as stored (version, attributes, text and vectors), or null. */
+  document(key: Key): StoredDocument | null
   /** Key → version, for syncing only what changed. */
   versions(): Map<bigint, bigint>
   /**
@@ -383,6 +483,10 @@ export declare class Namespace {
    * to this one's). Throws ERR_HINNY_INVALID if there is a namespace of that name.
    */
   fork(name: string): Namespace
+  /** As `fork`, into another `Database`. */
+  forkInto(database: Database, name: string): Namespace
+  /** For a read-only handle: reloads changes from disk; returns whether anything changed. */
+  refresh(): boolean
   /** Synchronizes writes and writes memory as a segment (which also happens on its own). */
   flush(): void
   /** Flushes and merges everything into one segment: the fastest layout, after a bulk load. */
@@ -415,6 +519,7 @@ export declare class Snapshot {
   explain(options?: QueryOptions): Explained
   get(key: Key): Record<string, AttrValue> | null
   text(key: Key): Record<string, string> | null
+  document(key: Key): StoredDocument | null
   versions(): Map<bigint, bigint>
   count(filter?: Filter): number
   countBy(attr: string, filter?: Filter | null, limit?: number): Array<[number | bigint | string, number]>

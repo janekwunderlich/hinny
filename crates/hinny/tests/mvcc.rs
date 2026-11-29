@@ -103,7 +103,7 @@ fn readers_never_see_half_a_batch() {
 #[test]
 fn a_torn_batch_comes_back_whole_or_not_at_all() {
     let d = dir("torn");
-    let doc = |k: u64| Doc { key: k, version: 1, passages: vec![vec![format!("item{k}")]], attrs: vec![], vector: None };
+    let doc = |k: u64| Doc { key: k, version: 1, passages: vec![vec![format!("item{k}")]], attrs: vec![], vectors: Vec::new() };
     let mut ix = Index::open(&d, 1).unwrap();
     let first: Vec<Doc> = (0..10).map(doc).collect();
     ix.write(&first.iter().map(Op::Put).collect::<Vec<_>>()).unwrap();
@@ -133,7 +133,7 @@ fn a_torn_batch_comes_back_whole_or_not_at_all() {
 fn a_view_counts_the_deletions_it_sees() {
     let d = dir("counts");
     let mut ix = Index::open(&d, 1).unwrap();
-    let doc = |k: u64| Doc { key: k, version: 1, passages: vec![vec![format!("word{k}")]], attrs: vec![], vector: Some(vec![1.0, k as f32, 0.5]) };
+    let doc = |k: u64| Doc { key: k, version: 1, passages: vec![vec![format!("word{k}")]], attrs: vec![], vectors: vec![(0, vec![1.0, k as f32, 0.5])] };
     for k in 0..300 {
         ix.upsert(&doc(k)).unwrap();
     }

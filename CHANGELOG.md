@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to Hinny are documented in this file.
+
+## [0.4.0] - 2026-11-29
+
+### Added
+- **Named multi-vector documents (Schema v6, Manifest Format 9, Segment v10, WAL header 9 / tag 2):**
+  - Multiple vector fields per document with independent dimensions and metrics (`Cosine`, `Euclidean`, `Dot`), keeping the unnamed vector as the default `""` field (`Schema::vector_named`, `Schema::vector_named_with`, `Document::vector_named`, `Patch::vector_named`, `Patch::remove` for named vectors).
+  - Parallel N-way retrieval and fusion (`Query::vector_named`, `Query::vector_weight`, `fuse_many`), `Hit::vector_scores`, `FusionStats::vectors`, `StoredDocument::vectors`, and per-field `Stats::vector_fields`.
+  - Extensible Segment v10 directory (`EXTS` + required `VECS` extension) with independent per-field centroid generations. Namespaces with no vector field or only the legacy unnamed default vector remain byte-for-byte compatible with 0.3.0 formats (Format 7/8, Segment v8/v9, Schema v2–5, WAL tag 1). A single named vector field already requires Schema v6.
+  - Full support across `hinny-json`, `hinny-c`, `hinny-server`, `hinny-replica`, Python (`vectors=`, `vector_weights=`, `Hit.vector_scores`), and Node.js (`vectors`, `vectorWeights`, `Hit.vectorScores`).
+- **Pagination, full document fetch, and vector removal:**
+  - `Query::offset(n)` across Rust, JSON, C, HTTP (`/query`, `/explain`), Python, and Node.js (skipping hits before blob hydration when `order_by` is unset).
+  - `StoredDocument` and `Namespace::document(key)` / `Snapshot::document(key)` returning attributes, stored text, version, and default + named vectors (exposed as `hinny_document` in C, `GET /v1/namespaces/{ns}/documents/{key}?full=true` in HTTP, and `document()` in Python/Node.js).
+  - `Patch::clear_vector()` across Rust, JSON (`"clear_vector": true`), C, HTTP, Python (`clear_vector=True`), and Node.js (`clearVector: true`).
+- **HTTP server operations (`hinny-server`):**
+  - Idle and LRU namespace eviction (`--idle-timeout`, `--max-open-namespaces`, `Server::set_idle_timeout`, `Server::set_max_open_namespaces`, `Server::evict_idle`, `Server::open_namespaces`).
+  - CORS support (`--cors-origin`, `Options.cors_origin`) with preflight `OPTIONS` `204` before auth.
+  - Prometheus metrics endpoint (`GET /metrics`, guarded by `--token` when configured) reporting request counters/durations, eviction counts, open namespaces, and open-namespace storage gauges without opening closed namespaces.
+  - New HTTP routes: `POST /v1/namespaces/{ns}/explain`, `POST /v1/namespaces/{ns}/verify`, and `GET /v1/namespaces/{ns}/versions` (supported on both primary and read replicas).
+- **Binding & interface parity:**
+  - Exported `hinny::key(&str) -> u64` in Rust and unified across C, Python, and Node.js.
+  - Read-only handles (`open_read_only` / `openReadOnly`, `refresh`, `read_only` / `readOnly`), cross-database forks (`fork_into` / `forkInto`), and per-field text analyzers in Python and Node.js.
+  - `hinny-c` additions: `hinny_namespace_open_read_only`, `hinny_namespace_refresh`, `hinny_namespace_schema`, `hinny_explain`, `hinny_versions`, `hinny_set_limits`, plus `[profile.c]` (`panic = "unwind"`) so panics never unwind across FFI.
+  - `hinny-json` additions: `"stopwords": false` with lossless `schema_json` round-tripping, `ne`/`gt`/`gte`/`lt`/`lte`/`has_all` filters, string-encoded 64-bit `version`, and complete `stats` parity.
+
+### Fixed
+- **Schema evolution & multi-field merges:** field-by-field analyzer validation now allows newly appended or empty plain fields to adopt a language or sparse analyzer without altering populated fields, and `segment::merge` handles segments with differing field counts without panicking.
+- **Query execution:** `order_by` now applies on sparse-only queries; snippets weight and highlight `typing` prefix completions (skipping sparse fields); query deadlines and cancellation tokens are checked across filter-only, `order_by`, exact filtered vector, and in-memory scans; text/vector tie ordering is deterministic before `offset`/`limit`.
+- **Validation, WAL, and forks:** upfront patch validation runs even on 0 matching documents; non-finite vector errors are reported separately from dimension mismatches and no longer corrupt `dims`; WAL `decode` and `BATCH` replay are strictly bounds-checked; `fork_into` uses unique staging directories and maps `DirectoryNotEmpty` to `AlreadyExists`.
+- **Python schema & typing:** `Namespace.schema` separates `"sparse"` from `"text"` and includes `"store_text"`; fixed `_hinny.pyi` type annotations for `list[str]` tags.
+
+## [0.3.0] - 2026-11-25
+
+- First alpha release of Hinny: embedded hybrid search engine (BM25 + 1-bit RaBitQ dense vectors + learned sparse terms + typed attribute filters), checksummed WAL and segments, copy-on-write namespace forks, Python/Node.js/C bindings, and optional `hinny-server` with read replicas.

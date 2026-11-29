@@ -34,7 +34,7 @@ fn dir(name: &str) -> PathBuf {
 }
 
 fn doc(key: u64, version: u64) -> Doc {
-    Doc { key, version, passages: vec![vec![format!("batch {version} key {key}")]], attrs: Vec::new(), vector: None }
+    Doc { key, version, passages: vec![vec![format!("batch {version} key {key}")]], attrs: Vec::new(), vectors: Vec::new() }
 }
 
 /// Batch `b`: puts three new keys, moves key 0 to version `b`, and in the configured batches
@@ -119,8 +119,11 @@ fn run(c: Config, name: &str, fail: Option<(&str, usize)>) -> (Outcome, BTreeMap
     (outcome, hits, state)
 }
 
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn every_failure_leaves_a_whole_prefix_with_every_synced_batch() {
+    let _one = ONE.lock().unwrap();
     let mut cases = 0;
     for (i, c) in CONFIGS.into_iter().enumerate() {
         // A clean run says which points the workload reaches, and how often.
@@ -141,4 +144,24 @@ fn every_failure_leaves_a_whole_prefix_with_every_synced_batch() {
         }
     }
     println!("{cases} injected failures in {} configurations", CONFIGS.len());
+}
+
+#[test]
+fn failed_sync_after_schema_manifest_rename_stops_writer() {
+    let _one = ONE.lock().unwrap();
+    let path = dir("schema-sync");
+    let mut ix = Index::open(&path, 1).unwrap();
+    // persist first syncs the WAL directory, then syncs it again after the manifest rename.
+    faults::fail_at("dir sync", 2);
+    assert!(ix.set_vectors(vec![hinny::Metric::Dot, hinny::Metric::Euclidean]).is_err());
+    faults::reset();
+    assert!(std::fs::read_to_string(path.join("manifest")).unwrap().lines().any(|line| line == "vectors dot euclidean"));
+    assert!(ix.upsert(&doc(1, 1)).is_err());
+    assert!(ix.checkpoint().is_err());
+    drop(ix);
+    let mut ix = Index::open(&path, 1).unwrap();
+    assert_eq!(ix.metrics(), [hinny::Metric::Dot, hinny::Metric::Euclidean]);
+    ix.upsert(&doc(2, 1)).unwrap();
+    drop(ix);
+    std::fs::remove_dir_all(path).unwrap();
 }

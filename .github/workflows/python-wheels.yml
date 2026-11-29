@@ -1,14 +1,14 @@
 # Builds the Python package: abi3 wheels (one per platform serves Python 3.11 and later) for macOS
 # on Apple silicon and Intel, and Linux (manylinux 2.28) on x86_64 and aarch64; and the source
 # distribution. Tests the wheels on the oldest and newest supported Pythons where a runner can run
-# them, checks that the sdist builds and passes on Linux, and keeps everything as one `dist`
-# artifact. It doesn't publish; see bindings/python/RELEASING.md.
+# them, checks that the sdist builds and passes on Linux, keeps everything as one `dist` artifact,
+# and publishes to PyPI via Trusted Publishing on `v*` or `py-v*` tags. See bindings/python/RELEASING.md.
 name: Python wheels
 
 on:
   workflow_dispatch:
   push:
-    tags: ["py-v*"]
+    tags: ["v*", "py-v*"]
 
 permissions:
   contents: read
@@ -134,3 +134,21 @@ jobs:
           name: dist
           path: dist/
           if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: dist
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/hinny
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

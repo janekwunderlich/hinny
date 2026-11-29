@@ -2282,7 +2282,7 @@ pub struct View<'a> {
 /// product negated), shared across the segments searched.
 pub struct Nearest {
     pub k: usize,
-    heap: BinaryHeap<(OrderedF32, u64)>,
+    heap: BinaryHeap<(OrderedF32, u64, u64)>,
     /// How many full-precision vectors were read (for the benchmark).
     pub reranked: usize,
     pub estimated: usize,
@@ -2312,12 +2312,12 @@ impl Ord for OrderedF32 {
 }
 
 impl Nearest {
-    pub fn new(k: usize) -> Nearest {
+    pub fn new(k: usize) -> Self {
         Nearest { k, heap: BinaryHeap::with_capacity(k.min(1024) + 1), reranked: 0, estimated: 0, probed: None }
     }
 
     /// One that records the clusters it scans.
-    pub fn traced(k: usize) -> Nearest {
+    pub fn traced(k: usize) -> Self {
         Nearest { probed: Some(Vec::new()), ..Nearest::new(k) }
     }
 
@@ -2331,11 +2331,18 @@ impl Nearest {
     /// order they're offered (clusters, segments and exact scans each have their own).
     #[inline]
     pub fn offer(&mut self, d2: f32, id: u64) {
+        self.offer_by(d2, id, |id| id)
+    }
+
+    #[inline]
+    pub(crate) fn offer_by(&mut self, d2: f32, id: u64, key: impl FnOnce(u64) -> u64) {
+        let distance = OrderedF32(d2);
+        if self.heap.len() == self.k && self.heap.peek().is_none_or(|worst| distance > worst.0) { return; }
+        let entry = (distance, key(id), id);
         if self.heap.len() < self.k {
-            self.heap.push((OrderedF32(d2), id));
-        } else if self.heap.peek().is_some_and(|worst| (OrderedF32(d2), id) < *worst) {
-            self.heap.pop();
-            self.heap.push((OrderedF32(d2), id));
+            self.heap.push(entry);
+        } else if let Some(mut worst) = self.heap.peek_mut() && entry < *worst {
+            *worst = entry;
         }
     }
 
@@ -2349,9 +2356,7 @@ impl Nearest {
 
     /// (squared distance, id), nearest first.
     pub fn into_sorted(self) -> Vec<(f32, u64)> {
-        let mut v: Vec<(f32, u64)> = self.heap.into_iter().map(|(d, id)| (d.0, id)).collect();
-        v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        v
+        self.heap.into_sorted_vec().into_iter().map(|(distance, _, id)| (distance.0, id)).collect()
     }
 }
 
@@ -2383,6 +2388,11 @@ impl View<'_> {
     /// budget (`search_lists`); an explicit `nprobe` is used as given.
     #[allow(clippy::too_many_arguments)]
     pub fn search_rotated(&self, q: &[f32], qr: &[f32], ordinal: u32, keep: &dyn Fn(u32) -> bool, among: Option<Among<'_>>, top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop) {
+        self.search_rotated_by(q, qr, ordinal, keep, among, top, nprobe, passing, stop, &|id| id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_rotated_by(&self, q: &[f32], qr: &[f32], ordinal: u32, keep: &dyn Fn(u32) -> bool, among: Option<Among<'_>>, top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop, key: &dyn Fn(u64) -> u64) {
         if self.radius.len() == 1 {
             // One cluster (a segment of under 4,096 vectors): every row at full precision is both
             // exact and faster than estimating from codes first (NFCorpus: 0.05 against 0.06 ms).
@@ -2395,7 +2405,7 @@ impl View<'_> {
                     if keep(doc) {
                         let d = -self.full.dot(q, self.row(j), dims);
                         top.reranked += 1;
-                        top.offer(d, (ordinal as u64) << 32 | doc as u64);
+                        top.offer_by(d, (ordinal as u64) << 32 | doc as u64, key);
                     }
                 }
                 return;
@@ -2404,12 +2414,12 @@ impl View<'_> {
                 if keep(doc) {
                     let d = self.full.dist2(q, self.row(j), dims);
                     top.reranked += 1;
-                    top.offer(d, (ordinal as u64) << 32 | doc as u64);
+                    top.offer_by(d, (ordinal as u64) << 32 | doc as u64, key);
                 }
             }
             return;
         }
-        search_lists(&[Member { view: *self, ordinal, keep, among }], q, qr, top, nprobe, passing, stop);
+        search_lists_by(&[Member { view: *self, ordinal, keep, among }], q, qr, top, nprobe, passing, stop, key);
     }
 }
 
@@ -2497,11 +2507,16 @@ pub fn depth_for(k: usize, passing: f64) -> f64 {
 /// - A rerank computes the product itself.
 #[allow(clippy::too_many_arguments)]
 pub fn search_lists(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop) {
+    search_lists_by(members, q, qr, top, nprobe, passing, stop, &|id| id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_lists_by(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop, key: &dyn Fn(u64) -> u64) {
     // Compiled twice, so that the search by distance is the code it was before there was
     // another, with nothing in its loops to ask which one it is.
     match members.first().map(|m| m.view.metric) {
-        Some(Metric::Dot) => lists::<true>(members, q, qr, top, nprobe, passing, stop),
-        Some(Metric::Cosine | Metric::Euclidean) => lists::<false>(members, q, qr, top, nprobe, passing, stop),
+        Some(Metric::Dot) => lists::<true>(members, q, qr, top, nprobe, passing, stop, key),
+        Some(Metric::Cosine | Metric::Euclidean) => lists::<false>(members, q, qr, top, nprobe, passing, stop, key),
         None => {}
     }
 }
@@ -2528,7 +2543,7 @@ fn promise(unit: &[f32], centroid: &[f32], longest: f32) -> f32 {
 
 /// `search_lists`, by distance (`DOT` false: cosine and Euclidean) or by dot product.
 #[allow(clippy::too_many_arguments)]
-fn lists<const DOT: bool>(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop) {
+fn lists<const DOT: bool>(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop, key: &dyn Fn(u64) -> u64) {
     let Some(first) = members.first().map(|m| &m.view) else { return };
     let fixed = nprobe != 0;
     let k = top.k;
@@ -2628,13 +2643,13 @@ fn lists<const DOT: bool>(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &m
                 // No product in a list is over its longest vector's length times the length
                 // of the query's part along the centroid, plus the length of the query's part
                 // across it times the longest rest (the list's radius).
-                if n == 0 || top.len() >= top.k && -(v.longest[c] * reach + across * v.radius[c]) >= top.threshold() {
+                if n == 0 || top.len() >= top.k && -(v.longest[c] * reach + across * v.radius[c]) > top.threshold() {
                     continue;
                 }
             } else {
                 // A list can't hold anything closer than its centroid's distance minus its radius.
                 let lb = (cd2.sqrt() - v.radius[c]).max(0.0);
-                if n == 0 || top.len() >= top.k && lb * lb >= top.threshold() {
+                if n == 0 || top.len() >= top.k && lb * lb > top.threshold() {
                     continue;
                 }
             }
@@ -2679,13 +2694,13 @@ fn lists<const DOT: bool>(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &m
                     // 2⟨q, c⟩λ and ‖q'‖². The threshold in those terms for the scan, and what
                     // passes back in its own.
                     let (times, own) = (2.0 * product, qc.norm * qc.norm);
-                    qc.below_along(&weighted, &v.pre[j..end], &v.along[j..end], times, 2.0 * top.threshold() + own, among, |i, est, low| {
+                    qc.below_along(&weighted, &v.pre[j..end], &v.along[j..end], times, (2.0 * top.threshold() + own).next_up(), among, |i, est, low| {
                         let rest = v.pre[j + i].norm;
                         let off = rest * rest + v.along[j + i] * times + own;
                         candidates.push(((est - off) / 2.0, (low - off) / 2.0, at as u32, (j + i) as u32))
                     });
                 } else {
-                    qc.below(&weighted, &v.pre[j..end], top.threshold(), among, |i, est, low| candidates.push((est, low, at as u32, (j + i) as u32)));
+                    qc.below(&weighted, &v.pre[j..end], top.threshold().next_up(), among, |i, est, low| candidates.push((est, low, at as u32, (j + i) as u32)));
                 }
             }
         }
@@ -2706,7 +2721,7 @@ fn lists<const DOT: bool>(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &m
             fetch(i + AHEAD, top.threshold());
             let m = &members[at as usize];
             let doc = m.view.docs[j as usize];
-            if low >= top.threshold() {
+            if low > top.threshold() {
                 continue;
             }
             asked += 1;
@@ -2721,7 +2736,7 @@ fn lists<const DOT: bool>(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &m
             }
             let d = if DOT { -m.view.full.dot(q, m.view.row(j as usize), dims) } else { m.view.full.dist2(q, m.view.row(j as usize), dims) };
             top.reranked += 1;
-            top.offer(d, (m.ordinal as u64) << 32 | doc as u64);
+            top.offer_by(d, (m.ordinal as u64) << 32 | doc as u64, key);
         }
         // (Not by the first round alone: until it has found k, nothing is ruled out.)
         loose = top.len() < k || probed > 0 && asked * 4 > top.estimated - considered;

@@ -4,10 +4,8 @@
 //!
 //! A namespace is files the engine never writes again once a manifest names them (segments,
 //! their deletion files, files of stored text), a `schema` and a `manifest`. The primary lists
-//! them (`GET /v1/namespaces/{ns}/replica`); a sync downloads the ones that aren't here yet, then
-//! writes the schema, then the manifest, last and atomically. A directory is what its manifest
-//! says, so a sync that stops anywhere (a crash, a failed download) leaves the state before it,
-//! or nothing if it was the first.
+//! them (`GET /v1/namespaces/{ns}/replica`); a sync stages and validates that generation before
+//! publishing it. The cached reader advances only after it successfully opens the new state.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -28,6 +26,8 @@ const ATTEMPTS: usize = 5;
 /// The file in a copied namespace's directory that says which namespace of the primary it is a
 /// copy of (`id` in the listing). Not a name the engine uses.
 const ORIGIN: &str = "replica-of";
+const STAGE: &str = ".replica-stage-";
+const PREVIOUS: &str = ".replica-previous-";
 
 // MARK: What the primary and the replica agree on
 
@@ -112,15 +112,22 @@ pub struct Replica {
     db: Database,
     dir: PathBuf,
     /// The read-only handles given out, refreshed by the syncs that change their namespace.
-    open: Mutex<HashMap<String, Arc<Namespace>>>,
+    open: Mutex<HashMap<String, OpenNamespace>>,
     /// One sync at a time: two writing one directory would remove each other's files.
     syncing: Mutex<()>,
+}
+
+struct OpenNamespace {
+    namespace: Arc<Namespace>,
+    id: String,
+    state: String,
+    schema: String,
 }
 
 /// What a sync of one listing did.
 enum Applied {
     Unchanged,
-    Changed { schema_changed: bool },
+    Changed,
     /// A file it names was gone on the primary: merged away since. Ask again.
     Moved(String),
 }
@@ -148,12 +155,22 @@ impl Replica {
             // the sync for ever.
             .timeout_per_read(Some(Duration::from_secs(60)))
             .build();
+        let db = Database::open(&dir)?;
+        let dir = dir.as_ref().to_path_buf();
+        // A replacement interrupted between the two renames still has its previous copy.
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let file = entry.file_name();
+            if let Some(name) = file.to_str().and_then(|file| file.strip_prefix(PREVIOUS)).filter(|name| hinny::valid_name(name)) {
+                recover_previous(&dir, name)?;
+            }
+        }
         Ok(Replica {
             primary,
             authorization: token.map(|t| format!("Bearer {t}")),
             agent: config.into(),
-            db: Database::open(&dir)?,
-            dir: dir.as_ref().to_path_buf(),
+            db,
+            dir,
             open: Mutex::default(),
             syncing: Mutex::default(),
         })
@@ -171,19 +188,24 @@ impl Replica {
 
     /// The namespaces copied here (as of their last sync).
     pub fn namespaces(&self) -> io::Result<Vec<String>> {
+        let _open = lock(&self.open);
         self.db.namespaces()
     }
 
     /// The local, read-only handle of a namespace copied here: `NotFound` if it hasn't been
-    /// synced yet (or is gone on the primary). The same handle until the schema changes; each
-    /// sync that changes the namespace refreshes it, so queries from then on see the new state.
+    /// synced yet (or is gone on the primary). Sync refreshes the handle in place until the
+    /// schema changes or the primary replaces the namespace.
     pub fn namespace(&self, name: &str) -> io::Result<Arc<Namespace>> {
         let mut open = lock(&self.open);
         if let Some(ns) = open.get(name) {
-            return Ok(ns.clone());
+            return Ok(ns.namespace.clone());
         }
         let ns = Arc::new(self.db.open_read_only(name)?);
-        open.insert(name.to_string(), ns.clone());
+        let dir = self.dir.join(name);
+        let schema = fs::read_to_string(dir.join("schema"))?;
+        let manifest = fs::read(dir.join("manifest"))?;
+        let id = read_origin(&dir)?.unwrap_or_default();
+        open.insert(name.to_string(), OpenNamespace { namespace: ns.clone(), id, state: state(&schema, &manifest), schema });
         Ok(ns)
     }
 
@@ -221,6 +243,11 @@ impl Replica {
                     Ok(false) => {}
                     Err(e) => failed.push(format!("{name}: {e}")),
                 }
+            } else if let Some(staged) = name.strip_prefix(STAGE).filter(|n| hinny::valid_name(n))
+                && !names.iter().any(|n| n == staged)
+                && let Err(e) = remove_dir(&entry.path())
+            {
+                failed.push(format!("{staged}: {e}"));
             }
         }
         if !failed.is_empty() {
@@ -256,72 +283,94 @@ impl Replica {
                 std::thread::sleep(Duration::from_millis(50 << attempt));
             }
             let Some(listing) = self.listing(name)? else { return self.gone(name) };
-            match self.apply(name, &listing)? {
+            match self.sync_listing(name, &listing)? {
                 Applied::Unchanged => return Ok(false),
-                Applied::Changed { schema_changed } => {
-                    self.reopen(name, schema_changed)?;
-                    return Ok(true);
-                }
+                Applied::Changed => return Ok(true),
                 Applied::Moved(file) => moved.push(file),
             }
         }
         Err(io::Error::other(format!("namespace {name:?} on {} kept changing while being copied: {ATTEMPTS} listings named files that were gone when asked for ({})", self.primary, moved.join(", "))))
     }
 
-    /// Writes what `listing` lists into the local copy, the manifest last.
+    fn sync_listing(&self, name: &str, listing: &Listing) -> io::Result<Applied> {
+        let applied = self.apply(name, listing)?;
+        if matches!(applied, Applied::Moved(_)) {
+            return Ok(applied);
+        }
+        // The disk might already have this listing if an earlier refresh failed.
+        if self.reopen(name, listing)? { Ok(Applied::Changed) } else { Ok(applied) }
+    }
+
+    /// Stages a complete generation and checks it before changing the local copy.
     fn apply(&self, name: &str, listing: &Listing) -> io::Result<Applied> {
         let dir = self.dir.join(name);
-        let origin = fs::read_to_string(dir.join(ORIGIN)).ok();
-        if origin.is_none() && dir.join("schema").exists() {
+        let previous = self.dir.join(format!("{PREVIOUS}{name}"));
+        if previous.try_exists()? {
+            let _open = lock(&self.open);
+            recover_previous(&self.dir, name)?;
+        }
+        let origin = read_origin(&dir)?;
+        if origin.is_none() && dir.try_exists()? && fs::read_dir(&dir)?.next().is_some() {
             // Not a copy this replica began: a namespace of its own, which a sync would mix
             // with the primary's files.
             return Err(io::Error::new(ErrorKind::AlreadyExists, format!("{} holds a namespace that isn't a copy from a primary; a replica's directory holds only copies", dir.display())));
         }
-        if origin.as_ref().is_some_and(|o| *o != listing.id) {
-            // Another namespace of that name on the primary than the one copied here: its files
-            // have the old one's names, so none of them can be kept.
-            self.remove(name)?;
-        }
+        let same_origin = origin.as_deref() == Some(listing.id.as_str());
         let local_schema = fs::read_to_string(dir.join("schema")).ok();
         if let (Some(schema), Ok(manifest)) = (&local_schema, fs::read(dir.join("manifest")))
             && state(schema, &manifest) == listing.state
-            && origin.is_some()
+            && same_origin
         {
             return Ok(Applied::Unchanged);
         }
-        create_dir_synced(&self.dir, &dir)?;
-        if origin.as_deref() != Some(listing.id.as_str()) {
-            write_atomic(&dir.join(ORIGIN), listing.id.as_bytes())?;
+        let stage_root = self.dir.join(format!("{STAGE}{name}"));
+        let stage = stage_root.join(name);
+        let marker = stage_root.join("listing");
+        let candidate = state(&listing.id, listing.state.as_bytes());
+        if fs::read_to_string(&marker).as_deref().ok() != Some(candidate.as_str()) {
+            remove_dir(&stage_root)?;
+            fs::create_dir_all(&stage_root)?;
+            write_atomic(&marker, candidate.as_bytes())?;
         }
+        fs::create_dir_all(&stage)?;
+        let mut replace_dir = !same_origin || local_schema.as_deref() != Some(listing.schema.as_str());
         for (file, size) in &listing.files {
-            let path = dir.join(file);
-            // Already here whole: none of these files changes once written, and each comes in
-            // under its name only once complete.
+            let path = stage.join(file);
+            let live = dir.join(file);
+            let reusable = same_origin && fs::metadata(&live).is_ok_and(|m| m.len() == *size);
+            replace_dir |= !reusable && live.try_exists()?;
             if fs::metadata(&path).is_ok_and(|m| m.len() == *size) {
                 continue;
             }
-            if !self.download(name, file, *size, &path)? {
+            if reusable {
+                if path.try_exists()? {
+                    fs::remove_file(&path)?;
+                }
+                fs::hard_link(live, &path)?;
+            } else if !self.download(name, file, *size, &path)? {
                 return Ok(Applied::Moved(file.clone()));
             }
         }
-        // The files' names, on disk, before a manifest names them.
-        sync_dir(&dir)?;
-        let schema_changed = local_schema.as_deref() != Some(listing.schema.as_str());
-        if schema_changed {
-            write_atomic(&dir.join("schema"), listing.schema.as_bytes())?;
+        write_atomic(&stage.join(ORIGIN), listing.id.as_bytes())?;
+        write_atomic(&stage.join("schema"), listing.schema.as_bytes())?;
+        write_atomic(&stage.join("manifest"), listing.manifest.as_bytes())?;
+
+        let validated = std::panic::catch_unwind(|| Database::open(&stage_root)?.open_read_only(name)?.verify())
+            .unwrap_or_else(|_| Err(io::Error::new(ErrorKind::InvalidData, "the engine panicked opening or verifying the generation")));
+        if let Err(e) = validated {
+            remove_dir(&stage_root)?;
+            return Err(io::Error::new(e.kind(), format!("validating replica generation for {name:?}: {e}")));
         }
-        write_atomic(&dir.join("manifest"), listing.manifest.as_bytes())?;
-        // What the new manifest doesn't name: merged away, or deletions saved again since.
-        // Handles still reading the old state keep their files open, so this doesn't pull
-        // anything from under a query.
-        let named: HashSet<&str> = listing.files.iter().map(|(n, _)| n.as_str()).collect();
-        for entry in fs::read_dir(&dir)?.flatten() {
-            let file = entry.file_name().to_string_lossy().into_owned();
-            if (is_file_name(&file) && !named.contains(file.as_str())) || file.ends_with(".part") {
-                fs::remove_file(entry.path())?;
-            }
+
+        let _open = lock(&self.open);
+        if replace_dir {
+            // Different schemas or conflicting file names must be published together.
+            publish_directory(&self.dir, &dir, &stage, &previous)?;
+        } else {
+            publish_manifest(&dir, &stage, listing)?;
         }
-        Ok(Applied::Changed { schema_changed })
+        remove_dir(&stage_root)?;
+        Ok(Applied::Changed)
     }
 
     /// Downloads one file to `path`, through `<path>.part`: false if the primary has it no
@@ -338,7 +387,7 @@ impl Replica {
         let mut out = File::create(&part)?;
         // At most a byte more than listed, so a primary sending too much is caught without
         // reading all of it.
-        let mut body = response.body_mut().with_config().limit(u64::MAX).reader().take(size + 1);
+        let mut body = response.body_mut().with_config().limit(u64::MAX).reader().take(size.saturating_add(1));
         let got = io::copy(&mut body, &mut out).map_err(|e| io::Error::new(e.kind(), format!("downloading {url}: {e}")))?;
         if got != size {
             drop(out);
@@ -353,18 +402,21 @@ impl Replica {
     }
 
     /// The handle given out for `name`, brought to what was just synced.
-    fn reopen(&self, name: &str, schema_changed: bool) -> io::Result<()> {
+    fn reopen(&self, name: &str, listing: &Listing) -> io::Result<bool> {
         let mut open = lock(&self.open);
-        let Some(ns) = open.get(name) else { return Ok(()) };
-        if schema_changed {
-            // A handle keeps the schema it was opened with; a new one has the new schema.
-            // Queries on the old one finish on it.
-            let fresh = Arc::new(self.db.open_read_only(name)?);
-            open.insert(name.to_string(), fresh);
-        } else {
-            ns.refresh()?;
+        let Some(ns) = open.get_mut(name) else { return Ok(false) };
+        if ns.id == listing.id && ns.state == listing.state {
+            return Ok(false);
         }
-        Ok(())
+        if ns.id != listing.id || ns.schema != listing.schema || !ns.namespace.refresh()? {
+            // Reopen across schema and origin changes. Also reopen if refresh reported no
+            // change despite the cached generation differing from the listing.
+            ns.namespace = Arc::new(self.db.open_read_only(name)?);
+            ns.id.clone_from(&listing.id);
+            ns.schema.clone_from(&listing.schema);
+        }
+        ns.state.clone_from(&listing.state);
+        Ok(true)
     }
 
     /// The primary has no namespace `name` (its listing was a 404): removes the local copy,
@@ -382,7 +434,10 @@ impl Replica {
     fn remove(&self, name: &str) -> io::Result<bool> {
         // Handles given out keep reading what they have (their files stay open); new ones
         // find nothing.
-        lock(&self.open).remove(name);
+        let mut open = lock(&self.open);
+        open.remove(name);
+        recover_previous(&self.dir, name)?;
+        remove_dir(&self.dir.join(format!("{STAGE}{name}")))?;
         let dir = self.dir.join(name);
         if dir.join("schema").exists() {
             self.db.delete_namespace(name)?;
@@ -479,10 +534,76 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     sync_dir(path.parent().unwrap_or(Path::new(".")))
 }
 
-fn create_dir_synced(parent: &Path, dir: &Path) -> io::Result<()> {
-    if !dir.is_dir() {
-        fs::create_dir_all(dir)?;
-        sync_dir(parent)?;
+fn read_origin(dir: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(dir.join(ORIGIN)) {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_dir(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn recover_previous(root: &Path, name: &str) -> io::Result<()> {
+    let previous = root.join(format!("{PREVIOUS}{name}"));
+    if !previous.try_exists()? {
+        return Ok(());
+    }
+    let live = root.join(name);
+    if live.try_exists()? {
+        remove_dir(&previous)?;
+    } else {
+        fs::rename(&previous, &live)?;
+    }
+    sync_dir(root)
+}
+
+fn publish_manifest(dir: &Path, stage: &Path, listing: &Listing) -> io::Result<()> {
+    for (file, _) in &listing.files {
+        let path = dir.join(file);
+        if !path.try_exists()? {
+            fs::hard_link(stage.join(file), path)?;
+        }
+    }
+    // Keep the ordinary update atomic for readers that open the filesystem directly.
+    sync_dir(dir)?;
+    write_atomic(&dir.join("manifest"), listing.manifest.as_bytes())?;
+    // Handles still reading the old state keep their files open.
+    let named: HashSet<&str> = listing.files.iter().map(|(n, _)| n.as_str()).collect();
+    for entry in fs::read_dir(dir)?.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if (is_file_name(&file) && !named.contains(file.as_str())) || file.ends_with(".part") {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn publish_directory(root: &Path, live: &Path, stage: &Path, previous: &Path) -> io::Result<()> {
+    let had_live = live.try_exists()?;
+    if had_live {
+        fs::rename(live, previous)?;
+        if let Err(e) = sync_dir(root) {
+            fs::rename(previous, live)?;
+            return Err(e);
+        }
+    }
+    if let Err(e) = fs::rename(stage, live) {
+        if had_live {
+            fs::rename(previous, live)?;
+            sync_dir(root)?;
+        }
+        return Err(e);
+    }
+    sync_dir(root)?;
+    if had_live {
+        remove_dir(previous)?;
+        sync_dir(root)?;
     }
     Ok(())
 }
@@ -518,5 +639,78 @@ mod tests {
         assert_ne!(a, state("t", b"m"));
         // Where the schema ends is part of it.
         assert_ne!(state("sm", b""), state("s", b"m"));
+    }
+
+    #[test]
+    fn sync_retries_a_failed_refresh_of_an_already_published_generation() {
+        let root = std::env::temp_dir().join(format!("hinny-replica-refresh-{}", std::process::id()));
+        remove_dir(&root).unwrap();
+        let primary = Database::open(root.join("primary")).unwrap();
+        let replica = Replica::new("http://127.0.0.1:1", None, root.join("replica")).unwrap();
+        let ns = primary.namespace("docs", hinny::Schema::new().text("body", 1.0)).unwrap();
+        ns.upsert(hinny::Document::new(1).text("body", "first")).unwrap();
+        let old = ns.files().unwrap();
+        let local = replica.dir().join("docs");
+        fs::create_dir(&local).unwrap();
+        fs::write(local.join(ORIGIN), &old.id).unwrap();
+        fs::write(local.join("schema"), &old.schema).unwrap();
+        fs::write(local.join("manifest"), &old.manifest).unwrap();
+        for (file, _) in &old.files {
+            fs::hard_link(ns.dir().join(file), local.join(file)).unwrap();
+        }
+        let held = replica.namespace("docs").unwrap();
+        assert_eq!(held.count(None), 1);
+
+        ns.upsert(hinny::Document::new(2).text("body", "second")).unwrap();
+        let new = ns.files().unwrap();
+        let listing = Listing {
+            state: state(&new.schema, &new.manifest),
+            id: new.id,
+            schema: new.schema,
+            manifest: String::from_utf8(new.manifest).unwrap(),
+            files: new.files,
+        };
+        // Seed staging instead of using a network server, then publish via the production path.
+        let stage_root = replica.dir().join(format!("{STAGE}docs"));
+        let stage = stage_root.join("docs");
+        let seed_stage = || {
+            fs::create_dir_all(&stage).unwrap();
+            fs::write(stage_root.join("listing"), state(&listing.id, listing.state.as_bytes())).unwrap();
+            for (file, _) in &listing.files {
+                fs::hard_link(ns.dir().join(file), stage.join(file)).unwrap();
+            }
+        };
+        let (segment, _) = listing.files.iter().find(|(f, _)| f.ends_with(".swt") && !old.files.iter().any(|(old, _)| old == f)).unwrap();
+        seed_stage();
+        let damaged_path = stage.join(segment);
+        let mut damaged = fs::read(&damaged_path).unwrap();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 1;
+        fs::remove_file(&damaged_path).unwrap();
+        fs::write(damaged_path, damaged).unwrap();
+        let error = replica.apply("docs", &listing).err().expect("reject the damaged candidate");
+        assert!(error.to_string().contains("validating replica generation"), "{error}");
+        assert_eq!(fs::read(local.join("manifest")).unwrap(), old.manifest);
+        assert_eq!(replica.db.open_read_only("docs").unwrap().count(None), 1);
+
+        seed_stage();
+        assert!(matches!(replica.apply("docs", &listing).unwrap(), Applied::Changed));
+
+        // A segment is temporarily unreadable after publication. Keep the manifest unchanged.
+        let segment = local.join(segment);
+        let saved = segment.with_extension("saved");
+        fs::rename(&segment, &saved).unwrap();
+        fs::write(&segment, []).unwrap();
+        assert!(replica.reopen("docs", &listing).is_err());
+        assert_eq!(held.count(None), 1);
+        assert_eq!(fs::read_to_string(local.join("manifest")).unwrap(), listing.manifest);
+        fs::rename(saved, segment).unwrap();
+
+        assert!(matches!(replica.sync_listing("docs", &listing).unwrap(), Applied::Changed));
+        assert!(Arc::ptr_eq(&held, &replica.namespace("docs").unwrap()));
+        assert_eq!(held.count(None), 2);
+        assert!(matches!(replica.sync_listing("docs", &listing).unwrap(), Applied::Unchanged));
+        drop((held, ns, replica));
+        remove_dir(&root).unwrap();
     }
 }

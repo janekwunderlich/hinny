@@ -261,6 +261,14 @@ class HinnyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ns.upsert(5, text="five", attrs={"n": 0.5})
 
+    def test_exclusive_integer_bounds_on_float_attributes(self):
+        ns = self.db.namespace("priced", floats=["price"])
+        ns.upsert_many([{"key": key, "attrs": {"price": price}} for key, price in enumerate((1, 1.5, 2), 1)])
+        for where in ("memory", "segment"):
+            self.assertEqual(self.keys(ns.query(filter=attr("price") > 1, order_by="price")), [2, 3], where)
+            self.assertEqual(self.keys(ns.query(filter=attr("price") < 2, order_by="price")), [1, 2], where)
+            ns.flush()
+
     def test_tags(self):
         ns = self.db.namespace("tagged", text=["body"], tags=["labels"], strings=["owner"])
         self.assertEqual(ns.schema["tags"], ["labels"])
@@ -431,6 +439,15 @@ os._exit(0)
         self.assertGreater(s["memtable_bytes"], 0)
         self.assertEqual(s["pinned_segments"], 0)
 
+    def test_partial_limits_preserve_other_limit(self):
+        self.ns.set_limits(max_batch_bytes=200)
+        self.ns.set_limits(flush_bytes=1)
+        with self.assertRaises(ValueError):
+            self.ns.upsert(9, text={"title": "x" * 500})
+        self.ns.set_limits(max_batch_bytes=1 << 30)
+        self.ns.upsert(9, text={"title": "x" * 500})
+        self.assertTrue(self.ns.stats()["flushing"])
+
     def test_language(self):
         ns = self.db.namespace("en", text="body", language="english")
         ns.upsert(1, text="The tax returns were filed in March")
@@ -444,6 +461,21 @@ os._exit(0)
         del ns, h
         with self.assertRaises(ValueError):
             self.db.namespace("en", text="body")  # analysis is fixed once there's data
+
+    def test_per_field_stopwords_override_inherited_language(self):
+        ns = self.db.namespace("mixed", text={"kept": {"stopwords": False}, "dropped": 1}, language="english")
+        ns.upsert(1, text={"kept": "the running"})
+        ns.upsert(2, text={"dropped": "the running"})
+        self.assertEqual(self.keys(ns.query(text="the")), [1])
+        self.assertEqual(set(self.keys(ns.query(text="runs"))), {1, 2})
+        schema = ns.schema
+        self.assertEqual(schema["text"], {
+            "kept": {"boost": 1.0, "language": "english", "stopwords": False},
+            "dropped": {"boost": 1.0, "language": "english", "stopwords": True},
+        })
+        del ns
+        reopened = self.db.namespace("mixed", **schema)
+        self.assertEqual(self.keys(reopened.query(text="the")), [1])
 
     def test_text_that_isnt_unicode(self):
         # Lone surrogates (from JSON escapes, in real mail) are replaced, not refused.
@@ -507,6 +539,9 @@ os._exit(0)
 
     def test_patch_with_sparse_terms(self):
         ns = self.db.namespace("sp", text="body", sparse=["terms"], ints=["year"])
+        self.assertEqual(ns.schema["text"], {"body": 1.0})
+        self.assertEqual(ns.schema["sparse"], ["terms"])
+        self.assertTrue(ns.schema["store_text"])
         ns.upsert(1, text="a lease", sparse={"terms": {"lease": 1.4}}, attrs={"year": 2025})
         found = lambda: self.keys(ns.query(sparse={"terms": {"lease": 1.0}}))
         self.assertEqual(found(), [1])
@@ -583,6 +618,341 @@ os._exit(0)
         for t in threads:
             t.join()
         self.assertEqual(errors, [])
+
+    def test_read_only_fork_into_and_per_field_analyzers(self):
+        # Per-field analyzers: English stemmed body + plain code field.
+        ns = self.db.namespace(
+            "mixed",
+            text={"body": {"boost": 1.0, "language": "english"}, "code": {"boost": 2.0, "language": None}},
+            language="english",
+        )
+        ns.upsert(1, text={"body": "Filing taxes", "code": "running"})
+        ns.upsert(2, text={"body": "Other", "code": "run"})
+        self.assertEqual(self.keys(ns.query(text="taxed")), [1])
+        self.assertEqual(self.keys(ns.query(text="run")), [2])
+        ns.flush()
+
+        # Read-only handle sees writes after refresh and rejects mutations.
+        ro = self.db.open_read_only("mixed")
+        self.assertTrue(ro.read_only)
+        self.assertFalse(ns.read_only)
+        self.assertEqual(ro.count(), 2)
+        with self.assertRaises(PermissionError):
+            ro.upsert(9, text={"body": "no"})
+        ns.upsert(3, text={"body": "Tax return"})
+        ns.flush()
+        self.assertTrue(ro.refresh())
+        self.assertEqual(ro.count(), 3)
+
+        # fork_into into a second database.
+        other_dir = tempfile.TemporaryDirectory()
+        try:
+            other = hinny.Database(other_dir.name)
+            copy = ns.fork_into(other, "copied")
+            self.assertEqual(copy.count(), 3)
+            del copy
+        finally:
+            other_dir.cleanup()
+
+    def test_offset_document_and_clear_vector(self):
+        # Pages are the results cut: page 2 is what follows page 1, on a namespace and a snapshot.
+        everything = self.keys(self.ns.query(text="lease apartment photos groceries", vector=[0.5, 0.5, 0.5], limit=4))
+        self.assertEqual(len(everything), 4)
+        pages = self.keys(self.ns.query(text="lease apartment photos groceries", vector=[0.5, 0.5, 0.5], limit=2)) + self.keys(self.ns.query(text="lease apartment photos groceries", vector=[0.5, 0.5, 0.5], limit=2, offset=2))
+        self.assertEqual(pages, everything)
+        self.assertEqual(self.keys(self.ns.query(filter=attr("year") >= 0, order_by="-year", offset=1, limit=2)), [1, 2])
+        self.assertEqual(self.keys(self.ns.snapshot().query(filter=attr("year") >= 0, order_by="year", offset=3)), [3])
+        self.assertEqual(self.ns.query(text="lease", offset=10), [])
+        self.assertEqual(self.ns.query(text="lease", limit=0, offset=1), [])
+        explained = self.ns.explain(text="lease", vector=[0.0, 0.0, 1.0], offset=1, limit=1)
+        self.assertEqual(self.keys(explained["hits"]), self.keys(self.ns.query(text="lease", vector=[0.0, 0.0, 1.0], limit=2))[1:])
+        self.assertEqual(len(self.ns.snapshot().explain(text="lease", vector=[0.0, 0.0, 1.0], offset=1)["hits"]), 3)
+        with self.assertRaises(OverflowError):
+            self.ns.query(text="lease", offset=-1)
+
+        # A document whole, as stored.
+        doc = self.ns.document(1)
+        self.assertEqual({k: doc[k] for k in ("key", "version", "attrs", "text")}, {"key": 1, "version": 0, "attrs": {"year": 2025, "kind": "pdf"}, "text": {"title": "apartment lease", "body": "the lease for the apartment"}})
+        self.assertEqual(len(doc["vector"]), 3)
+        self.assertAlmostEqual(doc["vector"][2], 1.0, places=3)
+        self.assertIsNone(self.ns.document(99))
+        snap = self.ns.snapshot()
+
+        # clear_vector: the document is no longer found by a vector, and keeps the rest.
+        self.assertTrue(self.ns.patch(1, clear_vector=True, attrs={"year": 2027}))
+        cleared = self.ns.document(1)
+        self.assertIsNone(cleared["vector"])
+        self.assertEqual(cleared["attrs"], {"year": 2027, "kind": "pdf"})
+        self.assertNotIn(1, self.keys(self.ns.query(vector=[0.0, 0.0, 1.0], limit=10)))
+        self.assertIn(1, self.keys(self.ns.query(text="apartment")))
+        self.assertEqual(len(snap.document(1)["vector"]), 3, "a snapshot from before")
+        with self.assertRaises(ValueError):
+            self.ns.patch(2, vector=[1.0, 0.0, 0.0], clear_vector=True)
+        with self.assertRaises(ValueError):
+            self.ns.patch_where(attr("year") == 1900, vector=[1.0, 0.0, 0.0], clear_vector=True)
+        self.assertEqual(self.ns.patch_where(attr("kind") == "pdf", clear_vector=True), 2)
+        self.assertIsNone(self.ns.document(3)["vector"])
+        self.assertEqual(self.keys(self.ns.query(vector=[1.0, 0.0, 0.0], limit=10)), [2, 4])
+
+
+
+class NamedVectorsTest(unittest.TestCase):
+    """Named vector fields: several embeddings of a document, each with its own dimensions and
+    metric, searched alone or fused together, with the default vector and with text."""
+
+    # Against the title query [1, 0] (dot product) the titles rank by key, 4 having none; against
+    # the image query [2, 2] (Euclidean) the even keys' images rank 2, 4, 6.
+    SCHEMA = {"title vec": {"dimensions": 2, "metric": "dot"}, "image": {"dimensions": 2, "metric": "euclidean"}}
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.db = hinny.Database(self.dir.name)
+        self.ns = self.db.namespace("docs", text="title", ints=["n"], vector=3, vectors=self.SCHEMA)
+        docs = []
+        for k in range(1, 7):
+            vectors = {}
+            if k != 4:
+                vectors["title vec"] = [k * 0.1 + 0.5, 1.0]
+            if k % 2 == 0:
+                vectors["image"] = np.array([float(k), 2.0], dtype=np.float32)
+            d = {"key": k, "text": "even doc" if k % 2 == 0 else "odd doc", "attrs": {"n": k}, "vectors": vectors}
+            if k != 5:
+                d["vector"] = [float(np.cos(0.3 * k)), float(np.sin(0.3 * k)), 0.3]
+            docs.append(d)
+        self.ns.upsert_many(docs)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def keys(self, hits):
+        return [h.key for h in hits]
+
+    def test_schema(self):
+        schema = self.ns.schema
+        self.assertEqual(schema["vectors"], {"title vec": {"dimensions": 2, "metric": "dot"}, "image": {"dimensions": 2, "metric": "euclidean"}})
+        self.assertEqual(list(schema["vectors"]), ["title vec", "image"], "in the order declared")
+        self.assertEqual((schema["vector"], schema["metric"]), (3, "cosine"))
+        self.assertNotIn("vectors", self.db.namespace("plain", vector=2).schema, "only with named fields")
+        del self.ns
+        self.assertEqual(self.db.open("docs").schema["vectors"], schema["vectors"], "as saved")
+
+        # Dimensions alone are cosine; named fields without a default vector.
+        only = self.db.namespace("only", vectors={"a": 2, "b": {"dimensions": 3}})
+        self.assertEqual(only.schema["vectors"], {"a": {"dimensions": 2, "metric": "cosine"}, "b": {"dimensions": 3, "metric": "cosine"}})
+        self.assertEqual((only.schema["vector"], only.schema["metric"]), (None, None))
+        only.upsert(1, vectors={"a": [1.0, 0.0]})
+        del only
+        # Fields are added at the end; never moved, changed or taken away.
+        grown = self.db.namespace("only", vectors={"a": 2, "b": 3, "c": {"dimensions": 4, "metric": "dot"}})
+        self.assertEqual(list(grown.schema["vectors"]), ["a", "b", "c"])
+        grown.upsert(2, vectors={"c": [0.0, 1.0, 0.0, 0.0]})
+        self.assertEqual(self.keys(grown.query(vectors={"c": [0.0, 1.0, 0.0, 0.0]})), [2])
+        self.assertEqual(self.keys(grown.query(vectors={"a": [1.0, 0.0]})), [1])
+        del grown
+        for vectors in ({"b": 3, "a": 2, "c": {"dimensions": 4, "metric": "dot"}}, {"a": 2, "b": 5, "c": {"dimensions": 4, "metric": "dot"}}, {"a": 2, "b": 3, "c": 4}, {"a": 2, "b": 3}):
+            with self.assertRaisesRegex(ValueError, "another schema", msg=vectors):
+                self.db.namespace("only", vectors=vectors)
+        # A namespace of the default vector alone gains named fields after it.
+        self.db.namespace("late", vector=2).upsert(1, vector=[1.0, 0.0])
+        late = self.db.namespace("late", vector=2, vectors={"a": 2})
+        late.upsert(2, vectors={"a": [0.0, 1.0]})
+        self.assertEqual((self.keys(late.query(vector=[1.0, 0.0])), self.keys(late.query(vectors={"a": [0.0, 1.0]}))), ([1], [2]))
+
+        # What a schema can't have.
+        with self.assertRaisesRegex(ValueError, 'no option "dims"'):
+            self.db.namespace("bad", vectors={"a": {"dims": 3}})
+        with self.assertRaisesRegex(ValueError, "dimensions"):
+            self.db.namespace("bad", vectors={"a": {"metric": "dot"}})
+        with self.assertRaisesRegex(ValueError, "cosine, euclidean or dot"):
+            self.db.namespace("bad", vectors={"a": {"dimensions": 3, "metric": "manhattan"}})
+        with self.assertRaises(TypeError):
+            self.db.namespace("bad", vectors={"a": True})
+        with self.assertRaises(TypeError):
+            self.db.namespace("bad", vectors={"a": "three"})
+        with self.assertRaises(TypeError):
+            self.db.namespace("bad", vectors=["a"])
+        with self.assertRaisesRegex(ValueError, "0 dimensions"):
+            self.db.namespace("bad", vectors={"a": 0})
+        with self.assertRaisesRegex(ValueError, "twice"):
+            self.db.namespace("bad", text="title", vectors={"title": 3})
+        with self.assertRaisesRegex(ValueError, "a metric is for a vector"):
+            self.db.namespace("bad", vectors={"a": 2}, metric="dot")
+        self.assertNotIn("bad", self.db.namespaces())
+
+    def test_default_vector_added_after_named_vector(self):
+        initial = self.db.namespace("placed", vectors={"image": 4})
+        initial.upsert(1, vectors={"image": [1, 0, 0, 0]})
+        del initial
+
+        for dims, metric in ((3, "cosine"), (4, "dot")):
+            with self.assertRaisesRegex(ValueError, "different dimensions or metrics"):
+                self.db.namespace("placed", vector=dims, metric=metric, vectors={"image": 4, "": 4})
+
+        ns = self.db.namespace("placed", vectors={"image": 4, "": 4})
+        ns.upsert(2, vector=[1, 0, 0, 0], vectors={"image": [0, 1, 0, 0]})
+        ns.flush()
+        schema = ns.schema
+        self.assertEqual(list(schema["vectors"]), ["image", ""])
+        self.assertEqual(schema["vectors"][""], {"dimensions": 4, "metric": "cosine"})
+        self.assertEqual((schema["vector"], schema["metric"]), (4, "cosine"))
+        del ns
+
+        reopened = self.db.open("placed")
+        self.assertEqual(list(reopened.schema["vectors"]), ["image", ""])
+        self.assertEqual(reopened.schema, schema)
+        self.assertEqual(self.keys(reopened.query(vector=[1, 0, 0, 0])), [2])
+        self.assertEqual(self.keys(reopened.query(vectors={"image": [1, 0, 0, 0]}, limit=1)), [1])
+        del reopened
+        roundtrip = self.db.namespace("placed", **schema)
+        self.assertEqual(list(roundtrip.schema["vectors"]), ["image", ""])
+        self.assertEqual(roundtrip.schema, schema)
+
+    def test_documents(self):
+        doc = self.ns.document(2)
+        self.assertEqual(list(doc["vectors"]), ["title vec", "image"], "in the schema's order")
+        self.assertEqual(len(doc["vector"]), 3)
+        # Kept as the metric keeps them: as given for dot and Euclidean (in half precision).
+        np.testing.assert_allclose(doc["vectors"]["title vec"], [0.7, 1.0], atol=1e-2)
+        np.testing.assert_allclose(doc["vectors"]["image"], [2.0, 2.0], atol=1e-2)
+        self.assertEqual(list(self.ns.document(4)["vectors"]), ["image"])
+        self.assertEqual(list(self.ns.document(1)["vectors"]), ["title vec"])
+        self.assertIsNone(self.ns.document(5)["vector"])
+
+        # upsert, upsert_if, apply.
+        self.ns.upsert(7, text="new doc", vectors={"image": (7.0, 2.0)})
+        self.assertEqual(self.ns.document(7)["vectors"].keys(), {"image"})
+        self.assertIsNone(self.ns.document(7)["vector"])
+        self.assertFalse(self.ns.upsert_if(7, attr("n") >= 1, vectors={"title vec": [9.0, 1.0]}))
+        self.assertTrue(self.ns.upsert_if(8, attr("n") >= 1, text="eight", vectors={"title vec": [9.0, 1.0]}))
+        self.assertEqual(self.keys(self.ns.query(vectors={"title vec": [1.0, 0.0]}, limit=1)), [8])
+        self.assertEqual(self.ns.apply(upsert=[{"key": 9, "text": "nine", "vectors": {"image": [9.0, 2.0]}}], delete=[8]), 2)
+        self.assertIsNone(self.ns.document(8))
+        np.testing.assert_allclose(self.ns.document(9)["vectors"]["image"], [9.0, 2.0], atol=1e-2)
+
+        snap = self.ns.snapshot()
+        # A patch replaces the vectors it gives and keeps the others; remove takes one away.
+        self.assertTrue(self.ns.patch(4, vectors={"title vec": [2.0, 1.0]}))
+        doc = self.ns.document(4)
+        self.assertEqual(list(doc["vectors"]), ["title vec", "image"])
+        self.assertIsNotNone(doc["vector"])
+        self.assertEqual(self.keys(self.ns.query(vectors={"title vec": [1.0, 0.0]}, limit=1)), [4])
+        self.assertTrue(self.ns.patch(2, remove=["image"]))
+        self.assertEqual(list(self.ns.document(2)["vectors"]), ["title vec"])
+        self.assertNotIn(2, self.keys(self.ns.query(vectors={"image": [2.0, 2.0]})))
+        self.assertEqual(list(snap.document(2)["vectors"]), ["title vec", "image"], "a snapshot from before")
+        # clear_vector takes the default vector alone.
+        self.assertTrue(self.ns.patch(6, clear_vector=True))
+        doc = self.ns.document(6)
+        self.assertIsNone(doc["vector"])
+        self.assertEqual(list(doc["vectors"]), ["title vec", "image"])
+        self.assertEqual(self.ns.patch_where(attr("n") >= 5, vectors={"image": [100.0, 2.0]}), 2)
+        np.testing.assert_allclose(self.ns.document(5)["vectors"]["image"], [100.0, 2.0], atol=0.1)
+        self.assertEqual(self.keys(self.ns.query(vectors={"image": [100.0, 2.0]}, limit=2)), [5, 6])
+
+        # What a document can't have.
+        for bad in ({"": [1.0, 0.0, 0.0]}, {"nope": [1.0, 2.0]}, {"image": [1.0, 2.0, 3.0]}):
+            with self.assertRaises(ValueError, msg=bad):
+                self.ns.upsert(99, vectors=bad)
+            with self.assertRaises(ValueError, msg=bad):
+                self.ns.patch(1, vectors=bad)
+        with self.assertRaisesRegex(ValueError, "vector="):
+            self.ns.upsert_many([{"key": 99, "vectors": {"": [1.0, 0.0, 0.0]}}])
+        with self.assertRaisesRegex(ValueError, "vector="):
+            self.ns.patch_where(attr("n") >= 0, vectors={"": [1.0, 0.0, 0.0]})
+        with self.assertRaises(TypeError):
+            self.ns.upsert(99, vectors=[1.0, 2.0])
+        with self.assertRaises(TypeError):
+            self.ns.upsert(99, vectors={"image": "far"})
+        with self.assertRaises(ValueError):
+            self.ns.patch(1, vectors={"title vec": [1.0, 1.0]}, remove=["title vec"])
+        self.assertIsNone(self.ns.document(99))
+
+    def test_queries(self):
+        # One named field alone: ranked by its metric, its score the hit's vector score.
+        title = self.ns.query(vectors={"title vec": [1.0, 0.0]})
+        self.assertEqual(self.keys(title), [6, 5, 3, 2, 1])
+        for h, want in zip(title, [1.1, 1.0, 0.8, 0.7, 0.6]):
+            self.assertAlmostEqual(h.score, want, places=2)
+            self.assertEqual(h.vector_score, h.vector_scores["title vec"])
+            self.assertEqual(list(h.vector_scores), ["title vec"])
+        image = self.ns.query(vectors={"image": [2.0, 2.0]})
+        self.assertEqual(self.keys(image), [2, 4, 6])
+        self.assertEqual([round(h.score, 2) for h in image], [0.0, -4.0, -16.0])
+        self.assertEqual(self.ns.query(vector=[1.0, 0.0, 0.3], limit=1)[0].vector_scores.keys(), {""})
+        self.assertEqual(self.ns.query(text="even")[0].vector_scores, {})
+
+        # Two fields, fused: each scaled to 0-1 and weighted equally.
+        both = {"title vec": [1.0, 0.0], "image": [2.0, 2.0]}
+        hits = self.ns.query(vectors=both)
+        self.assertEqual(self.keys(hits), [2, 6, 5, 4, 3, 1])
+        for h, want in zip(hits, [0.6, 0.5, 0.4, 0.375, 0.2, 0.0]):
+            self.assertAlmostEqual(h.score, want, places=2)
+        self.assertEqual(list(hits[0].vector_scores), ["title vec", "image"], "in the schema's order")
+        self.assertAlmostEqual(hits[0].vector_scores["image"], 0.0, places=3)
+        self.assertEqual(list(hits[3].vector_scores), ["image"], "4 has no title vector")
+        self.assertIsNone(hits[0].vector_score, "no default vector, and more than one field")
+        # Weights share the fusion among them: an image of weight 0 counts for nothing.
+        self.assertEqual(self.keys(self.ns.query(vectors=both, vector_weights={"image": 0.0})), [6, 5, 3, 2, 1, 4])
+        self.assertEqual(self.keys(self.ns.query(vectors=both, vector_weights={"title vec": 0.0}))[:2], [2, 4])
+        self.assertEqual(self.keys(self.ns.query(vectors=both, vector_weights={"image": 3.0}))[:2], [2, 4])
+        self.assertEqual(self.keys(self.ns.query(vectors={"title vec": [1.0, 0.0]}, vector_weights={"image": 5.0})), self.keys(title), "a field not searched is passed over")
+        self.assertEqual(self.keys(self.ns.snapshot().query(vectors=both)), self.keys(hits))
+
+        # With the default vector: "" names it among the weights and scores.
+        mixed = self.ns.query(vector=[1.0, 0.0, 0.3], vectors={"image": [2.0, 2.0]})
+        two = next(h for h in mixed if h.key == 2)
+        self.assertEqual(list(two.vector_scores), ["", "image"])
+        self.assertEqual(two.vector_score, two.vector_scores[""])
+        default_only = self.ns.query(vector=[1.0, 0.0, 0.3], vectors={"image": [2.0, 2.0]}, vector_weights={"image": 0.0, "": 1.0})
+        self.assertEqual(self.keys(default_only)[:5], self.keys(self.ns.query(vector=[1.0, 0.0, 0.3], limit=5)))
+        image_only = self.ns.query(vector=[1.0, 0.0, 0.3], vectors={"image": [2.0, 2.0]}, vector_weights={"": 0.0})
+        self.assertEqual(self.keys(image_only)[:2], [2, 4])
+
+        # explain: each vector field's retriever, in the schema's order.
+        r = self.ns.explain(vectors=both)
+        self.assertEqual(self.keys(r["hits"]), self.keys(hits))
+        f = r["fusion"]
+        self.assertEqual(list(f["vectors"]), ["title vec", "image"])
+        self.assertEqual((f["vectors"]["title vec"]["found"], f["vectors"]["image"]["found"]), (5, 3))
+        lo, hi = f["vectors"]["image"]["scores"]
+        self.assertAlmostEqual(lo, -16.0, places=1)
+        self.assertAlmostEqual(hi, 0.0, places=2)
+        self.assertEqual((f["lexical"]["depth"], f["lexical"]["found"]), (0, 0))
+        self.assertEqual((f["both"], f["fused"]), (2, 6))
+        self.assertEqual(f["vector"], f["vectors"]["title vec"], "the first field searched, without the default vector")
+        self.assertEqual(list(self.ns.snapshot().explain(vector=[1.0, 0.0, 0.3], vectors=both)["fusion"]["vectors"]), ["", "title vec", "image"])
+        self.assertIsNone(self.ns.explain(vectors={"image": [2.0, 2.0]})["fusion"], "one field alone isn't fused")
+        hybrid = self.ns.explain(text="even", vectors={"title vec": [1.0, 0.0]}, vector_candidates=4, limit=3)
+        self.assertEqual(hybrid["fusion"]["lexical"]["found"], 3)
+        self.assertEqual(hybrid["fusion"]["vectors"]["title vec"]["depth"], 4)
+        six = next(h for h in hybrid["hits"] if h.key == 6)
+        self.assertIsNotNone(six.text_score)
+        self.assertEqual(list(six.vector_scores), ["title vec"])
+        self.assertEqual(self.keys(self.ns.query(text="even", vectors={"title vec": [1.0, 0.0]}, filter=attr("n") <= 3)), [2, 3, 1])
+
+        # What a query can't have.
+        with self.assertRaisesRegex(ValueError, "vector="):
+            self.ns.query(vectors={"": [1.0, 0.0, 0.3]})
+        with self.assertRaises(ValueError):
+            self.ns.query(vectors={"nope": [1.0, 0.0]})
+        with self.assertRaises(ValueError):
+            self.ns.query(vectors={"image": [1.0, 0.0, 0.0]})
+        with self.assertRaises(ValueError):
+            self.ns.query(vectors=both, vector_weights={"image": -1.0})
+        with self.assertRaisesRegex(ValueError, "nope"):
+            self.ns.query(vectors=both, vector_weights={"nope": 1.0})
+        with self.assertRaises(TypeError):
+            self.ns.query(vectors=both, vector_weights=[("image", 1.0)])
+        with self.assertRaises(TypeError):
+            self.ns.snapshot().explain(vectors=[[1.0, 0.0]])
+
+    def test_stats(self):
+        fields = self.ns.stats()["vector_fields"]
+        self.assertEqual([(f["name"], f["dims"], f["metric"]) for f in fields], [("", 3, "cosine"), ("title vec", 2, "dot"), ("image", 2, "euclidean")])
+        for f in fields:
+            self.assertIsInstance(f["generations"], int)
+            self.assertIsInstance(f["clusters"], int)
+        self.assertEqual(self.db.namespace("plain", text="body").stats()["vector_fields"], [])
 
 
 if __name__ == "__main__":

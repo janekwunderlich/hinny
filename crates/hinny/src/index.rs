@@ -175,9 +175,10 @@ pub struct Doc {
     pub version: u64,
     pub passages: Vec<Vec<String>>,
     pub attrs: Vec<(String, Value)>,
-    /// An embedding of the document, stored as the index's metric stores it: normalized for
-    /// cosine, as it is for Euclidean distance and dot product (`vector::Metric`).
-    pub vector: Option<Vec<f32>>,
+    /// Embeddings of the document by vector field (each field at most once), stored as the
+    /// field's metric stores them: normalized for cosine, as they are for Euclidean distance and
+    /// dot product (`vector::Metric`).
+    pub vectors: Vec<(u16, Vec<f32>)>,
 }
 
 /// What `View::document` finds of an item.
@@ -187,7 +188,8 @@ pub struct Whole {
     pub attrs: Vec<(String, Value)>,
     /// One text per field, if the index kept text.
     pub text: Option<Vec<String>>,
-    pub vector: Option<Vec<f32>>,
+    /// Its vector of each of the index's vector fields, if it has one.
+    pub vectors: Vec<Option<Vec<f32>>>,
     pub passages: usize,
 }
 
@@ -262,9 +264,12 @@ pub struct Stats {
     pub kept_filter_bytes: usize,
     /// Generations of centroids among the segments (segments of one are searched as one; more
     /// than one while segments of an earlier one wait to be merged), and how many centroids the
-    /// one trained on the most vectors has (0: no segment has clusters yet).
+    /// one trained on the most vectors has (0: no segment has clusters yet): over every vector
+    /// field, each field's added up (`vector_fields` has them by field).
     pub vector_generations: usize,
     pub vector_clusters: usize,
+    /// The same by vector field, in field order (an index's have no names; a namespace's do).
+    pub vector_fields: Vec<crate::api::VectorFieldStats>,
 }
 
 /// Why a vector search missed neighbours a reference ranking has (`View::nearest_misses`), and
@@ -321,9 +326,8 @@ pub(crate) fn query_pool() -> &'static rayon::ThreadPool {
 pub struct View {
     seq: u64,
     fields: usize,
-    dims: usize,
-    /// How vectors are compared.
-    metric: Metric,
+    /// Each vector field's dimensions (0 until its first vector) and how its vectors are compared.
+    vectors: Vec<(usize, Metric)>,
     analyzers: Vec<Analyzer>,
     segments: Vec<Arc<SegEntry>>,
     chunks: Vec<Arc<Chunk>>,
@@ -370,11 +374,11 @@ impl Reader {
 pub struct Index {
     dir: PathBuf,
     fields: usize,
-    /// Vector dimensions (0 until the first vector).
-    dims: usize,
-    /// How vectors are compared: cosine unless `set_metric` said otherwise, while the index
-    /// held no vectors. In the manifest, so a log replayed later stores its vectors the same way.
-    metric: Metric,
+    /// Each vector field's dimensions (0 until its first vector) and how its vectors are
+    /// compared: cosine unless `set_vectors` said otherwise, while the field held no vectors.
+    /// In the manifest, so a log replayed later stores its vectors the same way. Always one at
+    /// least (the first field, cosine's, for an index nobody said anything to of vectors).
+    vectors: Vec<(usize, Metric)>,
     segments: Vec<Arc<SegEntry>>,
     /// Memtables, oldest first: the last is written to; one before it is frozen while a background
     /// thread writes it out as a segment (`flush`). Both are searched.
@@ -429,19 +433,27 @@ const MANIFEST: &str = "manifest";
 /// version 8 (attributes as columns of codes, vectors in lists a generation shares, checksums),
 /// and attributes that are floats, in the log and in segments. 6: attributes of several strings.
 /// 7: deletion files numbered and named by the manifest. 8: vectors compared by another metric
-/// than cosine, which the manifest names and segments of version 9 carry. This version reads
-/// 1–8; anything newer is refused (see DESIGN.md, "Formats").
+/// than cosine, which the manifest names and segments of version 9 carry. 9: more than one
+/// vector field: the manifest names each one's metric (`vectors`), segments of version 10 carry
+/// the fields past the first, and logs of format 9 have records with several vectors (tag 2).
+/// This version reads 1–9; anything newer is refused (see DESIGN.md, "Formats").
 ///
-/// It writes 8 only for an index of such a metric. One whose vectors are cosine's holds nothing
-/// a build that reads 7 would take for something else, so it is written as 7 (`COSINE_FORMAT`),
-/// byte for byte what it was; under another metric the same build would normalize the log's
-/// vectors when replaying them and score segments' as cosines, so it must refuse, and by this
-/// number it does.
-pub const FORMAT: u32 = 8;
+/// It writes 9 only for an index of several vector fields, and 8 only for one whose one field
+/// is of another metric than cosine. One whose vectors are cosine's holds nothing a build that
+/// reads 7 would take for something else, so it is written as 7 (`COSINE_FORMAT`), byte for
+/// byte what it was; under another metric the same build would normalize the log's vectors
+/// when replaying them and score segments' as cosines, so it must refuse, and by this number it
+/// does. (A build that reads 8 would take a second field's vectors for nothing, or the first's.)
+pub const FORMAT: u32 = 9;
+/// The format of an index of one vector field compared by another metric than cosine.
+const METRIC_FORMAT: u32 = 8;
 /// The format of an index whose vectors are compared by cosine (or that has none), and of
-/// every log: a log's records are what they were, vectors as they were given, and it is the
-/// manifest that says how to take them.
+/// every log of an index of one vector field: a log's records are what they were, vectors as
+/// they were given, and it is the manifest that says how to take them. (A log of an index of
+/// several is of `FORMAT`: its records can hold several vectors.)
 const COSINE_FORMAT: u32 = 7;
+/// The most vector fields an index has: a log record counts a document's in a byte.
+pub const MAX_VECTOR_FIELDS: usize = 255;
 /// `flush_bytes`' default.
 pub const FLUSH_BYTES: usize = 256 << 20;
 
@@ -474,7 +486,7 @@ impl Index {
     /// Opens (or creates) the index in `dir` for writing, replaying its log. Only one process may
     /// write: if another has it open, this fails with `ErrorKind::WouldBlock`.
     pub fn open(dir: &Path, fields: usize) -> std::io::Result<Index> {
-        Self::open_validated(dir, fields, || Ok(()))
+        Self::open_validated(dir, fields, None, || Ok(()))
     }
 
     /// Removes the index in `dir` and everything it holds. `WouldBlock` if it is open for
@@ -505,7 +517,7 @@ impl Index {
     }
 
     /// Validate namespace metadata under the writer lock, before replay or garbage collection.
-    pub(crate) fn open_validated(dir: &Path, fields: usize, validate: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<Index> {
+    pub(crate) fn open_validated(dir: &Path, fields: usize, vector_dims: Option<&[usize]>, validate: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<Index> {
         assert!(fields <= MAX_FIELDS);
         create_dir_all_synced(dir)?;
         let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK))?;
@@ -517,7 +529,7 @@ impl Index {
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
         validate()?;
-        let (segments, next_id, analyzers, id, metric) = read_manifest(dir)?;
+        let (segments, next_id, analyzers, id, metrics) = read_manifest(dir)?;
         // (A manifest without one, from before format 7, gets it when it is next written.)
         let id = if id == 0 { new_id() } else { id };
         let logs = log_files(dir)?;
@@ -549,16 +561,18 @@ impl Index {
         // New changes go to a log of their own; the old ones go once their changes are in a segment.
         let next_log = logs.last().map_or(1, |(n, _)| n + 1);
         let current = dir.join(format!("{WAL}-{next_log}"));
-        let mut wal = BufWriter::new(OpenOptions::new().create(true).append(true).open(&current)?);
-        write_log_header(&mut wal)?;
-        let mut paths: Vec<PathBuf> = logs.into_iter().map(|(_, p)| p).collect();
-        paths.push(current);
-        let mut index = Index::assemble(dir, fields, segments, next_id, Some(wal), Some(lock), paths, next_log + 1, analyzers, metric);
+        let paths = logs.into_iter().map(|(_, p)| p).collect();
+        let mut index = Index::assemble(dir, fields, segments, next_id, None, Some(lock), paths, next_log + 1, analyzers, metrics);
         index.id = id;
         index.replaying = true;
         for r in records {
-            index.replay(r);
+            index.replay(r, vector_dims)?;
         }
+        // Until replay succeeds Drop treats the index as read-only, preserving every old log.
+        let mut wal = BufWriter::new(OpenOptions::new().create_new(true).write(true).open(&current)?);
+        write_log_header(&mut wal, index.vectors.len())?;
+        index.mems.last_mut().unwrap().logs.push(current);
+        index.wal = Some(wal);
         index.replaying = false;
         index.publish();
         Ok(index)
@@ -568,6 +582,10 @@ impl Index {
     /// changes no files and takes no lock, so it can sit beside a writer in another process.
     /// Writes and checkpoints on it fail with `ErrorKind::PermissionDenied`.
     pub fn open_read_only(dir: &Path, fields: usize) -> std::io::Result<Index> {
+        Self::open_reader(dir, fields, None)
+    }
+
+    pub(crate) fn open_reader(dir: &Path, fields: usize, vector_dims: Option<&[usize]>) -> std::io::Result<Index> {
         assert!(fields <= MAX_FIELDS);
         // Manifest, segments and log must be of one moment: the writer renames a new manifest in
         // and then deletes the logs that are in segments, and deletes merged-away segments. If the
@@ -575,7 +593,7 @@ impl Index {
         let mut last_error = None;
         for _ in 0..50 {
             let before = std::fs::read(dir.join(MANIFEST)).ok();
-            let (segments, next_id, analyzers, id, metric) = match read_manifest(dir) {
+            let (segments, next_id, analyzers, id, metrics) = match read_manifest(dir) {
                 Ok(r) => r,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     last_error = Some(e);
@@ -589,12 +607,12 @@ impl Index {
             if std::fs::read(dir.join(MANIFEST)).ok() != before {
                 continue;
             }
-            let mut index = Index::assemble(dir, fields, segments, next_id, None, None, Vec::new(), 0, analyzers, metric);
+            let mut index = Index::assemble(dir, fields, segments, next_id, None, None, Vec::new(), 0, analyzers, metrics);
             index.id = id;
             index.auto_merge = false;
             index.replaying = true;
             for c in &logs {
-                index.replay(log_records(c)?);
+                index.replay(log_records(c)?, vector_dims)?;
             }
             index.replaying = false;
             index.publish();
@@ -629,8 +647,8 @@ impl Index {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn assemble(dir: &Path, fields: usize, segments: Vec<(u64, Segment, Bitmap, u64)>, next_id: u64, wal: Option<BufWriter<File>>, lock: Option<File>, logs: Vec<PathBuf>, next_log: u64, mut analyzers: Vec<Analyzer>, metric: Metric) -> Index {
-        let dims = segments.iter().find_map(|(_, s, _, _)| s.vector_dims()).unwrap_or(0);
+    fn assemble(dir: &Path, fields: usize, segments: Vec<(u64, Segment, Bitmap, u64)>, next_id: u64, wal: Option<BufWriter<File>>, lock: Option<File>, logs: Vec<PathBuf>, next_log: u64, mut analyzers: Vec<Analyzer>, metrics: Vec<Metric>) -> Index {
+        let vectors: Vec<(usize, Metric)> = metrics.iter().enumerate().map(|(f, &m)| (segments.iter().find_map(|(_, s, _, _)| s.vector_dims(f)).unwrap_or(0), m)).collect();
         analyzers.resize(fields, Analyzer::PLAIN);
         let segments: Vec<Arc<SegEntry>> = segments
             .into_iter()
@@ -642,12 +660,11 @@ impl Index {
                 Arc::new(entry)
             })
             .collect();
-        let empty = Arc::new(View { seq: 1, fields, dims, metric, analyzers: analyzers.clone(), segments: Vec::new(), chunks: Vec::new(), deleted: Vec::new() });
+        let empty = Arc::new(View { seq: 1, fields, vectors: vectors.clone(), analyzers: analyzers.clone(), segments: Vec::new(), chunks: Vec::new(), deleted: Vec::new() });
         let mut index = Index {
             dir: dir.to_path_buf(),
             fields,
-            dims,
-            metric,
+            vectors,
             segments,
             mems: vec![Memtable { chunks: Vec::new(), logs, bytes: 0 }],
             flush: None,
@@ -681,7 +698,7 @@ impl Index {
         }
         let chunks: Vec<Arc<Chunk>> = self.mems.iter().flat_map(|m| m.chunks.iter().cloned()).collect();
         let deleted = self.segments.iter().map(|s| s.deletes.count()).chain(chunks.iter().map(|c| c.deletes.count())).collect();
-        let view = View { seq: self.seq, fields: self.fields, dims: self.dims, metric: self.metric, analyzers: self.analyzers.clone(), segments: self.segments.clone(), chunks, deleted };
+        let view = View { seq: self.seq, fields: self.fields, vectors: self.vectors.clone(), analyzers: self.analyzers.clone(), segments: self.segments.clone(), chunks, deleted };
         self.published.store(Arc::new(view));
     }
 
@@ -701,57 +718,135 @@ impl Index {
         &self.analyzers
     }
 
+    fn field_tokens(&self, field: usize) -> u64 {
+        self.segments.iter().map(|s| s.segment.total_tokens[field]).sum::<u64>()
+            + self.mems.iter().flat_map(|m| &m.chunks).map(|c| c.index.totals[field]).sum::<u64>()
+    }
+
     /// Sets how fields are analyzed. Their analysis is part of what the index's segments mean, so
-    /// it can only change while the index is empty; it's saved in the manifest at once, so a log
-    /// replayed later is read the same way.
+    /// a field with data can't change (an empty or newly appended plain field can); it's saved in
+    /// the manifest at once, so a log replayed later is read the same way.
     pub fn set_analyzers(&mut self, mut analyzers: Vec<Analyzer>) -> std::io::Result<()> {
         analyzers.resize(self.fields, Analyzer::PLAIN);
         if analyzers == self.analyzers {
             return Ok(());
         }
-        // An index made with an earlier stopword list, opened with today's default: it keeps its own.
         let holds_data = !self.segments.is_empty() || self.in_memory() > 0;
-        if holds_data && analyzers.iter().zip(&self.analyzers).all(|(a, b)| a.same_but_revision(b)) {
+        let mut next = self.analyzers.clone();
+        let mut changed = false;
+        for f in 0..self.fields {
+            if analyzers[f] == self.analyzers[f] {
+                continue;
+            }
+            // An index made with an earlier stopword list, opened with today's default: it keeps
+            // its own for that field.
+            if holds_data && analyzers[f].same_but_revision(&self.analyzers[f]) {
+                continue;
+            }
+            // A plain field drops no stopwords, so zero tokens across all segments and memory
+            // guarantees no document ever indexed a term in it (e.g., a newly appended field).
+            if !holds_data || (self.analyzers[f] == Analyzer::PLAIN && self.field_tokens(f) == 0) {
+                next[f] = analyzers[f];
+                changed = true;
+                continue;
+            }
+            let codes = |a: &[Analyzer]| a.iter().map(Analyzer::code).collect::<Vec<_>>().join(", ");
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the index's fields are analyzed as {}; that can't change once it holds data (asked for {})", codes(&self.analyzers), codes(&analyzers))));
+        }
+        if !changed {
             return Ok(());
         }
         if self.read_only() {
             return Err(read_only());
         }
-        if !self.segments.is_empty() || self.in_memory() > 0 {
-            let codes = |a: &[Analyzer]| a.iter().map(Analyzer::code).collect::<Vec<_>>().join(", ");
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the index's fields are analyzed as {}; that can't change once it holds data (asked for {})", codes(&self.analyzers), codes(&analyzers))));
+        self.check_writable()?;
+        self.analyzers = next;
+        if let Err(e) = self.persist() {
+            self.wal_failed = true;
+            return Err(e);
         }
-        self.analyzers = analyzers;
-        self.persist()?;
         self.publish();
         Ok(())
     }
 
-    /// How the index's vectors are compared.
+    /// How the index's (first field's) vectors are compared.
     pub fn metric(&self) -> Metric {
-        self.metric
+        self.vectors[0].1
     }
 
-    /// Sets how vectors are compared. A metric is part of what stored vectors are (cosine's are
-    /// normalized, the others' as they came) and of what its segments' probe budgets were
-    /// measured for, so it can only change while the index holds no vectors; it's saved in the
-    /// manifest at once, so a log replayed later is read the same way.
+    /// How each vector field's vectors are compared, in field order.
+    pub fn metrics(&self) -> Vec<Metric> {
+        self.vectors.iter().map(|(_, m)| *m).collect()
+    }
+
+    /// Sets how the first vector field's vectors are compared (`set_vectors`, for that field).
     pub fn set_metric(&mut self, metric: Metric) -> std::io::Result<()> {
-        if metric == self.metric {
+        let mut metrics = self.metrics();
+        metrics[0] = metric;
+        self.set_vectors(metrics)
+    }
+
+    /// Sets the index's vector fields: how each one's vectors are compared, in field order. A
+    /// metric is part of what stored vectors are (cosine's are normalized, the others' as they
+    /// came) and of what its segments' probe budgets were measured for, so a field's can only
+    /// change while it holds no vectors; fields can be added (at the end), never taken away.
+    /// It's saved in the manifest at once, so a log replayed later is read the same way; an
+    /// index that comes to have several fields starts a log of their format then, so no log of
+    /// an earlier one holds a record with several vectors.
+    pub fn set_vectors(&mut self, metrics: Vec<Metric>) -> std::io::Result<()> {
+        if metrics.len() > MAX_VECTOR_FIELDS {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} vector fields; at most {MAX_VECTOR_FIELDS}", metrics.len())));
+        }
+        if metrics.iter().enumerate().all(|(f, m)| self.vectors.get(f).is_some_and(|(_, now)| now == m)) {
             return Ok(());
         }
         if self.read_only() {
             return Err(read_only());
         }
-        if self.dims != 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the index's vectors are compared by {}; that can't change once it holds vectors (asked for {})", self.metric.name(), metric.name())));
+        let mut next = self.vectors.clone();
+        for (f, &metric) in metrics.iter().enumerate() {
+            match next.get_mut(f) {
+                Some((_, m)) if *m == metric => {}
+                Some((dims, m)) => {
+                    if *dims != 0 {
+                        let which = if self.vectors.len() > 1 { format!("vector field {f}'s") } else { "the index's".to_string() };
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{which} vectors are compared by {}; that can't change once it holds vectors (asked for {})", m.name(), metric.name())));
+                    }
+                    *m = metric;
+                }
+                None => next.push((0, metric)),
+            }
         }
-        let before = std::mem::replace(&mut self.metric, metric);
+        let several = next.len() > 1 && self.vectors.len() <= 1;
+        self.check_writable()?;
+        self.vectors = next;
         if let Err(e) = self.persist() {
-            self.metric = before;
+            self.wal_failed = true;
+            return Err(e);
+        }
+        // The manifest says there are several fields now: the log goes on in a file of their
+        // format (the one before, of the other, holds only records of one vector). If that
+        // can't be had, nothing more is written to the old one: the writer stops.
+        if several && let Err(e) = self.rotate_log() {
+            self.wal_failed = true;
             return Err(e);
         }
         self.publish();
+        Ok(())
+    }
+
+    /// Goes on writing to a new log file (with a header of the index's format), the one before
+    /// kept with the active memtable, whose changes it holds.
+    fn rotate_log(&mut self) -> std::io::Result<()> {
+        self.check_writable()?;
+        let n = self.next_log;
+        self.next_log += 1;
+        let path = self.dir.join(format!("{WAL}-{n}"));
+        let mut wal = BufWriter::new(OpenOptions::new().create(true).append(true).open(&path)?);
+        write_log_header(&mut wal, self.vectors.len())?;
+        self.flush_wal()?;
+        self.wal = Some(wal);
+        self.mems.last_mut().unwrap().logs.push(path);
         Ok(())
     }
 
@@ -763,7 +858,7 @@ impl Index {
 
     /// Replaces item `key` with these passages (one text per field each), without attributes.
     pub fn put(&mut self, key: u64, version: u64, passages: &[Vec<String>]) -> std::io::Result<()> {
-        self.upsert(&Doc { key, version, passages: passages.to_vec(), attrs: Vec::new(), vector: None })
+        self.upsert(&Doc { key, version, passages: passages.to_vec(), attrs: Vec::new(), vectors: Vec::new() })
     }
 
     /// Replaces the document with `doc.key` (or adds it).
@@ -782,25 +877,7 @@ impl Index {
     pub fn write(&mut self, ops: &[Op]) -> std::io::Result<()> {
         self.check_writable()?;
         let _expected = self.admit(ops)?;
-        // An empty index takes its first vector's dimensions, which the rest of the batch must have.
-        let mut dims = self.dims;
-        for op in ops {
-            if let Op::Put(doc) = op {
-                if let Some(v) = &doc.vector {
-                    if dims == 0 {
-                        dims = v.len();
-                    }
-                    if v.len() != dims || v.is_empty() || !v.iter().all(|x| x.is_finite()) {
-                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("vector of {} dimensions; this namespace has {}", v.len(), dims)));
-                    }
-                    // Kept as it comes, in half precision, which ends at 65,504: beyond it a
-                    // component would be stored as infinity. (Cosine's are normalized first.)
-                    if self.metric != Metric::Cosine && let Some(x) = v.iter().find(|x| x.abs() > crate::vector::LARGEST_COMPONENT) {
-                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("document {} has a vector with a component of {x}; vectors compared by {} are kept as they come, and a component can be at most {} in size", doc.key, self.metric.name(), crate::vector::LARGEST_COMPONENT)));
-                    }
-                }
-            }
-        }
+        self.validate_vectors(ops.iter().copied())?;
         if ops.is_empty() {
             return Ok(());
         }
@@ -820,6 +897,34 @@ impl Index {
         self.apply(ops.iter().map(|op| (*op, store)));
         self.mems.last_mut().unwrap().bytes += record.len();
         self.maybe_flush()
+    }
+
+    fn validate_vectors<'a>(&self, ops: impl Iterator<Item = Op<'a>>) -> std::io::Result<()> {
+        // An empty field takes its first vector's dimensions, which the rest of the batch must
+        // have.
+        let mut dims: Vec<usize> = self.vectors.iter().map(|(d, _)| *d).collect();
+        for op in ops {
+            if let Op::Put(doc) = op {
+                for (i, (field, v)) in doc.vectors.iter().enumerate() {
+                    let f = *field as usize;
+                    let Some(&(_, metric)) = self.vectors.get(f) else {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("document {} has a vector of field {f}; this namespace has {} vector field{}", doc.key, self.vectors.len(), if self.vectors.len() == 1 { "" } else { "s" })));
+                    };
+                    if doc.vectors[..i].iter().any(|(g, _)| g == field) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("document {} has two vectors of field {f}", doc.key)));
+                    }
+                    if dims[f] == 0 {
+                        dims[f] = v.len();
+                    }
+                    if v.len() != dims[f] || v.is_empty() {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("vector of {} dimensions; this namespace has {}", v.len(), dims[f])));
+                    }
+                    validate_components(v, metric).map_err(|e| std::io::Error::new(e.kind(), format!("document {}: {e}", doc.key)))?;
+
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Refuses a batch that couldn't be logged faithfully, before anything is: every length must
@@ -842,6 +947,12 @@ impl Index {
                     }
                     if doc.attrs.len() > u16::MAX as usize {
                         return refuse(format!("document {} has {} attributes; at most {}", doc.key, doc.attrs.len(), u16::MAX));
+                    }
+                    if doc.vectors.len() > MAX_VECTOR_FIELDS {
+                        return refuse(format!("document {} has {} vectors; at most {MAX_VECTOR_FIELDS}", doc.key, doc.vectors.len()));
+                    }
+                    if let Some((_, v)) = doc.vectors.iter().find(|(_, v)| !fits32(v.len())) {
+                        return refuse(format!("document {} has a vector of {} dimensions; at most {}", doc.key, v.len(), u32::MAX));
                     }
                     let mut n = 1 + 8 + 8 + 4 + 2 + 1 + 1;
                     for p in &doc.passages {
@@ -876,9 +987,13 @@ impl Index {
                             }
                         };
                     }
-                    if let Some(v) = &doc.vector {
-                        n += 4 + 4 * v.len();
-                    }
+                    n += match &doc.vectors[..] {
+                        [] => 0,
+                        // The first field's alone, as a log of one field has it (tag 1).
+                        [(0, v)] => 4 + 4 * v.len(),
+                        // Several (tag 2): a count, then each one's field, length and values.
+                        several => 1 + several.iter().map(|(_, v)| 2 + 4 + 4 * v.len()).sum::<usize>(),
+                    };
                     n
                 }
             };
@@ -941,15 +1056,29 @@ impl Index {
                 }
             }
         }
-        match &doc.vector {
-            Some(v) => {
+        // Vectors: none (0); the first field's alone (1), as every log of one field has it; or
+        // several (2, only in logs of an index of several fields): a count (u8), then each one's
+        // field (u16), length (u32) and values.
+        match &doc.vectors[..] {
+            [] => record.push(0),
+            [(0, v)] => {
                 record.push(1);
                 record.extend_from_slice(&(v.len() as u32).to_le_bytes());
                 for x in v {
                     record.extend_from_slice(&x.to_le_bytes());
                 }
             }
-            None => record.push(0),
+            several => {
+                record.push(2);
+                record.push(several.len() as u8);
+                for (field, v) in several {
+                    record.extend_from_slice(&field.to_le_bytes());
+                    record.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                    for x in v {
+                        record.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+            }
         }
         // Whether its text is stored: the log, not the opener, says (a reader replaying it doesn't
         // know how the writer was set up).
@@ -983,7 +1112,7 @@ impl Index {
             return Err(read_only());
         }
         if self.wal_failed {
-            return Err(std::io::Error::other("a WAL I/O operation failed; close and reopen the index before writing or syncing"));
+            return Err(std::io::Error::other("writer stopped after an I/O failure; close and reopen the index before writing or syncing"));
         }
         Ok(())
     }
@@ -1016,11 +1145,6 @@ impl Index {
                 gone.extend(docs);
             }
             let Op::Put(d) = op else { continue };
-            if let Some(v) = &d.vector {
-                if self.dims == 0 {
-                    self.dims = v.len();
-                }
-            }
             let mut texts: Vec<&str> = Vec::with_capacity(self.fields);
             // A document without text is still stored (its attributes can be queried).
             let empty = vec![Vec::new()];
@@ -1028,9 +1152,22 @@ impl Index {
             for (i, p) in passages.iter().enumerate() {
                 texts.clear();
                 texts.extend(p.iter().map(String::as_str));
-                // The first passage carries the document's vector.
-                let vector = if i == 0 { d.vector.clone().and_then(|mut v| self.metric.prepare(&mut v).then_some(v)) } else { None };
-                let doc = mem.add_full(d.key, d.version, i as u32, &texts, &d.attrs, vector);
+                // The first passage carries the document's vectors, each as its field's metric
+                // stores it.
+                let mut vectors: Vec<(u16, Vec<f32>)> = Vec::new();
+                if i == 0 {
+                    for (field, v) in &d.vectors {
+                        let (dims, metric) = &mut self.vectors[*field as usize];
+                        let mut v = v.clone();
+                        if metric.prepare(&mut v) {
+                            if *dims == 0 {
+                                *dims = v.len();
+                            }
+                            vectors.push((*field, v));
+                        }
+                    }
+                }
+                let doc = mem.add_full(d.key, d.version, i as u32, &texts, &d.attrs, &vectors);
                 if store && p.iter().enumerate().any(|(f, t)| !t.is_empty() && !self.analyzers.get(f).is_some_and(|a| a.sparse)) {
                     // A sparse field's weighted terms aren't text to keep.
                     let kept: Vec<String> = p.iter().enumerate().map(|(f, t)| if self.analyzers.get(f).is_some_and(|a| a.sparse) { String::new() } else { t.clone() }).collect();
@@ -1086,7 +1223,8 @@ impl Index {
         }
     }
 
-    fn replay(&mut self, (log, format): (&[u8], u32)) {
+    fn replay(&mut self, (log, format): (&[u8], u32), vector_dims: Option<&[usize]>) -> std::io::Result<()> {
+        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid WAL record");
         // Logs of format 3 on are checked with CRC32, older ones with FNV-1a.
         let check = |b: &[u8]| if format >= 3 { crc32fast::hash(b) } else { fnv(b) };
         let mut at = 0;
@@ -1094,28 +1232,31 @@ impl Index {
             let len = u32::from_le_bytes(log[at..at + 4].try_into().unwrap()) as usize;
             let sum = u32::from_le_bytes(log[at + 4..at + 8].try_into().unwrap());
             // A torn last record (crash mid-write) ends the log.
-            if at + 8 + len > log.len() || check(&log[at + 8..at + 8 + len]) != sum {
-                break;
+            let Some(end) = (at + 8).checked_add(len).filter(|&end| end <= log.len()) else { break };
+            let r = &log[at + 8..end];
+            if check(r) != sum {
+                if end == log.len() { break; }
+                return Err(bad());
             }
-            let r = &log[at + 8..at + 8 + len];
-            at += 8 + len;
-            let mut changes: Vec<(Decoded, bool)> = Vec::new();
+            at = end;
+            let mut changes = Vec::new();
             if r.first() == Some(&BATCH) {
-                let n = u32::from_le_bytes(r[1..5].try_into().unwrap()) as usize;
-                let mut p = 5;
+                let mut rest = &r[1..];
+                let size = |bytes: &mut &[u8]| -> std::io::Result<usize> {
+                    let (word, remaining) = bytes.split_at_checked(4).ok_or_else(bad)?;
+                    *bytes = remaining;
+                    Ok(u32::from_le_bytes(word.try_into().unwrap()) as usize)
+                };
+                let n = size(&mut rest)?;
                 for _ in 0..n {
-                    let l = u32::from_le_bytes(r[p..p + 4].try_into().unwrap()) as usize;
-                    match decode(&r[p + 4..p + 4 + l]) {
-                        Some(c) => changes.push(c),
-                        None => return,
-                    }
-                    p += 4 + l;
+                    let len = size(&mut rest)?;
+                    let (record, remaining) = rest.split_at_checked(len).ok_or_else(bad)?;
+                    changes.push(decode(record, format).ok_or_else(bad)?);
+                    rest = remaining;
                 }
+                if !rest.is_empty() { return Err(bad()); }
             } else {
-                match decode(r) {
-                    Some(c) => changes.push(c),
-                    None => break,
-                }
+                changes.push(decode(r, format).ok_or_else(bad)?);
             }
             let ops: Vec<(Op, bool)> = changes
                 .iter()
@@ -1129,9 +1270,18 @@ impl Index {
                     )
                 })
                 .collect();
+            if let Some(dims) = vector_dims {
+                for (op, _) in &ops {
+                    if let Op::Put(d) = op && d.vectors.iter().any(|(f, v)| dims.get(*f as usize) != Some(&v.len())) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("document {} has a WAL vector inconsistent with the namespace schema", d.key)));
+                    }
+                }
+            }
+            self.validate_vectors(ops.iter().map(|(op, _)| *op)).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             self.apply(ops.into_iter());
             self.mems.last_mut().unwrap().bytes += len;
         }
+        Ok(())
     }
 
     // MARK: Checkpoints and merges
@@ -1271,12 +1421,17 @@ impl Index {
     }
 
     /// A manifest's lines before its segments, for an index of identity `id`: as format 7
-    /// wrote them while the metric is cosine, else as format 8 with the metric named (`FORMAT`).
+    /// wrote them while its one vector field is cosine's, as format 8 with the metric named
+    /// while it's another's, and with several fields as format 9 with each one's named.
     fn manifest_head(&self, id: u128) -> String {
         let analysis = self.analyzers.iter().map(Analyzer::code).collect::<Vec<_>>().join(" ");
-        match self.metric {
-            Metric::Cosine => format!("fugudb-index {COSINE_FORMAT}\nnext {}\nid {id:032x}\nanalysis {analysis}\n", self.next_id),
-            metric => format!("fugudb-index {FORMAT}\nnext {}\nid {id:032x}\nanalysis {analysis}\nmetric {}\n", self.next_id, metric.name()),
+        match &self.vectors[..] {
+            [(_, Metric::Cosine)] => format!("fugudb-index {COSINE_FORMAT}\nnext {}\nid {id:032x}\nanalysis {analysis}\n", self.next_id),
+            [(_, metric)] => format!("fugudb-index {METRIC_FORMAT}\nnext {}\nid {id:032x}\nanalysis {analysis}\nmetric {}\n", self.next_id, metric.name()),
+            several => {
+                let metrics = several.iter().map(|(_, m)| m.name()).collect::<Vec<_>>().join(" ");
+                format!("fugudb-index {FORMAT}\nnext {}\nid {id:032x}\nanalysis {analysis}\nvectors {metrics}\n", self.next_id)
+            }
         }
     }
 
@@ -1314,7 +1469,7 @@ impl Index {
         self.next_log += 1;
         let path = self.dir.join(format!("{WAL}-{n}"));
         let mut wal = BufWriter::new(OpenOptions::new().create(true).append(true).open(&path)?);
-        write_log_header(&mut wal)?;
+        write_log_header(&mut wal, self.vectors.len())?;
         self.flush_wal()?;
         self.wal = Some(wal);
         self.mems.push(Memtable { chunks: Vec::new(), logs: vec![path], bytes: 0 });
@@ -1331,12 +1486,13 @@ impl Index {
         self.next_id += 1;
         let frozen: Vec<Arc<Chunk>> = self.mems[0].chunks.clone();
         let path = seg_path(&self.dir, id);
-        let (generation, total, metric) = (self.generation(), self.vectors(), self.metric);
+        let targets = self.targets();
         let handle = std::thread::Builder::new()
             .name("hinny-flush".into())
             .spawn(move || {
                 let parts: Vec<&MemIndex> = frozen.iter().map(|c| &c.index).collect();
-                build_pool(false).install(|| segment::write_chunks_with(&path, &parts, id, generation.as_deref(), total, metric))
+                let targets: Vec<segment::VectorTarget> = targets.iter().map(|(g, total, metric)| segment::VectorTarget { generation: g.as_deref(), total: *total, metric: *metric }).collect();
+                build_pool(false).install(|| segment::write_chunks_with(&path, &parts, id, &targets))
             })?;
         self.flush = Some(Flush { id, handle });
         Ok(())
@@ -1483,14 +1639,22 @@ impl Index {
     /// the most vectors (the newest of those): what flushes and merges build their vectors' lists
     /// into, until one of them has outgrown it and trains the next (`vector::build`). Segments
     /// of an earlier generation move to it when they're merged.
-    fn generation(&self) -> Option<Arc<Segment>> {
-        self.segments.iter().filter_map(|s| s.segment.vector_generation().map(|g| ((g.trained_on, g.id), &s.segment))).max_by_key(|(order, _)| *order).map(|(_, s)| s.clone())
+    ///
+    /// Each vector field has generations of its own.
+    fn generation(&self, field: usize) -> Option<Arc<Segment>> {
+        self.segments.iter().filter_map(|s| s.segment.vector_generation(field).map(|g| ((g.trained_on, g.id), &s.segment))).max_by_key(|(order, _)| *order).map(|(_, s)| s.clone())
     }
 
-    /// About how many vectors the namespace holds (those in segments, deleted or not, and in
-    /// memory): what a generation of centroids is sized for.
-    fn vectors(&self) -> usize {
-        self.segments.iter().map(|s| s.segment.vector_count()).sum::<usize>() + self.mems.iter().flat_map(|m| &m.chunks).map(|c| c.index.vectors.iter().flatten().count()).sum::<usize>()
+    /// About how many vectors of a field the namespace holds (those in segments, deleted or
+    /// not, and in memory): what a generation of its centroids is sized for.
+    fn vectors(&self, field: usize) -> usize {
+        self.segments.iter().map(|s| s.segment.vector_count(field)).sum::<usize>() + self.mems.iter().flat_map(|m| &m.chunks).map(|c| c.index.vectors_of(field).iter().flatten().count()).sum::<usize>()
+    }
+
+    /// What a flush or merge builds each vector field for: its generation, how many vectors of
+    /// it there are, and its metric.
+    fn targets(&self) -> Vec<(Option<Arc<Segment>>, usize, Metric)> {
+        self.vectors.iter().enumerate().map(|(f, (_, metric))| (self.generation(f), self.vectors(f), *metric)).collect()
     }
 
     /// Starts a background merge if a size tier has `merge_factor` segments (or, with `force`,
@@ -1523,13 +1687,14 @@ impl Index {
         let output = self.next_id;
         self.next_id += 1;
         let path = seg_path(&self.dir, output);
-        let (generation, total) = (self.generation(), self.vectors());
+        let targets = self.targets();
         let handle = std::thread::Builder::new()
             .name("hinny-text-merge".into())
             .spawn(move || {
                 background_priority();
                 let refs: Vec<(&Segment, &Bitmap)> = inputs.iter().map(|(s, d)| (s.as_ref(), d)).collect();
-                build_pool(true).install(|| segment::merge(&path, &refs, &rewrite, output, generation.as_deref(), total))
+                let targets: Vec<segment::VectorTarget> = targets.iter().map(|(g, total, metric)| segment::VectorTarget { generation: g.as_deref(), total: *total, metric: *metric }).collect();
+                build_pool(true).install(|| segment::merge(&path, &refs, &rewrite, output, &targets))
             })
             .expect("merge thread");
         self.merge = Some(Merge { inputs: pick, output, dropped, handle });
@@ -1689,12 +1854,22 @@ impl Index {
         self.view().text(key)
     }
 
+    /// The first vector field's dimensions (0 until its first vector).
     pub fn dims(&self) -> usize {
-        self.dims
+        self.vectors[0].0
     }
 
     pub fn nearest(&self, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize) -> Vec<Found> {
         self.view().nearest(q, k, filter, nprobe)
+    }
+
+    /// `nearest`, among a vector field's vectors.
+    pub fn nearest_in(&self, field: u16, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize) -> Vec<Found> {
+        self.view().nearest_in(field, q, k, filter, nprobe)
+    }
+
+    pub fn nearest_exact_in(&self, field: u16, q: &[f32], k: usize, filter: Option<&Filter>) -> Vec<Found> {
+        self.view().nearest_exact_in(field, q, k, filter)
     }
 
     pub fn nearest_with_stats(&self, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize) -> (Vec<Found>, usize, usize) {
@@ -1710,79 +1885,113 @@ impl Index {
     }
 }
 
+pub(crate) fn validate_components(v: &[f32], metric: Metric) -> std::io::Result<()> {
+    if !v.iter().all(|x| x.is_finite()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "vector has a non-finite value (NaN or infinity)"));
+    }
+    if metric != Metric::Cosine && v.iter().any(|x| x.abs() > crate::vector::LARGEST_COMPONENT) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("a vector component for {} exceeds {}", metric.name(), crate::vector::LARGEST_COMPONENT)));
+    }
+    Ok(())
+}
+
 /// A log record's change, decoded.
 enum Decoded {
     Put(Doc),
     Delete(u64),
 }
 
-/// A PUT or DELETE record (and whether a PUT's text is stored); none if it isn't one.
-fn decode(r: &[u8]) -> Option<(Decoded, bool)> {
-    let u64_at = |i: usize| u64::from_le_bytes(r[i..i + 8].try_into().unwrap());
-    match r.first()? {
-        &PUT => {
-            let (key, version) = (u64_at(1), u64_at(9));
-            let n = u32::from_le_bytes(r[17..21].try_into().unwrap()) as usize;
-            let mut p = 21;
-            let mut passages = Vec::with_capacity(n);
+/// A PUT or DELETE record of a log of `format` (and whether a PUT's text is stored); none if it
+/// isn't one.
+fn decode(r: &[u8], format: u32) -> Option<(Decoded, bool)> {
+    let take = |p: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = p.checked_add(n)?;
+        let s = r.get(*p..end)?;
+        *p = end;
+        Some(s)
+    };
+    let take_u8 = |p: &mut usize| -> Option<u8> { Some(take(p, 1)?[0]) };
+    let take_u16 = |p: &mut usize| -> Option<u16> { Some(u16::from_le_bytes(take(p, 2)?.try_into().unwrap())) };
+    let take_u32 = |p: &mut usize| -> Option<u32> { Some(u32::from_le_bytes(take(p, 4)?.try_into().unwrap())) };
+    let take_u64 = |p: &mut usize| -> Option<u64> { Some(u64::from_le_bytes(take(p, 8)?.try_into().unwrap())) };
+    let mut p = 0usize;
+    match take_u8(&mut p)? {
+        PUT => {
+            let (key, version) = (take_u64(&mut p)?, take_u64(&mut p)?);
+            let n = take_u32(&mut p)? as usize;
+            let mut passages = Vec::with_capacity(n.min(1024));
             for _ in 0..n {
-                let fields = r[p] as usize;
-                p += 1;
-                let mut texts = Vec::with_capacity(fields);
+                let fields = take_u8(&mut p)? as usize;
+                if fields > MAX_FIELDS { return None; }
+                let mut texts = Vec::with_capacity(fields.min(MAX_FIELDS));
                 for _ in 0..fields {
-                    let l = u32::from_le_bytes(r[p..p + 4].try_into().unwrap()) as usize;
-                    texts.push(String::from_utf8_lossy(&r[p + 4..p + 4 + l]).into_owned());
-                    p += 4 + l;
+                    let l = take_u32(&mut p)? as usize;
+                    texts.push(std::str::from_utf8(take(&mut p, l)?).ok()?.to_owned());
                 }
                 passages.push(texts);
             }
             let mut attrs = Vec::new();
-            if p + 2 <= r.len() {
-                let n = u16::from_le_bytes([r[p], r[p + 1]]) as usize;
-                p += 2;
+            if format >= COSINE_FORMAT || r.len() - p >= 2 {
+                let n = take_u16(&mut p)? as usize;
                 for _ in 0..n {
-                    let l = u16::from_le_bytes([r[p], r[p + 1]]) as usize;
-                    let name = String::from_utf8_lossy(&r[p + 2..p + 2 + l]).into_owned();
-                    p += 2 + l;
-                    let kind = r[p];
-                    p += 1;
+                    let l = take_u16(&mut p)? as usize;
+                    let name = std::str::from_utf8(take(&mut p, l)?).ok()?.to_owned();
+                    let kind = Kind::from_u8(take_u8(&mut p)?)? as u8;
                     if kind == Kind::Int as u8 {
-                        attrs.push((name, Value::Int(u64_at(p) as i64)));
-                        p += 8;
+                        attrs.push((name, Value::Int(take_u64(&mut p)? as i64)));
                     } else if kind == Kind::Float as u8 {
-                        attrs.push((name, Value::Float(f64::from_bits(u64_at(p)))));
-                        p += 8;
+                        attrs.push((name, Value::Float(f64::from_bits(take_u64(&mut p)?))));
                     } else if kind == Kind::Tags as u8 {
-                        let n = u32::from_le_bytes(r[p..p + 4].try_into().unwrap()) as usize;
-                        p += 4;
+                        let n = take_u32(&mut p)? as usize;
                         let mut tags = Vec::with_capacity(n.min(1024));
                         for _ in 0..n {
-                            let l = u32::from_le_bytes(r[p..p + 4].try_into().unwrap()) as usize;
-                            tags.push(String::from_utf8_lossy(&r[p + 4..p + 4 + l]).into_owned());
-                            p += 4 + l;
+                            let l = take_u32(&mut p)? as usize;
+                            tags.push(std::str::from_utf8(take(&mut p, l)?).ok()?.to_owned());
                         }
                         attrs.push((name, Value::Tags(tags)));
                     } else {
-                        let l = u32::from_le_bytes(r[p..p + 4].try_into().unwrap()) as usize;
-                        attrs.push((name, Value::Str(String::from_utf8_lossy(&r[p + 4..p + 4 + l]).into_owned())));
-                        p += 4 + l;
+                        let l = take_u32(&mut p)? as usize;
+                        attrs.push((name, Value::Str(std::str::from_utf8(take(&mut p, l)?).ok()?.to_owned())));
                     }
                 }
             }
-            let mut vector = None;
-            if p < r.len() && r[p] == 1 {
-                let n = u32::from_le_bytes(r[p + 1..p + 5].try_into().unwrap()) as usize;
-                vector = Some((0..n).map(|i| f32::from_le_bytes(r[p + 5 + i * 4..p + 9 + i * 4].try_into().unwrap())).collect::<Vec<f32>>());
-                p += 5 + n * 4;
-            } else if p < r.len() {
-                p += 1;
+            let floats = |bytes: &[u8]| bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<f32>>();
+            let mut vectors = Vec::new();
+            if format >= COSINE_FORMAT || p < r.len() {
+                match take_u8(&mut p)? {
+                    1 => {
+                        let n = take_u32(&mut p)? as usize;
+                        vectors.push((0, floats(take(&mut p, n.checked_mul(4)?)?)));
+                    }
+                    // Several vectors, which only a log of an index of several fields has.
+                    2 if format >= FORMAT => {
+                        let count = take_u8(&mut p)? as usize;
+                        if count == 0 { return None; }
+                        for _ in 0..count {
+                            let field = take_u16(&mut p)?;
+                            let n = take_u32(&mut p)? as usize;
+                            let v = floats(take(&mut p, n.checked_mul(4)?)?);
+                            if vectors.iter().any(|(f, _)| *f == field) {
+                                return None;
+                            }
+                            vectors.push((field, v));
+                        }
+                    }
+                    0 => {}
+                    _ => return None,
+                }
             }
             // Records from before stored text have no flag (their text, if any, is among the
             // attributes).
-            let store = r.get(p) == Some(&1);
-            Some((Decoded::Put(Doc { key, version, passages, attrs, vector }), store))
+            let store = match &r[p..] {
+                [1] => true,
+                [0] => false,
+                [] if format < COSINE_FORMAT => false,
+                _ => return None,
+            };
+            Some((Decoded::Put(Doc { key, version, passages, attrs, vectors }), store))
         }
-        &DELETE => Some((Decoded::Delete(u64_at(1)), false)),
+        DELETE if r.len() == 9 => Some((Decoded::Delete(take_u64(&mut p)?), false)),
         _ => None,
     }
 }
@@ -1793,13 +2002,20 @@ impl View {
         self.seq
     }
 
+    /// The first vector field's dimensions (0 until its first vector).
     pub fn dims(&self) -> usize {
-        self.dims
+        self.vectors[0].0
     }
 
-    /// How vectors are compared.
+    /// How the first vector field's vectors are compared.
     pub fn metric(&self) -> Metric {
-        self.metric
+        self.vectors[0].1
+    }
+
+    /// Each vector field's dimensions (0 until its first vector) and how its vectors are
+    /// compared, in field order.
+    pub fn vector_fields(&self) -> &[(usize, Metric)] {
+        &self.vectors
     }
 
     pub fn analyzers(&self) -> &[Analyzer] {
@@ -1832,6 +2048,19 @@ impl View {
 
     pub fn stats(&self) -> Stats {
         let memory: usize = self.chunks.iter().map(|c| c.index.len()).sum();
+        // Each field's generations, and the centroids of its one trained on the most vectors.
+        let fields: Vec<crate::api::VectorFieldStats> = self
+            .vectors
+            .iter()
+            .enumerate()
+            .map(|(f, &(dims, metric))| {
+                let mut ids: Vec<u64> = self.segments.iter().filter_map(|s| s.segment.vector_generation(f).map(|g| g.id)).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let clusters = self.segments.iter().filter_map(|s| s.segment.vector_generation(f)).max_by_key(|g| (g.trained_on, g.id)).map_or(0, |g| g.centroids.len() / dims.next_power_of_two().max(64));
+                crate::api::VectorFieldStats { name: String::new(), dims, metric, generations: ids.len(), clusters }
+            })
+            .collect();
         Stats {
             segments: self.segments.len(),
             passages: self.segments.iter().map(|s| s.segment.docs as usize).sum::<usize>() + memory,
@@ -1844,13 +2073,9 @@ impl View {
             vector_cache_bytes: self.segments.iter().map(|s| s.segment.vector_cache_bytes()).sum(),
             kept_filters: self.segments.iter().map(|s| s.segment.kept_filters().0).sum(),
             kept_filter_bytes: self.segments.iter().map(|s| s.segment.kept_filters().1).sum(),
-            vector_generations: {
-                let mut ids: Vec<u64> = self.segments.iter().filter_map(|s| s.segment.vector_generation().map(|g| g.id)).collect();
-                ids.sort_unstable();
-                ids.dedup();
-                ids.len()
-            },
-            vector_clusters: self.segments.iter().filter_map(|s| s.segment.vector_generation()).max_by_key(|g| (g.trained_on, g.id)).map_or(0, |g| g.centroids.len() / self.dims.next_power_of_two().max(64)),
+            vector_generations: fields.iter().map(|f| f.generations).sum(),
+            vector_clusters: fields.iter().map(|f| f.clusters).sum(),
+            vector_fields: fields,
             ..Stats::default()
         }
     }
@@ -1879,19 +2104,26 @@ impl View {
         out
     }
 
-    /// Live documents without a vector (to embed what was indexed before embeddings were on).
+    /// Live documents without a vector (to embed what was indexed before embeddings were on):
+    /// of the first vector field (`without_vectors_in` for another).
     pub fn without_vectors(&self) -> Vec<u64> {
+        self.without_vectors_in(0)
+    }
+
+    /// Live documents without a vector of `field`.
+    pub fn without_vectors_in(&self, field: u16) -> Vec<u64> {
+        let field = field as usize;
         let mut with = std::collections::HashSet::new();
         for s in &self.segments {
             for d in 0..s.segment.docs {
-                if s.deletes.visible(d, self.seq) && s.segment.has_vector(d) {
+                if s.deletes.visible(d, self.seq) && s.segment.has_vector(field, d) {
                     with.insert(s.segment.key(d));
                 }
             }
         }
         for c in &self.chunks {
             for (d, &key) in c.index.keys.iter().enumerate() {
-                if c.deletes.visible(d as u32, self.seq) && c.index.vectors.get(d).is_some_and(|v| v.is_some()) {
+                if c.deletes.visible(d as u32, self.seq) && c.index.vector(field, d as u32).is_some() {
                     with.insert(key);
                 }
             }
@@ -1905,19 +2137,32 @@ impl View {
     /// each is there: its BM25 idf times the field's boost (0 for a term in no document). For
     /// snippets.
     pub fn term_weights(&self, text: &str, fields: &[(u8, f32)]) -> Vec<(u8, String, f32)> {
+        self.term_weights_with(text, fields, 0)
+    }
+
+    /// As `term_weights`, also expanding the last word to its `prefix_last` most common
+    /// completions when `prefix_last > 0` (matching `Request::prefix_last` / `Query::typing`).
+    pub fn term_weights_with(&self, text: &str, fields: &[(u8, f32)], prefix_last: usize) -> Vec<(u8, String, f32)> {
         let docs = (self.segments.iter().map(|s| s.segment.docs as u64).sum::<u64>() + self.in_memory() as u64).max(1);
+        let words = tokens(text);
         let mut out: Vec<(u8, String, f32)> = Vec::new();
-        for t in tokens(text) {
-            for &(f, boost) in fields {
-                let Some(term) = self.analyzers[f as usize].term(&t) else { continue };
-                if out.iter().any(|(of, ot, _)| *of == f && *ot == term) {
-                    continue;
+        for (i, w) in words.iter().enumerate() {
+            let mut expanded = vec![w.clone()];
+            if i + 1 == words.len() && prefix_last > 0 {
+                expanded.extend(self.completions(w, fields, prefix_last));
+            }
+            for t in &expanded {
+                for &(f, boost) in fields {
+                    let Some(term) = self.analyzers[f as usize].term(t) else { continue };
+                    if out.iter().any(|(of, ot, _)| *of == f && *ot == term) {
+                        continue;
+                    }
+                    let w = match self.df(f, &term) {
+                        0 => 0.0,
+                        df => crate::search::idf(docs, df) * boost,
+                    };
+                    out.push((f, term.into_owned(), w));
                 }
-                let w = match self.df(f, &term) {
-                    0 => 0.0,
-                    df => crate::search::idf(docs, df) * boost,
-                };
-                out.push((f, term.into_owned(), w));
             }
         }
         out
@@ -1932,6 +2177,9 @@ impl View {
     fn completions(&self, prefix: &str, fields: &[(u8, f32)], n: usize) -> Vec<String> {
         let mut counts: HashMap<String, u64> = HashMap::new();
         for &(f, _) in fields {
+            if self.analyzers.get(f as usize).is_some_and(|a| a.sparse) {
+                continue;
+            }
             for s in &self.segments {
                 for (word, info) in s.segment.with_prefix(f, prefix) {
                     *counts.entry(word).or_default() += info.df as u64;
@@ -1963,10 +2211,12 @@ impl View {
         // Each word once, with how many times the query has it.
         let mut words: Vec<String> = Vec::new();
         let mut counts: Vec<f32> = Vec::new();
+        let mut final_token = 0;
         for w in tokens(r.text) {
             match words.iter().position(|x| *x == w) {
-                Some(i) => counts[i] += 1.0,
+                Some(i) => { counts[i] += 1.0; final_token = i; },
                 None => {
+                    final_token = words.len();
                     words.push(w);
                     counts.push(1.0);
                 }
@@ -1979,7 +2229,7 @@ impl View {
             // queries are whole arguments, counting each word once cost 5–6 points of nDCG@10.
             let qtf = counts[i];
             let mut terms = vec![word.clone()];
-            let more = if i + 1 == words.len() && r.prefix_last > 0 { r.prefix_last } else if word.chars().count() >= 4 { r.expand } else { 0 };
+            let more = if i == final_token && r.prefix_last > 0 { r.prefix_last } else if word.chars().count() >= 4 { r.expand } else { 0 };
             if more > 0 {
                 terms.extend(self.completions(word, r.fields, more));
             }
@@ -2091,7 +2341,10 @@ impl View {
             }
         }
         for (j, c) in self.chunks.iter().enumerate() {
-            self.search_memory(c, (self.segments.len() + j) as u64, &groups, if all { groups.len() } else { required }, &caches, r.filter, &mut top);
+            if stop.stopped() {
+                break;
+            }
+            self.search_memory(c, (self.segments.len() + j) as u64, &groups, if all { groups.len() } else { required }, &caches, r.filter, stop, &mut top);
         }
 
         top.into_sorted()
@@ -2118,8 +2371,13 @@ impl View {
     /// time that grows with the key: 129 ms when every passage was offered (each newer than
     /// all before it, so each was kept for a while), 0.1 ms.
     pub fn query(&self, filter: Option<&Filter>, order_by: Option<(&str, bool)>, limit: usize) -> Vec<Found> {
+        self.query_until(filter, order_by, limit, &crate::stop::Stop::NEVER)
+    }
+
+    /// As `query`, giving up early when `stop` says so.
+    pub fn query_until(&self, filter: Option<&Filter>, order_by: Option<(&str, bool)>, limit: usize, stop: &crate::stop::Stop) -> Vec<Found> {
         use crate::attrs::Row;
-        if limit == 0 {
+        if limit == 0 || stop.stopped() {
             return Vec::new();
         }
         let descending = order_by.is_some_and(|(_, desc)| desc);
@@ -2134,11 +2392,17 @@ impl View {
         };
         let mut first = FirstItems::new(limit);
         for s in &self.segments {
+            if stop.stopped() {
+                return Vec::new();
+            }
             let columns = s.segment.attr_columns();
             let bound = filter.map(|f| f.bind(&columns));
             let order = order_by.and_then(|(n, _)| columns.iter().position(|(c, k)| c == n && matches!(k, Kind::Int | Kind::Float)));
             // A filter's matches as a bitmap, a column at a time.
             let matching = bound.as_ref().map(|b| s.segment.matching_kept(b));
+            if stop.stopped() {
+                return Vec::new();
+            }
             let seg = &s.segment;
             let n = seg.docs as usize;
             let matches = matching.as_ref().map_or(n, |m| m.count());
@@ -2171,6 +2435,9 @@ impl View {
                 };
                 let whole = 'walk: {
                     for (walked, i) in (lo..n).chain(0..lo).enumerate() {
+                        if (walked & 1023) == 0 && stop.stopped() {
+                            return Vec::new();
+                        }
                         let d = seg.by_key(i);
                         if first.bar().is_some_and(|bar| seg.key(d) as i64 > bar.0) {
                             break 'walk true;
@@ -2210,6 +2477,9 @@ impl View {
                 zones.sort_unstable();
                 let mut whole = 0;
                 for &(_, z) in &zones {
+                    if stop.stopped() {
+                        return Vec::new();
+                    }
                     if first.bar().is_some() {
                         break;
                     }
@@ -2230,24 +2500,63 @@ impl View {
                     };
                     if let Some(run) = run {
                         let good = Bitmap::of_words(n, layout.in_runs(bytes, &[run]));
+                        let iter_done = |d: u32, i: usize, first: &mut FirstItems| -> bool {
+                            if (i & 1023) == 0 && stop.stopped() {
+                                return true;
+                            }
+                            offer(first, d);
+                            false
+                        };
                         match &matching {
-                            Some(m) => good.and(m).ones().for_each(|d| offer(&mut first, d)),
-                            None => good.ones().for_each(|d| offer(&mut first, d)),
+                            Some(m) => {
+                                for (i, d) in good.and(m).ones().enumerate() {
+                                    if iter_done(d, i, &mut first) {
+                                        return Vec::new();
+                                    }
+                                }
+                            }
+                            None => {
+                                for (i, d) in good.ones().enumerate() {
+                                    if iter_done(d, i, &mut first) {
+                                        return Vec::new();
+                                    }
+                                }
+                            }
                         }
                     }
                     continue;
                 }
             }
             match &matching {
-                Some(m) => m.ones().for_each(|d| offer(&mut first, d)),
-                None => (0..seg.docs).for_each(|d| offer(&mut first, d)),
+                Some(m) => {
+                    for (i, d) in m.ones().enumerate() {
+                        if (i & 1023) == 0 && stop.stopped() {
+                            return Vec::new();
+                        }
+                        offer(&mut first, d);
+                    }
+                }
+                None => {
+                    for d in 0..seg.docs {
+                        if (d & 1023) == 0 && stop.stopped() {
+                            return Vec::new();
+                        }
+                        offer(&mut first, d);
+                    }
+                }
             }
         }
         for c in &self.chunks {
+            if stop.stopped() {
+                return Vec::new();
+            }
             let columns = c.index.attr_columns();
             let bound = filter.map(|f| f.bind(&columns));
             let order = order_by.and_then(|(n, _)| columns.iter().position(|(c, k)| c == n && matches!(k, Kind::Int | Kind::Float)));
             for d in 0..c.index.len() as u32 {
+                if (d & 1023) == 0 && stop.stopped() {
+                    return Vec::new();
+                }
                 if !c.deletes.visible(d, self.seq) {
                     continue;
                 }
@@ -2461,19 +2770,28 @@ impl View {
         })
     }
 
+    pub(crate) fn has_indexed_text(&self, key: u64, field: usize) -> bool {
+        match self.find(key) {
+            Some(Ok((c, d))) => c.index.lengths.get(field).is_some_and(|l| l[d as usize] != 0),
+            Some(Err((s, d))) => s.segment.length(d, field) != 0,
+            None => false,
+        }
+    }
+
     /// An item as it could be written again, for changing part of it: its version, its
     /// attributes, its stored text (its first passage's, if the index kept it), its vector, and
     /// how many passages it has.
     pub fn document(&self, key: u64) -> Option<Whole> {
         let at = self.find(key)?;
-        let (version, attrs, vector, passages) = match at {
+        let fields = 0..self.vectors.len();
+        let (version, attrs, vectors, passages) = match at {
             Ok((c, d)) => {
-                let vector = c.index.vectors.get(d as usize).cloned().flatten().map(|v| v.iter().map(|&h| crate::vector::f16_to_f32(h)).collect());
-                (c.index.versions[d as usize], c.index.attributes(d), vector, c.keys.get(&key).map_or(1, |docs| docs.iter().filter(|&&d| c.deletes.visible(d, self.seq)).count()))
+                let vectors = fields.map(|f| c.index.vector(f, d).map(|v| v.iter().map(|&h| crate::vector::f16_to_f32(h)).collect())).collect();
+                (c.index.versions[d as usize], c.index.attributes(d), vectors, c.keys.get(&key).map_or(1, |docs| docs.iter().filter(|&&d| c.deletes.visible(d, self.seq)).count()))
             }
-            Err((s, d)) => (s.segment.version(d), s.segment.attributes(d), s.segment.vector(d), s.segment.docs_with_key(key).into_iter().filter(|&d| s.deletes.visible(d, self.seq)).count()),
+            Err((s, d)) => (s.segment.version(d), s.segment.attributes(d), fields.map(|f| s.segment.vector(f, d)).collect(), s.segment.docs_with_key(key).into_iter().filter(|&d| s.deletes.visible(d, self.seq)).count()),
         };
-        Some(Whole { version, attrs, text: Self::text_at(at), vector, passages })
+        Some(Whole { version, attrs, text: Self::text_at(at), vectors, passages })
     }
 
     /// An item's attributes (from its first live passage), or None if it isn't in the index.
@@ -2530,22 +2848,35 @@ impl View {
     /// before stopping once there are k results (more: slower and closer to exact; 0: the budget
     /// each segment calibrated for recall@10 of 0.997 when it was built). Filtered-out
     /// and deleted documents never enter the results, and probing goes on until k pass.
+    ///
+    /// Of the first vector field: `nearest_in` searches another (each field is searched on its
+    /// own, by its own metric and among its own clusters).
     pub fn nearest(&self, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize) -> Vec<Found> {
         self.nearest_with_stats(q, k, filter, nprobe).0
     }
 
+    /// `nearest`, among a vector field's vectors.
+    pub fn nearest_in(&self, field: u16, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize) -> Vec<Found> {
+        self.nearest_stopping(field, q, k, filter, nprobe, &crate::stop::Stop::NEVER).0
+    }
+
     /// `nearest`, with how many codes were estimated and how many vectors read at full precision.
     pub fn nearest_with_stats(&self, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize) -> (Vec<Found>, usize, usize) {
-        self.nearest_stopping(q, k, filter, nprobe, &crate::stop::Stop::NEVER)
+        self.nearest_stopping(0, q, k, filter, nprobe, &crate::stop::Stop::NEVER)
     }
 
     /// `nearest`, giving up between segments and clusters when `stop` says so.
     pub fn nearest_until(&self, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize, stop: &crate::stop::Stop) -> Vec<Found> {
-        self.nearest_stopping(q, k, filter, nprobe, stop).0
+        self.nearest_in_until(0, q, k, filter, nprobe, stop)
     }
 
-    fn nearest_stopping(&self, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize, stop: &crate::stop::Stop) -> (Vec<Found>, usize, usize) {
-        let (found, estimated, reranked, _) = self.nearest_traced(q, k, filter, nprobe, stop, false);
+    /// `nearest_in`, giving up between segments and clusters when `stop` says so.
+    pub fn nearest_in_until(&self, field: u16, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize, stop: &crate::stop::Stop) -> Vec<Found> {
+        self.nearest_stopping(field, q, k, filter, nprobe, stop).0
+    }
+
+    fn nearest_stopping(&self, field: u16, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize, stop: &crate::stop::Stop) -> (Vec<Found>, usize, usize) {
+        let (found, estimated, reranked, _) = self.nearest_traced(field, q, k, filter, nprobe, stop, false);
         (found, estimated, reranked)
     }
 
@@ -2553,26 +2884,33 @@ impl View {
     /// it didn't return, by cause (see `Misses`). For calibrating and checking the search, not
     /// for queries: it traces which clusters were scanned and looks each miss up.
     pub fn nearest_misses(&self, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize, truth: &[u64]) -> (Vec<Found>, Misses) {
-        let (found, estimated, reranked, probed) = self.nearest_traced(q, k, filter, nprobe, &crate::stop::Stop::NEVER, true);
+        self.nearest_misses_in(0, q, k, filter, nprobe, truth)
+    }
+
+    /// `nearest_misses`, for a vector field's search.
+    pub fn nearest_misses_in(&self, field: u16, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize, truth: &[u64]) -> (Vec<Found>, Misses) {
+        let (found, estimated, reranked, probed) = self.nearest_traced(field, q, k, filter, nprobe, &crate::stop::Stop::NEVER, true);
         let probed: std::collections::HashSet<(u32, u32)> = probed.unwrap_or_default().into_iter().collect();
         let mut m = Misses { estimated, reranked, ..Misses::default() };
         let mut qn = q.to_vec();
-        if found.is_empty() || !self.metric.prepare(&mut qn) {
+        let Some(&(_, metric)) = self.vectors.get(field as usize) else { return (found, m) };
+        let f = field as usize;
+        if found.is_empty() || !metric.prepare(&mut qn) {
             return (found, m);
         }
         let got: std::collections::HashSet<u64> = found.iter().map(|f| f.key).collect();
         // What the k-th result was ordered by (for cosine similarity s, the squared distance 2 − 2s).
-        let kth = if found.len() < k { f32::INFINITY } else { self.metric.key(found[found.len() - 1].score) };
+        let kth = if found.len() < k { f32::INFINITY } else { metric.key(found[found.len() - 1].score) };
         for &key in truth.iter().filter(|key| !got.contains(key)) {
             match self.find(key) {
                 // Unflushed vectors are compared exactly.
                 None | Some(Ok(_)) => m.precision += 1,
                 Some(Err((s, d))) => {
                     let ordinal = self.segments.iter().position(|e| std::ptr::eq(&**e, s)).unwrap() as u32;
-                    let far = s.segment.vector_key(d, &qn).is_none_or(|key| key > kth);
+                    let far = s.segment.vector_key(f, d, &qn).is_none_or(|key| key > kth);
                     if far || probed.contains(&(ordinal, EXACT)) {
                         m.precision += 1;
-                    } else if s.segment.vector_cluster(d).is_some_and(|c| probed.contains(&(ordinal, c))) {
+                    } else if s.segment.vector_cluster(f, d).is_some_and(|c| probed.contains(&(ordinal, c))) {
                         m.prune += 1;
                     } else {
                         m.probe += 1;
@@ -2586,18 +2924,22 @@ impl View {
     /// `nearest_stopping`, and if `trace`, the (segment, cluster) pairs it scanned (`EXACT` for a
     /// segment compared exactly).
     #[allow(clippy::type_complexity)]
-    fn nearest_traced(&self, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize, stop: &crate::stop::Stop, trace: bool) -> (Vec<Found>, usize, usize, Option<Vec<(u32, u32)>>) {
+    #[allow(clippy::too_many_arguments)]
+    fn nearest_traced(&self, field: u16, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize, stop: &crate::stop::Stop, trace: bool) -> (Vec<Found>, usize, usize, Option<Vec<(u32, u32)>>) {
         let mut q = q.to_vec();
-        if self.dims == 0 || q.len() != self.dims || k == 0 || !self.metric.prepare(&mut q) {
+        let f = field as usize;
+        let Some(&(dims, metric)) = self.vectors.get(f) else { return (Vec::new(), 0, 0, None) };
+        if dims == 0 || q.len() != dims || k == 0 || !metric.prepare(&mut q) {
             return (Vec::new(), 0, 0, None);
         }
+        let public_key = |id| self.locate(id).0;
         let fresh = || if trace { crate::vector::Nearest::traced(k) } else { crate::vector::Nearest::new(k) };
         let mut top = fresh();
-        let with_vectors: Vec<(usize, &SegEntry)> = self.segments.iter().enumerate().filter(|(_, s)| s.segment.vector_count() > 0).map(|(o, s)| (o, &**s)).collect();
-        // The query rotated once per rotation (segments of a namespace share one).
+        let with_vectors: Vec<(usize, &SegEntry)> = self.segments.iter().enumerate().filter(|(_, s)| s.segment.vector_count(f) > 0).map(|(o, s)| (o, &**s)).collect();
+        // The query rotated once per rotation (segments of a namespace share one a field).
         let mut rotated: Vec<(u64, Vec<f32>)> = Vec::new();
         for (_, s) in &with_vectors {
-            if let Some(rotation) = s.segment.rotation() {
+            if let Some(rotation) = s.segment.rotation(f) {
                 if !rotated.iter().any(|(r, _)| *r == rotation.seed) {
                     rotated.push((rotation.seed, rotation.apply(&q)));
                 }
@@ -2607,7 +2949,7 @@ impl View {
         // clusters of its own (from before generations), or with none, on its own.
         let mut groups: Vec<(u64, Vec<(usize, &SegEntry)>)> = Vec::new();
         for &(o, s) in &with_vectors {
-            let id = s.segment.vector_generation().map_or(0, |g| g.id);
+            let id = s.segment.vector_generation(f).map_or(0, |g| g.id);
             match groups.iter_mut().find(|(g, _)| id != 0 && *g == id) {
                 Some((_, members)) => members.push((o, s)),
                 None => groups.push((id, vec![(o, s)])),
@@ -2645,12 +2987,12 @@ impl View {
                 // needs them (`vector::Among`), and most don't.
                 let by_column = bound.as_ref().is_some_and(|b| s.segment.by_column(b));
                 let share = bound.as_ref().map(|b| s.segment.sample_share(b));
-                let few = EXACT_FILTERED.max(s.segment.vector_count() / 32);
+                let few = EXACT_FILTERED.max(s.segment.vector_count(f) / 32);
                 let allowed = bound.as_ref().filter(|_| share.is_some_and(|f| if by_column { f <= MASKED_SHARE } else { f * docs <= 2.0 * few as f64 })).map(|b| s.segment.matching_kept(b));
                 // Compared exactly, one by one, if that is cheaper than probing clusters for
                 // them (FiQA, a filter of 1%: 0.32 → 0.03 ms): the codes of as many clusters as
                 // the depth of k among the matches takes (`vector::depth_for`).
-                let exact = |matches: usize| match s.segment.vector_budgets().and_then(|(budgets, base, clusters, vectors)| Some((budgets.probes(clusters, vectors, crate::vector::depth_for(k, matches as f64 / docs))?.max(base), clusters, vectors))) {
+                let exact = |matches: usize| match s.segment.vector_budgets(f).and_then(|(budgets, base, clusters, vectors)| Some((budgets.probes(clusters, vectors, crate::vector::depth_for(k, matches as f64 / docs))?.max(base), clusters, vectors))) {
                     Some((probes, clusters, vectors)) => (matches * EXACT_CODES) as f64 <= probes as f64 * vectors as f64 / clusters.max(1) as f64,
                     None => matches <= few,
                 };
@@ -2658,11 +3000,14 @@ impl View {
                     if let Some(p) = &mut top.probed {
                         p.push((ordinal as u32, EXACT));
                     }
-                    for d in a.ones() {
+                    for (i, d) in a.ones().enumerate() {
+                        if (i & 255) == 0 && stop.stopped() {
+                            return;
+                        }
                         if s.deletes.visible(d, self.seq) {
-                            if let Some(key) = s.segment.vector_key(d, &q) {
+                            if let Some(key) = s.segment.vector_key(f, d, &q) {
                                 top.reranked += 1;
-                                top.offer(key, (ordinal as u64) << 32 | d as u64);
+                                top.offer_by(key, (ordinal as u64) << 32 | d as u64, public_key);
                             }
                         }
                     }
@@ -2698,7 +3043,7 @@ impl View {
                 .zip(keeps.iter().zip(&makes))
                 .filter_map(|(part, (keep, make))| {
                     let among = part.bound.as_ref().map(|_| crate::vector::Among { bits: &part.allowed, make: part.lazy.then_some(&**make), share: part.share, kept: part.passing, mask: part.masked });
-                    Some(crate::vector::Member { view: part.s.segment.vector_view()?, ordinal: part.ordinal as u32, keep: &**keep, among })
+                    Some(crate::vector::Member { view: part.s.segment.vector_view(f)?, ordinal: part.ordinal as u32, keep: &**keep, among })
                 })
                 .collect();
             let Some(first) = views.first() else { return };
@@ -2706,15 +3051,15 @@ impl View {
             if let [only] = &views[..] {
                 // (One segment: with one cluster it's compared exactly.)
                 let passing = parts.iter().find(|p| p.ordinal as u32 == only.ordinal).map_or(1.0, |p| p.passing);
-                only.view.search_rotated(&q, qr, only.ordinal, only.keep, only.among, top, nprobe, passing, stop);
+                only.view.search_rotated_by(&q, qr, only.ordinal, only.keep, only.among, top, nprobe, passing, stop, &public_key);
                 return;
             }
             // What the members' filters and deletions keep, of all their vectors.
-            let vectors: f64 = parts.iter().map(|p| p.s.segment.vector_count() as f64).sum();
-            let passing = parts.iter().map(|p| p.passing * p.s.segment.vector_count() as f64).sum::<f64>() / vectors.max(1.0);
-            crate::vector::search_lists(&views, &q, qr, top, nprobe, passing, stop);
+            let vectors: f64 = parts.iter().map(|p| p.s.segment.vector_count(f) as f64).sum();
+            let passing = parts.iter().map(|p| p.passing * p.s.segment.vector_count(f) as f64).sum::<f64>() / vectors.max(1.0);
+            crate::vector::search_lists_by(&views, &q, qr, top, nprobe, passing, stop, &public_key);
         };
-        let vectors: usize = with_vectors.iter().map(|(_, s)| s.segment.vector_count()).sum();
+        let vectors: usize = with_vectors.iter().map(|(_, s)| s.segment.vector_count(f)).sum();
         if groups.len() > 1 && vectors >= PARALLEL_VECTORS {
             // Groups at once, each with its own top k, merged: without a shared threshold each
             // reads a few more vectors at full precision, but the query takes as long as its
@@ -2736,7 +3081,7 @@ impl View {
                     all.extend(p);
                 }
                 for (d2, id) in t.into_sorted() {
-                    top.offer(d2, id);
+                    top.offer_by(d2, id, public_key);
                 }
             }
         } else {
@@ -2744,47 +3089,61 @@ impl View {
                 search(members, &mut top);
             }
         }
-        self.nearest_in_memory(&q, filter, &mut top);
+        self.nearest_in_memory(field, &q, filter, stop, &mut top);
         let (estimated, reranked, probed) = (top.estimated, top.reranked, top.probed.take());
         let found = top.into_sorted().into_iter().map(|(d2, id)| {
             let (key, passage) = self.locate(id);
-            Found { key, passage, score: self.metric.score(d2) }
+            Found { key, passage, score: metric.score(d2) }
         }).collect();
         (found, estimated, reranked, probed)
     }
 
     /// The same as `nearest`, scoring every vector exactly (for checking recall).
     pub fn nearest_exact(&self, q: &[f32], k: usize, filter: Option<&Filter>) -> Vec<Found> {
+        self.nearest_exact_in(0, q, k, filter)
+    }
+
+    /// The same as `nearest_in`, scoring every vector of the field exactly.
+    pub fn nearest_exact_in(&self, field: u16, q: &[f32], k: usize, filter: Option<&Filter>) -> Vec<Found> {
         let mut q = q.to_vec();
-        if k == 0 || self.dims == 0 || q.len() != self.dims || !self.metric.prepare(&mut q) {
+        let Some(&(dims, metric)) = self.vectors.get(field as usize) else { return Vec::new() };
+        if k == 0 || dims == 0 || q.len() != dims || !metric.prepare(&mut q) {
             return Vec::new();
         }
+        let public_key = |id| self.locate(id).0;
         let mut top = crate::vector::Nearest::new(k);
         for (ordinal, s) in self.segments.iter().enumerate() {
             let bound = filter.map(|f| f.bind(&s.segment.attr_columns()));
             let keep = |d: u32| s.deletes.visible(d, self.seq) && bound.as_ref().is_none_or(|b| b.matches(&s.segment.row(d)));
-            s.segment.vector_keys(&q, keep, |d, d2| top.offer(d2, (ordinal as u64) << 32 | d as u64));
+            s.segment.vector_keys(field as usize, &q, keep, |d, d2| top.offer_by(d2, (ordinal as u64) << 32 | d as u64, public_key));
         }
-        self.nearest_in_memory(&q, filter, &mut top);
+        self.nearest_in_memory(field, &q, filter, &crate::stop::Stop::NEVER, &mut top);
         top.into_sorted().into_iter().map(|(d2, id)| {
             let (key, passage) = self.locate(id);
-            Found { key, passage, score: self.metric.score(d2) }
+            Found { key, passage, score: metric.score(d2) }
         }).collect()
     }
 
-    /// The chunks' vectors, scored exactly (by the metric's key: `vector::Metric`).
-    fn nearest_in_memory(&self, q: &[f32], filter: Option<&Filter>, top: &mut crate::vector::Nearest) {
-        let dot = self.metric == Metric::Dot;
+    /// The chunks' vectors of a field, scored exactly (by its metric's key: `vector::Metric`).
+    fn nearest_in_memory(&self, field: u16, q: &[f32], filter: Option<&Filter>, stop: &crate::stop::Stop, top: &mut crate::vector::Nearest) {
+        if stop.stopped() {
+            return;
+        }
+        let public_key = |id| self.locate(id).0;
+        let dot = self.vectors.get(field as usize).is_some_and(|(_, m)| *m == Metric::Dot);
         let scan = |j: usize, c: &Chunk, top: &mut crate::vector::Nearest| {
             let ordinal = ((self.segments.len() + j) as u64) << 32;
             let bound = filter.map(|f| f.bind(&c.index.attr_columns()));
-            for (d, v) in c.index.vectors.iter().enumerate() {
+            for (d, v) in c.index.vectors_of(field as usize).iter().enumerate() {
+                if (d & 255) == 0 && stop.stopped() {
+                    return;
+                }
                 let Some(v) = v else { continue };
                 if !c.deletes.visible(d as u32, self.seq) || bound.as_ref().is_some_and(|b| !b.matches(&c.index.row(d as u32))) {
                     continue;
                 }
                 top.reranked += 1;
-                top.offer(if dot { -crate::vector::dot_f16(q, v) } else { crate::vector::dist2_f16(q, v) }, ordinal | d as u64);
+                top.offer_by(if dot { -crate::vector::dot_f16(q, v) } else { crate::vector::dist2_f16(q, v) }, ordinal | d as u64, public_key);
             }
         };
         let vectors: usize = self.chunks.iter().map(|c| c.index.len()).sum();
@@ -2807,7 +3166,7 @@ impl View {
                 top.estimated += t.estimated;
                 top.reranked += t.reranked;
                 for (d2, id) in t.into_sorted() {
-                    top.offer(d2, id);
+                    top.offer_by(d2, id, public_key);
                 }
             }
         } else {
@@ -2832,12 +3191,18 @@ impl View {
     /// A chunk, scored exhaustively.
     #[allow(clippy::too_many_arguments)]
     /// Scores a chunk's passages for `groups`, the first `required` of which each must have a term.
-    fn search_memory(&self, c: &Chunk, ordinal: u64, groups: &[Vec<(u8, String, f32)>], required: usize, caches: &[[f32; 256]], filter: Option<&Filter>, top: &mut TopK) {
+    fn search_memory(&self, c: &Chunk, ordinal: u64, groups: &[Vec<(u8, String, f32)>], required: usize, caches: &[[f32; 256]], filter: Option<&Filter>, stop: &crate::stop::Stop, top: &mut TopK) {
+        if stop.stopped() {
+            return;
+        }
         // Term at a time into an array (a chunk is small, and every posting of it is scored).
         let n = c.index.len();
         let mut scores = vec![0f32; n];
         let mut matched = crate::search::Groups::new(if required > 0 { n } else { 0 });
         for (g, group) in groups.iter().enumerate() {
+            if stop.stopped() {
+                return;
+            }
             for (f, t, w) in group {
                 let Some(p) = c.index.get(*f, t) else { continue };
                 let sparse = self.analyzers[*f as usize].sparse;
@@ -2856,6 +3221,9 @@ impl View {
         let bound = filter.map(|f| f.bind(&c.index.attr_columns()));
         let ordinal = ordinal << 32;
         for (d, &s) in scores.iter().enumerate() {
+            if (d & 1023) == 0 && stop.stopped() {
+                return;
+            }
             if s > 0.0 && top.threshold().is_none_or(|t| s >= t) && (required == 0 || matched.count(d) == need) && c.deletes.visible(d as u32, self.seq) && bound.as_ref().is_none_or(|b| b.matches(&c.index.row(d as u32))) {
                 top.offer_item(s, ordinal | d as u64, c.index.keys[d]);
             }
@@ -2992,9 +3360,12 @@ fn log_records(log: &[u8]) -> std::io::Result<(&[u8], u32)> {
     Ok((log, 1))
 }
 
-fn write_log_header(wal: &mut BufWriter<File>) -> std::io::Result<()> {
+/// A log's header, for an index of `fields` vector fields: of format 7 for one, whatever its
+/// metric (the manifest says how its vectors are taken), and of `FORMAT` for several (its
+/// records can hold several vectors, which a build that reads 7 or 8 can't take).
+fn write_log_header(wal: &mut BufWriter<File>, fields: usize) -> std::io::Result<()> {
     wal.write_all(WAL_MAGIC)?;
-    wal.write_all(&COSINE_FORMAT.to_le_bytes())?;
+    wal.write_all(&if fields > 1 { FORMAT } else { COSINE_FORMAT }.to_le_bytes())?;
     wal.flush()
 }
 
@@ -3004,13 +3375,13 @@ fn read_only() -> std::io::Error {
 
 /// The segments a manifest names, opened, with their deletions; the next segment id; the
 /// fields' analyzers (plain for a manifest from before analyzers); the index's identity; and
-/// how its vectors are compared (cosine for a manifest that doesn't say: every one before
-/// format 8).
+/// how each of its vector fields' vectors are compared (one field, cosine's, for a manifest that
+/// doesn't say: every one before format 8; one of another metric in format 8; several in 9).
 #[allow(clippy::type_complexity)]
-fn read_manifest(dir: &Path) -> std::io::Result<(Vec<(u64, Segment, Bitmap, u64)>, u64, Vec<Analyzer>, u128, Metric)> {
+fn read_manifest(dir: &Path) -> std::io::Result<(Vec<(u64, Segment, Bitmap, u64)>, u64, Vec<Analyzer>, u128, Vec<Metric>)> {
     let mut segments = Vec::new();
     let mut analyzers = Vec::new();
-    let mut metric: Option<Metric> = None;
+    let mut metrics: Option<Vec<Metric>> = None;
     let text = match std::fs::read_to_string(dir.join(MANIFEST)) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -3025,7 +3396,7 @@ fn read_manifest(dir: &Path) -> std::io::Result<(Vec<(u64, Segment, Bitmap, u64)
                     }
                 }
             }
-            return Ok((segments, 1, analyzers, 0, Metric::Cosine));
+            return Ok((segments, 1, analyzers, 0, vec![Metric::Cosine]));
         }
         Err(e) => return Err(e),
     };
@@ -3080,8 +3451,16 @@ fn read_manifest(dir: &Path) -> std::io::Result<(Vec<(u64, Segment, Bitmap, u64)
                     analyzers = codes.split_whitespace().map(|c| Analyzer::from_code(c).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("unknown analyzer {c:?} in {}", dir.display())))).collect::<std::io::Result<_>>()?;
                 }
                 // Format 8: how vectors are compared, when it isn't by cosine.
-                Some(("metric", name)) if metric.is_none() && version >= 8 => {
-                    metric = Some(Metric::from_name(name).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("unknown metric {name:?} in {}", dir.display())))?);
+                Some(("metric", name)) if metrics.is_none() && version >= 8 => {
+                    metrics = Some(vec![Metric::from_name(name).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("unknown metric {name:?} in {}", dir.display())))?]);
+                }
+                // Format 9: how each of several vector fields' vectors are compared.
+                Some(("vectors", names)) if metrics.is_none() && version >= 9 => {
+                    let named = names.split(' ').map(|name| Metric::from_name(name).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("unknown metric {name:?} in {}", dir.display())))).collect::<std::io::Result<Vec<_>>>()?;
+                    if named.is_empty() || named.len() > MAX_VECTOR_FIELDS {
+                        return Err(invalid());
+                    }
+                    metrics = Some(named);
                 }
                 // "segment ID", or from format 7 "segment ID N": its deletions are in the file
                 // numbered N (`del_path`).
@@ -3113,11 +3492,21 @@ fn read_manifest(dir: &Path) -> std::io::Result<(Vec<(u64, Segment, Bitmap, u64)
     let next_id = next_id.filter(|n| *n > ids.iter().copied().max().unwrap_or(0)).ok_or_else(invalid)?;
     // Vectors are stored for one metric and mean something else under another: a segment of
     // another than the index's (a file from elsewhere) is refused, not searched.
-    let metric = metric.unwrap_or_default();
-    if let Some((id, other)) = segments.iter().find_map(|(id, s, _, _)| s.vector_metric().filter(|m| *m != metric).map(|m| (*id, m))) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("segment {id} in {} holds vectors compared by {}; the index's are compared by {}", dir.display(), other.name(), metric.name())));
+    // The same for each vector field; and a segment of a field the index doesn't have is
+    // refused too.
+    let metrics = metrics.unwrap_or_else(|| vec![Metric::Cosine]);
+    for (id, s, _, _) in &segments {
+        for f in 0..s.vector_fields() {
+            let Some(other) = s.vector_metric(f) else { continue };
+            match metrics.get(f) {
+                Some(&metric) if metric == other => {}
+                Some(&metric) if metrics.len() == 1 => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("segment {id} in {} holds vectors compared by {}; the index's are compared by {}", dir.display(), other.name(), metric.name()))),
+                Some(&metric) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("segment {id} in {} holds vectors of field {f} compared by {}; the index's are compared by {}", dir.display(), other.name(), metric.name()))),
+                None => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("segment {id} in {} holds vectors of field {f}; the index has {} vector field{}", dir.display(), metrics.len(), if metrics.len() == 1 { "" } else { "s" }))),
+            }
+        }
     }
-    Ok((segments, next_id, analyzers, index_id, metric))
+    Ok((segments, next_id, analyzers, index_id, metrics))
 }
 
 /// An identity for a new index: 128 bits no other index will have. From the hasher's keys,
@@ -3349,7 +3738,7 @@ mod durability_tests {
         let before = std::fs::read(path.join(MANIFEST)).unwrap();
         let logs = log_files(&path).unwrap();
         // Models an opener whose pre-lock schema became stale while another writer grew it.
-        assert!(Index::open_validated(&path, 1, || Err(std::io::Error::other("schema changed"))).is_err());
+        assert!(Index::open_validated(&path, 1, None, || Err(std::io::Error::other("schema changed"))).is_err());
         assert_eq!(std::fs::read(path.join(MANIFEST)).unwrap(), before);
         assert_eq!(log_files(&path).unwrap(), logs);
         let ix = Index::open(&path, 2).unwrap();
@@ -3418,5 +3807,39 @@ mod durability_tests {
                 std::fs::remove_dir_all(path).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn malformed_wal_records_do_not_panic() {
+        // Truncated PUT, DELETE, attributes, vector, and oversized lengths return None cleanly.
+        for bad in [
+            &[][..],
+            &[PUT],
+            &[PUT, 1, 2, 3],
+            &[DELETE],
+            &[DELETE, 1, 2],
+            // Valid PUT header with 1 passage, truncated passage fields / text length
+            &[PUT, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+            &[PUT, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0xff, 0xff, 0xff, 0x7f],
+            // Valid PUT with 0 passages, 1 attr, truncated attr name/value
+            &[PUT, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 10, 0],
+            // Valid PUT with 0 passages, 0 attrs, vector flag = 1, truncated vector length/data
+            &[PUT, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0],
+        ] {
+            assert!(decode(bad, FORMAT).is_none(), "{bad:?}");
+        }
+        // A BATCH record whose inner length points past the end stops replay cleanly.
+        let path = std::env::temp_dir().join(format!("hinny-malformed-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut ix = Index::open(&path, 1).unwrap();
+        let bad_batch = [BATCH, 1, 0, 0, 0, 99, 0, 0, 0, PUT];
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(bad_batch.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&crc32fast::hash(&bad_batch).to_le_bytes());
+        frame.extend_from_slice(&bad_batch);
+        assert_eq!(ix.replay((&frame, FORMAT), None).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(ix.versions().len(), 0);
+        drop(ix);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

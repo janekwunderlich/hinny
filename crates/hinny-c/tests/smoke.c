@@ -54,7 +54,33 @@ int main(int argc, char **argv) {
     hinny_free_string(typing);
     check(hinny_upsert(docs, "{\"key\": 2, \"text\": {\"body\": \"Tax return, filed in March\"}, \"ints\": {\"year\": 2024}}", taxes, 4, &error) == 0, "upsert 2 again", error);
 
+    /* A page of results; a document whole; its vector taken away. */
+    char *page = hinny_query(docs, "{\"filter\": {\"exists\": \"year\"}, \"order_by\": {\"attribute\": \"year\"}, \"offset\": 1, \"limit\": 1}", NULL, 0, &error);
+    check(page != NULL && strstr(page, "\"key\":1") != NULL && strstr(page, "\"key\":2") == NULL, "offset", error);
+    hinny_free_string(page);
+    char *whole = hinny_document(docs, 2, &error);
+    check(whole != NULL && strstr(whole, "\"version\":0") != NULL && strstr(whole, "\"vector\":[") != NULL, "document", error);
+    hinny_free_string(whole);
+    check(hinny_document(docs, 99, &error) == NULL && error == NULL, "no such document", error);
+    check(hinny_patch(docs, 2, "{\"clear_vector\": true}", NULL, &error) == 1, "clear_vector", error);
+    whole = hinny_document(docs, 2, &error);
+    check(whole != NULL && strstr(whole, "\"vector\"") == NULL, "the vector is gone", error);
+    hinny_free_string(whole);
+
     check(hinny_sync(docs, &error) == 0, "sync", error);
+    char *exp = hinny_explain(docs, "{\"text\": \"lease\"}", query, 4, &error);
+    check(exp != NULL && strstr(exp, "\"fusion\"") != NULL, "explain", error);
+    hinny_free_string(exp);
+    char *schema = hinny_namespace_schema(docs, &error);
+    check(schema != NULL && strstr(schema, "\"body\"") != NULL, "schema", error);
+    hinny_free_string(schema);
+    char *versions = hinny_versions(docs, &error);
+    check(versions != NULL && strstr(versions, "\"1\":0") != NULL, "versions", error);
+    hinny_free_string(versions);
+    hinny_namespace *ro = hinny_namespace_open_read_only(db, "docs", &error);
+    check(ro != NULL && hinny_count(ro, NULL, &error) == 2, "open_read_only", error);
+    check(hinny_namespace_refresh(ro, &error) == 0, "refresh", error);
+    hinny_namespace_close(ro);
     char *stats = hinny_stats(docs, &error);
     check(stats != NULL && strstr(stats, "\"documents\":2") != NULL, "stats", error);
     hinny_free_string(stats);

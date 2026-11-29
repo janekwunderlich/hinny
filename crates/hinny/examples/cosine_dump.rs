@@ -81,7 +81,7 @@ fn main() {
         ix.flush_passages = 10_000_000;
         for (i, v) in vectors.iter().enumerate() {
             let attrs = vec![("group".into(), Value::Int((i % 50) as i64)), ("bucket".into(), Value::Int((i % 10) as i64)), ("half".into(), Value::Int((i % 2) as i64)), ("rare".into(), Value::Int((i % 1000) as i64))];
-            ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![vec![format!("doc {i}")]], attrs, vector: Some(v.clone()) }).unwrap();
+            ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![vec![format!("doc {i}")]], attrs, vectors: vec![(0, v.clone())] }).unwrap();
             if i % 18_000 == 17_999 {
                 ix.checkpoint().unwrap();
             }
@@ -112,7 +112,7 @@ fn main() {
         ix.auto_merge = false;
         ix.flush_passages = 10_000_000;
         for (i, v) in docs.iter().enumerate() {
-            ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![], attrs: vec![], vector: Some(v.clone()) }).unwrap();
+            ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, v.clone())] }).unwrap();
         }
         ix.checkpoint().unwrap();
         writeln!(out, "b: {} segments, {:?} generations, {} clusters", ix.stats().segments, ix.stats().vector_generations, ix.stats().vector_clusters).unwrap();

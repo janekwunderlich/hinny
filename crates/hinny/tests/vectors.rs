@@ -52,7 +52,7 @@ fn approximate_search_finds_what_exact_search_finds() {
     ix.auto_merge = false;
     ix.flush_passages = 1_000_000;
     for (i, v) in vectors.iter().enumerate() {
-        ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![vec![format!("doc {i}")]], attrs: vec![("group".into(), Value::Int((i % 50) as i64))], vector: Some(v.clone()) }).unwrap();
+        ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![vec![format!("doc {i}")]], attrs: vec![("group".into(), Value::Int((i % 50) as i64))], vectors: vec![(0, v.clone())] }).unwrap();
         // Three segments, and the rest in memory.
         if i % 9000 == 8999 {
             ix.checkpoint().unwrap();
@@ -107,8 +107,8 @@ fn wrong_dimensions_are_refused() {
     let dir = std::env::temp_dir().join(format!("hinny-vectors-dims-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut ix = Index::open(&dir, 1).unwrap();
-    ix.upsert(&Doc { key: 1, version: 1, passages: vec![], attrs: vec![], vector: Some(vec![1.0, 0.0, 0.0]) }).unwrap();
-    assert!(ix.upsert(&Doc { key: 2, version: 1, passages: vec![], attrs: vec![], vector: Some(vec![1.0, 0.0]) }).is_err());
+    ix.upsert(&Doc { key: 1, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, vec![1.0, 0.0, 0.0])] }).unwrap();
+    assert!(ix.upsert(&Doc { key: 2, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, vec![1.0, 0.0])] }).is_err());
     assert_eq!(ix.nearest(&[1.0, 0.1, 0.0], 5, None, 4).len(), 1);
     drop(ix);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -123,7 +123,7 @@ fn without_vectors_and_mixed_segments() {
     let mut rng = Rng(7);
     let (vecs, _) = data(300, &mut rng);
     let mut index = Index::open(&dir, 1).unwrap();
-    let doc = |k: u64, v: Option<Vec<f32>>| Doc { key: k, version: 1, passages: vec![vec![format!("item {k}")]], attrs: vec![], vector: v };
+    let doc = |k: u64, v: Option<Vec<f32>>| Doc { key: k, version: 1, passages: vec![vec![format!("item {k}")]], attrs: vec![], vectors: v.map(|v| (0, v)).into_iter().collect() };
     for k in 0..300u64 {
         // Every third without a vector.
         index.upsert(&doc(k, (k % 3 != 0).then(|| vecs[k as usize].clone()))).unwrap();
@@ -161,7 +161,7 @@ fn calibrated_budget_keeps_diffuse_data_exact() {
     let vecs: Vec<Vec<f32>> = (0..20_000).map(|_| (0..dims).map(|_| rng.normal()).collect()).collect();
     let mut ix = Index::open(&dir, 1).unwrap();
     for (k, v) in vecs.iter().enumerate() {
-        ix.upsert(&Doc { key: k as u64, version: 1, passages: vec![], attrs: vec![], vector: Some(v.clone()) }).unwrap();
+        ix.upsert(&Doc { key: k as u64, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, v.clone())] }).unwrap();
     }
     ix.checkpoint().unwrap();
     let queries: Vec<Vec<f32>> = (0..50).map(|_| (0..dims).map(|_| rng.normal()).collect()).collect();
@@ -190,7 +190,7 @@ fn exact_filtered_searches_build_no_scan_caches() {
     ix.auto_merge = false;
     for (key, v) in vectors.iter().enumerate() {
         let attrs = vec![("rare".to_string(), Value::Int((key % 500 == 0) as i64))];
-        ix.upsert(&Doc { key: key as u64, version: 1, passages: vec![vec!["x".into()]], attrs, vector: Some(v.clone()) }).unwrap();
+        ix.upsert(&Doc { key: key as u64, version: 1, passages: vec![vec!["x".into()]], attrs, vectors: vec![(0, v.clone())] }).unwrap();
         if key % 2000 == 1999 {
             ix.checkpoint().unwrap();
         }
@@ -229,7 +229,7 @@ fn vector_work_and_misses_are_counted() {
         let attrs = vec![("half".to_string(), Value::Int((key % 2) as i64))];
         // Every 10th without a vector.
         let vector = (key % 10 != 9).then(|| vectors[key].clone());
-        ix.upsert(&Doc { key: key as u64, version: 1, passages: vec![vec!["x".into()]], attrs, vector }).unwrap();
+        ix.upsert(&Doc { key: key as u64, version: 1, passages: vec![vec!["x".into()]], attrs, vectors: vector.map(|v| (0, v)).into_iter().collect() }).unwrap();
     };
     // In memory only: every live vector compared once, filtered ones and deleted ones not at all.
     for key in 0..3000 {
@@ -302,7 +302,7 @@ fn filtered_and_deep_searches_keep_their_recall() {
     ix.flush_bytes = 1 << 40;
     for (i, v) in vectors.iter().enumerate() {
         let attrs = vec![("rand".into(), Value::Int((rng.next() % 1000) as i64)), ("side".into(), Value::Int(rank(along(v))))];
-        ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![vec![String::new()]], attrs, vector: Some(v.clone()) }).unwrap();
+        ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![vec![String::new()]], attrs, vectors: vec![(0, v.clone())] }).unwrap();
     }
     ix.checkpoint().unwrap();
     assert_eq!(ix.stats().segments, 1);

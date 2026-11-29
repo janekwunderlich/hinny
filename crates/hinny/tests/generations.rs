@@ -35,7 +35,7 @@ fn dir(name: &str) -> std::path::PathBuf {
 
 fn put(ix: &mut Index, first: u64, vs: &[Vec<f32>]) {
     for (i, v) in vs.iter().enumerate() {
-        ix.upsert(&Doc { key: first + i as u64, version: 1, passages: vec![], attrs: vec![], vector: Some(v.clone()) }).unwrap();
+        ix.upsert(&Doc { key: first + i as u64, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, v.clone())] }).unwrap();
     }
     ix.checkpoint().unwrap();
 }

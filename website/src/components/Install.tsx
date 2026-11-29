@@ -63,7 +63,7 @@ export function PrimaryAction() {
           <span aria-hidden="true" {...stylex.props(styles.ring)} />
           {GITHUB_URL ? (
             <ExternalLink href={GITHUB_URL} {...stylex.props(link.quiet, focus.ring)}>
-              {UNRELEASED} · v0.3.0
+              {UNRELEASED} · v0.4.0
             </ExternalLink>
           ) : (
             UNRELEASED
@@ -97,7 +97,7 @@ function InstallCommand() {
 /** How to get the alpha from the repository, until packages are published. */
 const FROM_SOURCE = [
   { name: 'Python', lang: 'shell' as const, code: `git clone ${GITHUB_URL}\npip install ./hinny/bindings/python   # builds the wheel with Rust 1.89+` },
-  { name: 'Rust', lang: 'shell' as const, code: `# Cargo.toml\n[dependencies]\nhinny = { git = "${GITHUB_URL}", tag = "v0.3.0" }` },
+  { name: 'Rust', lang: 'shell' as const, code: `# Cargo.toml\n[dependencies]\nhinny = { git = "${GITHUB_URL}", tag = "v0.4.0" }` },
   { name: 'Node.js', lang: 'shell' as const, code: `git clone ${GITHUB_URL}\ncd hinny/bindings/node && npm ci && npm run build` },
 ]
 
@@ -108,7 +108,7 @@ export function InstallNotes() {
       <>
         <Callout>
           <P>
-            <Strong>{UNRELEASED}.</Strong> Hinny is an alpha (v0.3.0): APIs and file formats can still change. The <InlineCode>hinny</InlineCode> packages on crates.io, PyPI, and npm are empty <InlineCode>0.0.1</InlineCode> placeholders. Build from{' '}
+            <Strong>{UNRELEASED}.</Strong> Hinny is an alpha (v0.4.0): APIs and file formats can still change. The <InlineCode>hinny</InlineCode> packages on crates.io, PyPI, and npm are empty <InlineCode>0.0.1</InlineCode> placeholders. Build from{' '}
             {GITHUB_URL ? (
               <ExternalLink href={GITHUB_URL} {...stylex.props(link.inline, focus.ring)}>
                 the GitHub repository

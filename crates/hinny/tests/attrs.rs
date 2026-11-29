@@ -41,7 +41,7 @@ fn doc(rng: &mut Rng, key: u64) -> Doc {
     if !labels.is_empty() {
         attrs.push(("labels".to_string(), Value::Tags(labels)));
     }
-    Doc { vector: None, key, version: 1, passages: vec![vec![text.join(" ")]], attrs }
+    Doc { vectors: Vec::new(), key, version: 1, passages: vec![vec![text.join(" ")]], attrs }
 }
 
 fn attr<'a>(attrs: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
@@ -82,6 +82,8 @@ fn strings<'a>(attrs: &'a [(String, Value)], name: &str) -> Vec<&'a str> {
 
 fn passes(attrs: &[(String, Value)], f: &Filter) -> bool {
     match f {
+        Filter::Above(n, lo) => attr(attrs, n).and_then(number).is_some_and(|x| x > *lo as f64),
+        Filter::Below(n, hi) => attr(attrs, n).and_then(number).is_some_and(|x| x < *hi as f64),
         Filter::Range(n, lo, hi) => attr(attrs, n).and_then(number).is_some_and(|x| lo.is_none_or(|lo| x >= lo as f64) && hi.is_none_or(|hi| x <= hi as f64)),
         Filter::FloatRange(n, lo, hi) => attr(attrs, n).and_then(number).is_some_and(|x| lo.is_none_or(|lo| x >= lo) && hi.is_none_or(|hi| x <= hi)),
         Filter::Eq(n, v) if number(v).is_some() => attr(attrs, n).and_then(number).is_some_and(|x| Some(x) == number(v)),
@@ -217,7 +219,7 @@ fn attribute_queries_keep_the_first_items_in_order() {
             }
         };
         let passages = (0..1 + rng.next() % 5).map(|p| vec![format!("passage {p}")]).collect();
-        ix.upsert(&Doc { key, version: rng.next() >> 1, passages, attrs, vector: None }).unwrap();
+        ix.upsert(&Doc { key, version: rng.next() >> 1, passages, attrs, vectors: Vec::new() }).unwrap();
         live.insert(key, date);
     };
     // The order asked for, the old way: every live item's stored attributes sorted, each item once.
@@ -311,7 +313,7 @@ fn ordered_queries_find_the_first_items_without_reading_every_passage() {
                 attrs.push(("some".to_string(), Value::Int((rng.next() % 5000) as i64)));
             }
             let passages = (0..1 + (rng.next() % 8 == 0) as usize).map(|p| vec![format!("passage {p}")]).collect();
-            ix.upsert(&Doc { key, version: 1, passages, attrs: attrs.clone(), vector: None }).unwrap();
+            ix.upsert(&Doc { key, version: 1, passages, attrs: attrs.clone(), vectors: Vec::new() }).unwrap();
             live.insert(key, attrs);
         }
         // Three segments of several zones, and the last round in memory.
@@ -556,7 +558,7 @@ fn floats_filter_order_and_count_as_numbers() {
             if rng.next() % 5 != 0 {
                 attrs.push(("score".to_string(), Value::Float(score)));
             }
-            ix.upsert(&Doc { key, version: 1, passages: vec![vec![format!("doc {key}")]], attrs: attrs.clone(), vector: None }).unwrap();
+            ix.upsert(&Doc { key, version: 1, passages: vec![vec![format!("doc {key}")]], attrs: attrs.clone(), vectors: Vec::new() }).unwrap();
             // −0.0 is kept as 0.0.
             for (_, v) in &mut attrs {
                 if *v == Value::Float(0.0) {
