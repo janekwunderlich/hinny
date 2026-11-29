@@ -387,10 +387,16 @@ test('reopening a database', () => {
   throws(() => snap.count(), 'ERR_HINNY_CLOSED')
   throws(() => db2.namespace('docs', SCHEMA), 'ERR_HINNY_CLOSED')
   {
-    using third = new Database(dir).namespace('docs', SCHEMA)
+    const third = new Database(dir).namespace('docs', SCHEMA)
     assert.deepEqual(keys(third.query(q)), before)
+    if (typeof Symbol.dispose === 'symbol') {
+      third[Symbol.dispose]()
+    } else {
+      third.close()
+    }
+    assert.equal(third.closed, true)
   }
-  // `using` closed it.
+  // `Symbol.dispose` closed it.
   const fourth = db.namespace('docs', SCHEMA)
   assert.equal(fourth.size, 4)
   // A schema can grow, but not change.
