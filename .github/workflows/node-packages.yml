@@ -83,22 +83,14 @@ jobs:
           path: bindings/node/artifacts
           pattern: node-addon-*
           merge-multiple: false
-      - name: Stage native loader and platform packages
+      - name: Stage native loader and platform binaries
         working-directory: bindings/node
         run: |
           cp artifacts/node-addon-x86_64-unknown-linux-gnu/native.js ./native.js
-          mkdir -p artifacts-bin
-          find artifacts -name '*.node' -exec cp {} artifacts-bin/ \;
-          npx napi create-npm-dirs
-          npx napi artifacts -d artifacts-bin
-      - name: Publish platform packages and hinny
+          find artifacts -name '*.node' -exec cp {} ./ \;
+          ls -lh *.node native.js
+      - name: Publish hinny
         working-directory: bindings/node
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          for dir in npm/*; do
-            if [ -f "$dir/package.json" ]; then
-              (cd "$dir" && npm publish --provenance --access public)
-            fi
-          done
-          npm publish --provenance --access public
+        run: npm publish --provenance --access public

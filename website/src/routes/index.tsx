@@ -10,7 +10,8 @@ import { Link } from '#/components/Link'
 import { Hinny } from '#/components/Mascot'
 import { EngineCards } from '#/components/Topology'
 import { a11y, focus, frame, link, text } from '#/components/styles'
-import { ANNOUNCE, SITE_URL, UNRELEASED } from '#/data/site'
+import { ANNOUNCE, RELEASED, SITE_URL, UNRELEASED } from '#/data/site'
+import { posts } from '#/news'
 import { colors, media, radii, sizes, space, type } from '../tokens.stylex'
 
 export const Route = createFileRoute('/')({
@@ -23,8 +24,42 @@ const wordIn = stylex.keyframes({ from: { opacity: 0, transform: 'translateY(45%
 const HEADLINE = 'Hybrid search inside your process.'
 
 const styles = stylex.create({
-  // The hero: one large line, a paragraph, the actions; centred.
+  // The hero: a top release card, one large line, a paragraph, the actions; centred.
   hero: { display: 'grid', justifyItems: 'center', gap: space.x6, textAlign: 'center', paddingTop: space.section, paddingBottom: space.section },
+  releasePill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space.x3,
+    maxWidth: '100%',
+    paddingBlock: '7px',
+    paddingInlineStart: space.x3,
+    paddingInlineEnd: space.x4,
+    borderRadius: radii.pill,
+    borderWidth: sizes.hair,
+    borderStyle: 'solid',
+    borderColor: { default: colors.line, ':hover': colors.lineStrong },
+    backgroundColor: { default: colors.surface, ':hover': colors.raised },
+    textDecorationLine: 'none',
+    color: colors.fg,
+    fontSize: type.meta,
+    lineHeight: '20px',
+    transitionProperty: 'background-color, border-color',
+    transitionDuration: '150ms',
+  },
+  releaseTag: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    fontWeight: 600,
+    whiteSpace: 'nowrap',
+  },
+  releaseDot: { width: '7px', height: '7px', borderRadius: '50%', backgroundColor: colors.accent, flexShrink: 0 },
+  releaseTitle: {
+    color: colors.muted,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
   heroTitle: { maxWidth: '13em', perspective: '1200px' },
   word: { display: 'inline-block', transformOrigin: '50% 100%', animationName: wordIn, animationDuration: '800ms', animationTimingFunction: 'cubic-bezier(0.2, 0.7, 0.2, 1)', animationFillMode: 'both' },
   heroLede: { maxWidth: '40em', textWrap: 'balance' },
@@ -59,9 +94,20 @@ function Tick() {
 /** The home page, laid out like the announcement it replaced: the hero, the kinds of search,
  * inside the engine, the name, and where to start. */
 function Home() {
+  const [latest] = posts
   return (
     <>
       <section {...stylex.props(frame.page, styles.hero)}>
+        {latest && (
+          <Link to="/news/$slug" params={{ slug: latest.slug }} {...stylex.props(styles.releasePill, focus.ring, motion.rise)}>
+            <span {...stylex.props(styles.releaseTag)}>
+              <span aria-hidden="true" {...stylex.props(styles.releaseDot)} />
+              {latest.short}
+            </span>
+            <span {...stylex.props(styles.releaseTitle)}>{latest.title.replace(`${latest.short}: `, '')}</span>
+            <Chevron />
+          </Link>
+        )}
         <span {...stylex.props(motion.pop)}>
           <Hinny size={96} coat="iris" follow />
         </span>
@@ -123,10 +169,17 @@ function Home() {
         </h2>
         <div {...stylex.props(styles.startCards)}>
           <div {...stylex.props(styles.card)}>
-            <h3 {...stylex.props(text.h3)}>Build from source</h3>
-            <p {...stylex.props(text.body)}>Clone the repo, run a query in five lines, and read how the storage engine works.</p>
+            <h3 {...stylex.props(text.h3)}>{RELEASED ? 'Install in one command' : 'Build from source'}</h3>
+            <p {...stylex.props(text.body)}>
+              {RELEASED ? 'Install from crates.io, PyPI, or npm, run a query in five lines, and read how the storage engine works.' : 'Clone the repo, run a query in five lines, and read how the storage engine works.'}
+            </p>
             <ul {...stylex.props(styles.checks)}>
-              {['In-process on memory-mapped local files', 'Rust, Python, Node.js, C, plus optional HTTP server', 'Dual-licensed MIT / Apache-2.0', UNRELEASED].map((c) => (
+              {[
+                'In-process on memory-mapped local files',
+                'Rust, Python, Node.js, C, plus optional HTTP server',
+                'Dual-licensed MIT / Apache-2.0',
+                RELEASED ? 'Published on crates.io, PyPI, and npm' : UNRELEASED,
+              ].map((c) => (
                 <li key={c} {...stylex.props(styles.check)}>
                   <Tick />
                   {c}

@@ -3,7 +3,7 @@ import { useRouterState } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
 import { Button, Dialog, DialogTrigger, Disclosure, DisclosurePanel, Heading, Menu, MenuTrigger, Modal, ModalOverlay, Popover } from 'react-aria-components'
 import { NAV, type NavItem, type NavLink } from '#/data/nav'
-import { ANNOUNCE, GITHUB_URL, NAME, UNRELEASED } from '#/data/site'
+import { ANNOUNCE, GITHUB_URL, NAME, RELEASED, UNRELEASED } from '#/data/site'
 import { colors, media, radii, sizes, space, type } from '../tokens.stylex'
 import { Logo } from './Brand'
 import { Caret, button } from './Button'
@@ -269,7 +269,7 @@ function PhoneMenu() {
                     GitHub
                   </ExternalLink>
                 )}
-                <p {...stylex.props(text.meta, text.center)}>{UNRELEASED}</p>
+                {!RELEASED && <p {...stylex.props(text.meta, text.center)}>{UNRELEASED}</p>}
               </div>
             </div>
           </Dialog>

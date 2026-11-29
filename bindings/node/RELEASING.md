@@ -1,8 +1,8 @@
 # Releasing the Node.js package
 
-`hinny` uses `@napi-rs/cli` to distribute prebuilt N-API 6 native addons as optional
-platform-specific packages (`hinny-darwin-arm64`, `hinny-darwin-x64`, `hinny-linux-x64-gnu`,
-`hinny-linux-arm64-gnu`) alongside the main `hinny` package.
+`hinny` uses `@napi-rs/cli` to build prebuilt N-API 6 native addons (`hinny.darwin-arm64.node`,
+`hinny.darwin-x64.node`, `hinny.linux-x64-gnu.node`, `hinny.linux-arm64-gnu.node`) and bundles
+them directly inside the `hinny` npm package so `native.js` loads the matching binary locally.
 
 ## What gets built
 
@@ -29,6 +29,5 @@ npm test
 `gh workflow run node-packages.yml` without publishing):
 
 1. Configure npm Trusted Publishing or add `NPM_TOKEN` in the GitHub Actions `npm` environment.
-2. Bump `version` in `bindings/node/Cargo.toml` and `bindings/node/package.json` (including all
-   four `optionalDependencies` entries so they match).
+2. Bump `version` in `bindings/node/Cargo.toml` and `bindings/node/package.json`.
 3. Commit, tag `v<version>` (or `node-v<version>`), and push the tag.
