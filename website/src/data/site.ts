@@ -8,21 +8,18 @@ export const NAME = 'Hinny'
 export const DOMAIN = 'hinny.dev'
 export const SITE_URL = `https://${DOMAIN}`
 
-/** False until the packages are published. While it is false, every place that would show an
- * install command says the alpha builds from source instead: the `hinny` names on crates.io,
- * PyPI and npm hold empty 0.0.1 placeholders. Flip it to true once real packages are up and the
- * commands below appear. */
-export const RELEASED: boolean = false
+/** True once packages are published to crates.io, PyPI, and npm. */
+export const RELEASED: boolean = true
 
 /** The public source repository: linked from the header, footer and docs. Empty hides every
  * GitHub link. */
 export const GITHUB_URL: string = 'https://github.com/janekwunderlich/hinny'
 
-/** What to type once RELEASED is true. The Node.js binding (bindings/node) is not published to
- * npm, so it has no line here. */
+/** What to type once RELEASED is true. */
 export const INSTALL = [
   { name: 'Python', command: 'pip install hinny' },
   { name: 'Rust', command: 'cargo add hinny' },
+  { name: 'Node.js', command: 'npm install hinny' },
 ] as const
 
 /** The state every install slot shows while RELEASED is false. */

@@ -97,6 +97,9 @@ pub enum Filter {
     /// Numbers from `min` to `max`, inclusive; either end open. (On a column of integers, the
     /// integers between them.)
     FloatRange(String, Option<f64>, Option<f64>),
+    /// Strict lower or upper integer endpoint, resolved against the numeric column kind.
+    Above(String, i64),
+    Below(String, i64),
     Prefix(String, String),
     Contains(String, String),
     /// The whole string matches a pattern: `*` is any run of characters (none too), `?` any one
@@ -143,12 +146,12 @@ impl Filter {
 
     /// Integers above `x` (none, past the largest).
     pub fn above(name: String, x: i64) -> Filter {
-        x.checked_add(1).map_or_else(Filter::nothing, |low| Filter::Range(name, Some(low), None))
+        Filter::Above(name, x)
     }
 
     /// Integers below `x` (none, past the smallest).
     pub fn below(name: String, x: i64) -> Filter {
-        x.checked_sub(1).map_or_else(Filter::nothing, |high| Filter::Range(name, None, Some(high)))
+        Filter::Below(name, x)
     }
 
     /// Resolves names against a source's columns (name, kind).
@@ -182,6 +185,28 @@ impl Filter {
                 None => Bound::Or(Vec::new()),
             },
             Filter::In(n, vs) => Bound::In(stored(find(n)), vs.iter().filter_map(|v| held(find(n), v)).collect()),
+            Filter::Above(n, x) | Filter::Below(n, x) => {
+                let above = matches!(self, Filter::Above(..));
+                let Some((i, kind)) = find(n) else { return Bound::Or(Vec::new()) };
+                let value = match kind {
+                    Kind::Float => {
+                        // An integer outside f64's exact range can round onto the accepted side.
+                        let rounded = *x as f64;
+                        let code = float_code(rounded);
+                        let order = (rounded as i128).cmp(&i128::from(*x));
+                        if above && order.is_gt() { return Bound::Range(Some(i), Some(code), None); }
+                        if !above && order.is_lt() { return Bound::Range(Some(i), None, Some(code)); }
+                        code
+                    }
+                    Kind::Int => *x,
+                    _ => return Bound::Or(Vec::new()),
+                };
+                match (above, value.checked_add(1), value.checked_sub(1)) {
+                    (true, Some(lo), _) => Bound::Range(Some(i), Some(lo), None),
+                    (false, _, Some(hi)) => Bound::Range(Some(i), None, Some(hi)),
+                    _ => Bound::Or(Vec::new()),
+                }
+            }
             Filter::Range(n, lo, hi) => match find(n) {
                 Some((i, Kind::Float)) => Bound::Range(Some(i), lo.map(|x| float_code(x as f64)), hi.map(|x| float_code(x as f64))),
                 _ => Bound::Range(typed(n, Kind::Int), *lo, *hi),
@@ -725,26 +750,25 @@ impl Layout {
         }
         let zones = if width == 0 { 0 } else { docs.div_ceil(ZONE) * 16 };
         let mut l = Layout { kind, docs, width, min: 0, step: 1, top: 0, present: 0, into_ascii: kind == Kind::Str && bytes[at + 1] != 0, each: 0, starts: 0, lists: 0, having: 0, codes: 0, zones: 0, ends: 0, counts: 0, arena: 0 };
-        let dictionary = match kind {
+        l.codes = match kind {
             Kind::Int | Kind::Float => {
                 (l.min, l.step, l.top, l.present) = (u64_at(bytes, at + 8) as i64, u64_at(bytes, at + 16).max(1), u64_at(bytes, at + 24), u64_at(bytes, at + 32));
-                0
+                at + head
             }
             Kind::Tags => return None,
             Kind::Str => {
                 (l.top, l.present) = (u64_at(bytes, at + 8), u64_at(bytes, at + 24));
                 let distinct = usize::try_from(l.top).ok()?;
                 l.ends = at + head;
-                l.counts = l.ends + distinct.checked_add(1)?.checked_mul(8)?;
+                l.counts = l.ends.checked_add(distinct.checked_add(1)?.checked_mul(8)?)?;
                 l.arena = l.counts.checked_add(distinct.checked_mul(4)?)?;
                 if l.arena > at + len {
                     return None;
                 }
                 let text = usize::try_from(u64_at(bytes, l.ends + distinct * 8)).ok()?;
-                (distinct + 1) * 8 + distinct * 4 + text
+                l.arena.checked_add(text)?
             }
         };
-        l.codes = at + head + dictionary;
         l.zones = l.codes.checked_add(docs.checked_mul(width)?)?;
         (l.zones.checked_add(zones)? == at + len).then_some(l)
     }
@@ -1231,6 +1255,10 @@ mod tests {
         let row = |score: f64, n: i64| R(vec![Column::Float(vec![float_code(score)]), Column::Int(vec![n])]);
         let t = |f: Filter, score: f64, n: i64| f.bind(&cols).matches(&row(score, n));
         let score = || "score".to_string();
+        assert!(t(Filter::above(score(), 1), 1.5, 0));
+        assert!(t(Filter::below(score(), 2), 1.5, 0));
+        assert!(!t(Filter::above("n".into(), i64::MAX), 1.5, i64::MAX));
+        assert!(!t(Filter::below("n".into(), i64::MIN), 1.5, 0));
         // Floats, and integers asked of a float column.
         assert!(t(Filter::FloatRange(score(), Some(0.5), Some(1.5)), 1.0, 0));
         assert!(t(Filter::FloatRange(score(), Some(1.0), Some(1.0)), 1.0, 0));

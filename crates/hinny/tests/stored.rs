@@ -13,7 +13,7 @@ fn dir(name: &str) -> std::path::PathBuf {
 }
 
 fn doc(k: u64) -> Doc {
-    Doc { key: k, version: 1, passages: vec![vec![format!("title {k}"), format!("the body of document {k}, Größe ").repeat(1 + (k % 9) as usize)]], attrs: vec![], vector: None }
+    Doc { key: k, version: 1, passages: vec![vec![format!("title {k}"), format!("the body of document {k}, Größe ").repeat(1 + (k % 9) as usize)]], attrs: vec![], vectors: Vec::new() }
 }
 
 fn blobs(d: &Path) -> BTreeSet<u64> {

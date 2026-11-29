@@ -71,7 +71,7 @@ fn main() {
                 // "group" g{0..99}: 1% each; "rare": 0.01%.
                 let attrs = vec![("date".to_string(), Value::Int(date)), ("group".to_string(), Value::Str(format!("g{}", rnd() % 100))), ("rare".to_string(), Value::Int((rnd() % 10_000 == 0) as i64))];
                 let vector = (dims > 0).then(|| (0..dims).map(|_| (rnd() % 2000) as f32 / 1000.0 - 1.0).collect());
-                Doc { key, version: 1, passages: vec![vec!["x".to_string()]], attrs, vector }
+                Doc { key, version: 1, passages: vec![vec!["x".to_string()]], attrs, vectors: vector.map(|v| (0, v)).into_iter().collect() }
             })
             .collect();
         let ops: Vec<Op> = docs.iter().map(Op::Put).collect();

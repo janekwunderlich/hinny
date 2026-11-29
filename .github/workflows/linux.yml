@@ -12,7 +12,10 @@ on:
   pull_request:
     paths:
       - "crates/hinny/**"
+      - "crates/hinny-json/**"
       - "crates/hinny-c/**"
+      - "crates/hinny-replica/**"
+      - "crates/hinny-server/**"
       - "bindings/node/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -47,7 +50,7 @@ jobs:
             target
           key: cargo-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
       - name: Tests
-        run: cargo test --release -p hinny -p hinny-c
+        run: cargo test --release -p hinny -p hinny-json -p hinny-c -p hinny-replica -p hinny-server
       - name: C interface
         run: sh crates/hinny-c/tests/run-c.sh
       - name: Fault sweep

@@ -3,9 +3,11 @@
 //!
 //! Everything a database holds: two text fields, int and string attributes, vectors, segments
 //! (one merged), deletions, and changes still only in the write-ahead log. From 0.3 a second
-//! namespace, "more": an English field, a sparse field, and batches of puts and deletes.
+//! namespace, "more": an English field, a sparse field, and batches of puts and deletes. From 0.4
+//! a third namespace, "multi": named vector fields with mixed metrics (Schema v6, Manifest
+//! Format 9, Segment v10, WAL header 9 / tag 2).
 
-use hinny::{Analyzer, Change, Database, Document, Schema};
+use hinny::{Analyzer, Change, Database, Document, Metric, Schema};
 
 pub fn vector(k: u64) -> Vec<f32> {
     (0..8).map(|i| (((k * 7 + i * 13) % 17) as f32 - 8.0) / 8.0).collect()
@@ -44,6 +46,30 @@ fn main() -> std::io::Result<()> {
     more.apply((0..20).map(|k| Change::Put(m(k))))?;
     more.flush()?;
     more.apply([Change::Delete(4), Change::Put(m(20)), Change::Delete(5)])?;
+    // 0.4: named vector fields with mixed metrics, partial vectors, segment v10 + WAL tag 2.
+    let multi = db.namespace(
+        "multi",
+        Schema::new()
+            .text("body", 1.0)
+            .vector(4)
+            .vector_named_with("title", 4, Metric::Dot)
+            .vector_named_with("image", 4, Metric::Euclidean),
+    )?;
+    let mv = |k: u64| {
+        let base = vec![(k % 5) as f32 + 1.0, ((k * 3) % 7) as f32, 0.5, 1.0];
+        let title = vec![(k + 1) as f32, 0.5, 0.0, 0.0];
+        let image = vec![0.0, (k as f32) * 0.25, 1.0, 0.0];
+        let mut d = Document::new(k).text("body", format!("multi item {k}")).vector(base).vector_named("title", title);
+        if k != 2 {
+            d = d.vector_named("image", image);
+        }
+        d
+    };
+    multi.upsert_many((0..15).map(mv))?;
+    multi.flush()?;
+    multi.delete(3)?;
+    multi.upsert_many((15..20).map(mv))?;
+    multi.delete(16)?;
     // Leave the last changes in the log: no checkpoint on the way out.
     std::process::exit(0)
 }

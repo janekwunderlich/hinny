@@ -95,7 +95,7 @@ fn main() {
     let flushed = n.saturating_sub(memory);
     let per = flushed.div_ceil(segments.max(1)).max(1);
     let t = Instant::now();
-    let doc = |i: usize| Doc { key: i as u64, version: 1, passages: vec![vec![String::new()]], attrs: vec![("rand".into(), Value::Int(rand[i])), ("side".into(), Value::Int(side[i]))], vector: Some(docs[i].clone()) };
+    let doc = |i: usize| Doc { key: i as u64, version: 1, passages: vec![vec![String::new()]], attrs: vec![("rand".into(), Value::Int(rand[i])), ("side".into(), Value::Int(side[i]))], vectors: vec![(0, docs[i].clone())] };
     let mut ranges: Vec<(usize, usize, bool)> = (0..flushed).step_by(per).map(|a| (a, (a + per).min(flushed), true)).collect();
     ranges.push((flushed, n, false));
     for (a, b, flush) in ranges {

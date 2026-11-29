@@ -11,20 +11,25 @@
 //! Queries never wait for writes (the engine's views), so one handle serves both. Engine calls
 //! block (disk, a mutex for writes), so they run on tokio's blocking threads, never on the
 //! threads that drive connections.
+//!
+//! A namespace left alone long enough (`Server::set_idle_timeout`), or the least recently used
+//! ones past a number open (`Server::set_max_open_namespaces`), are closed again, and opened
+//! again by the next request that names them; one a request is using never is.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Path as Params, Request, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Path as Params, RawQuery, Request, State};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, any, get, post};
@@ -109,9 +114,30 @@ type Answer = Result<Json<Value>, ApiError>;
 // MARK: The open namespaces
 
 /// One namespace's place in the server: its handle once opened. Requests lock it only to clone
-/// the handle; deleting and reopening hold it throughout, so no request opens a second handle
-/// (which the engine would refuse) or finds one half closed.
-type Slot = Arc<Mutex<Option<Arc<Namespace>>>>;
+/// the handle; deleting, reopening and closing an idle one hold it throughout, so no request
+/// opens a second handle (which the engine would refuse) or finds one half closed.
+struct Open {
+    held: Mutex<Option<Arc<Namespace>>>,
+    /// When a request last took the handle, in nanoseconds since the server was made.
+    used: AtomicU64,
+}
+
+type Slot = Arc<Open>;
+
+/// When open namespaces are closed again (`Server::set_idle_timeout`,
+/// `Server::set_max_open_namespaces`); by default, never.
+#[derive(Clone, Copy, Default)]
+struct Limits {
+    idle: Option<Duration>,
+    max_open: Option<usize>,
+}
+
+/// The requests answered, for `/metrics`: by method and status, and the time they took by method.
+#[derive(Default)]
+struct Traffic {
+    requests: BTreeMap<(&'static str, u16), u64>,
+    seconds: BTreeMap<&'static str, (f64, u64)>,
+}
 
 /// A namespace's listing for replicas, kept a while: making one writes what the namespace holds
 /// in memory out as a segment, which a replica asking every second must not cause every second.
@@ -133,11 +159,28 @@ pub struct Server {
     listing_ms: AtomicU64,
     /// Set when this server is a replica: it answers reads from these copies, and no writes.
     replica: Option<Arc<Replica>>,
+    /// What the slots' `used` times count from.
+    started: Instant,
+    limits: Mutex<Limits>,
+    /// How many slots hold a handle.
+    open: AtomicUsize,
+    /// How many handles were closed for being idle or past the limit.
+    evicted: AtomicU64,
+    traffic: Mutex<Traffic>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panic while holding one leaves a map or an Option, both still whole.
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The lock if no one holds it.
+fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 impl Server {
@@ -155,7 +198,18 @@ impl Server {
     }
 
     fn new(db: Database, replica: Option<Arc<Replica>>) -> io::Result<Arc<Server>> {
-        Ok(Arc::new(Server { db, slots: Mutex::default(), listings: Mutex::default(), listing_ms: AtomicU64::new(DEFAULT_REPLICA_INTERVAL.as_millis() as u64), replica }))
+        Ok(Arc::new(Server {
+            db,
+            slots: Mutex::default(),
+            listings: Mutex::default(),
+            listing_ms: AtomicU64::new(DEFAULT_REPLICA_INTERVAL.as_millis() as u64),
+            replica,
+            started: Instant::now(),
+            limits: Mutex::default(),
+            open: AtomicUsize::new(0),
+            evicted: AtomicU64::new(0),
+            traffic: Mutex::default(),
+        }))
     }
 
     /// The replica this server answers from, if it is one.
@@ -170,11 +224,131 @@ impl Server {
         self.listing_ms.store(interval.as_millis() as u64, Ordering::Relaxed);
     }
 
+    /// Closes a namespace no request has used for `timeout` (checked every so often while
+    /// `serve` runs, and by `Server::evict_idle`); the next request opens it again. `None`, the
+    /// default, keeps every namespace open until shutdown. Set it before `serve`: that is when
+    /// the sweep that closes them starts. Not for a replica, whose copies its replica holds.
+    pub fn set_idle_timeout(&self, timeout: Option<Duration>) {
+        lock(&self.limits).idle = timeout;
+    }
+
+    /// Keeps at most `max` namespaces open: opening one more closes the least recently used of
+    /// the others that no request is using. Those in use stay open even past it. `None`, the
+    /// default, has no limit. Not for a replica.
+    pub fn set_max_open_namespaces(&self, max: Option<usize>) {
+        lock(&self.limits).max_open = max;
+    }
+
+    /// How many namespaces this server holds open (on a replica, none: its replica holds them).
+    pub fn open_namespaces(&self) -> usize {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    /// Closes the namespaces idle past the idle timeout, and the least recently used ones past
+    /// the open limit; how many it closed. One a request is using is left open, and so is one
+    /// another call is opening or closing: this never waits for a namespace.
+    pub fn evict_idle(&self) -> usize {
+        self.evict(None)
+    }
+
+    fn evict(&self, keep: Option<&str>) -> usize {
+        if self.replica.is_some() {
+            return 0;
+        }
+        let Limits { idle, max_open } = *lock(&self.limits);
+        if idle.is_none() && max_open.is_none() {
+            return 0;
+        }
+        let idle_past = |used: u64| idle.is_some_and(|t| self.now().saturating_sub(used) >= t.as_nanos().min(u64::MAX as u128) as u64);
+        let mut slots: Vec<(String, Slot)> = lock(&self.slots).iter().filter(|(n, _)| Some(n.as_str()) != keep).map(|(n, s)| (n.clone(), s.clone())).collect();
+        // The least recently used first.
+        slots.sort_by_key(|(_, s)| s.used.load(Ordering::Relaxed));
+        let mut over = max_open.map_or(0, |max| self.open_namespaces().saturating_sub(max));
+        let mut evicted = 0;
+        for (name, slot) in slots {
+            if over == 0 && !idle_past(slot.used.load(Ordering::Relaxed)) {
+                // Every one after it was used later still.
+                break;
+            }
+            if self.close_unused(&name, slot, |used| over > 0 || idle_past(used)) {
+                evicted += 1;
+                over = over.saturating_sub(1);
+            }
+        }
+        evicted
+    }
+
+    /// Closes the namespace in `slot` if no request is using it and `still(used)` holds for
+    /// when one last did; whether it did.
+    fn close_unused(&self, name: &str, slot: Slot, still: impl Fn(u64) -> bool) -> bool {
+        {
+            let Some(mut held) = try_lock(&slot.held) else { return false };
+            // No request can take the handle while the slot is held: one holding it now is the
+            // only other count.
+            match &*held {
+                Some(ns) if Arc::strong_count(ns) == 1 && still(slot.used.load(Ordering::Relaxed)) => {}
+                _ => return false,
+            }
+            // Dropped with the slot held (its `Drop` checkpoints), so no request opens a second
+            // handle on the directory before this one lets go of it.
+            drop(held.take());
+            self.open.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.evicted.fetch_add(1, Ordering::Relaxed);
+        self.forget_listing(name);
+        drop(slot);
+        self.forget_if_empty(name);
+        true
+    }
+
+    /// After a namespace was opened: closes others if that took the server past its limit.
+    fn opened(&self, name: &str) {
+        if lock(&self.limits).max_open.is_some_and(|max| self.open_namespaces() > max) {
+            self.evict(Some(name));
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    /// How often `serve` sweeps for namespaces to close, if it should.
+    fn sweep_every(&self) -> Option<Duration> {
+        let Limits { idle, max_open } = *lock(&self.limits);
+        if self.replica.is_some() {
+            return None;
+        }
+        match (idle, max_open) {
+            (Some(idle), _) => Some((idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(30))),
+            (None, Some(_)) => Some(Duration::from_secs(1)),
+            (None, None) => None,
+        }
+    }
+
+    /// Puts a handle just opened into a held slot.
+    fn hold(&self, held: &mut Option<Arc<Namespace>>, ns: Namespace) -> Arc<Namespace> {
+        let ns = Arc::new(ns);
+        if held.replace(ns.clone()).is_none() {
+            self.open.fetch_add(1, Ordering::Relaxed);
+        }
+        ns
+    }
+
+    /// Closes the handle in a held slot (`close`).
+    fn shut(&self, held: &mut Option<Arc<Namespace>>, name: &str) -> Result<(), ApiError> {
+        let was_open = held.is_some();
+        close(held, name)?;
+        if was_open {
+            self.open.fetch_sub(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     fn slot(&self, name: &str) -> Result<Slot, ApiError> {
         if !hinny::valid_name(name) {
             return Err(ApiError::invalid(format!("{name:?} isn't a namespace name: names are letters, digits, - and _")));
         }
-        Ok(lock(&self.slots).entry(name.to_string()).or_default().clone())
+        Ok(lock(&self.slots).entry(name.to_string()).or_insert_with(|| Arc::new(Open { held: Mutex::new(None), used: AtomicU64::new(self.now()) })).clone())
     }
 
     /// Drops the slot of a name that turned out to have no namespace, so names asked for and
@@ -182,10 +356,11 @@ impl Server {
     /// about to open the namespace into it.
     fn forget_if_empty(&self, name: &str) {
         let mut slots = lock(&self.slots);
-        if let Some(slot) = slots.get(name) {
-            if Arc::strong_count(slot) == 1 && lock(slot).is_none() {
-                slots.remove(name);
-            }
+        if let Some(slot) = slots.get(name)
+            && Arc::strong_count(slot) == 1
+            && lock(&slot.held).is_none()
+        {
+            slots.remove(name);
         }
     }
 
@@ -199,17 +374,26 @@ impl Server {
         }
         let slot = self.slot(name)?;
         let opened = {
-            let mut held = lock(&slot);
+            let mut held = lock(&slot.held);
+            slot.used.store(self.now(), Ordering::Relaxed);
             match &*held {
-                Some(ns) => Ok(ns.clone()),
-                None => self.db.open_namespace(name).map(|ns| held.insert(Arc::new(ns)).clone()),
+                Some(ns) => Ok((ns.clone(), false)),
+                None => self.db.open_namespace(name).map(|ns| (self.hold(&mut held, ns), true)),
             }
         };
-        if opened.is_err() {
-            drop(slot);
-            self.forget_if_empty(name);
+        drop(slot);
+        match opened {
+            Ok((ns, new)) => {
+                if new {
+                    self.opened(name);
+                }
+                Ok(ns)
+            }
+            Err(e) => {
+                self.forget_if_empty(name);
+                Err(self.about(name, e))
+            }
         }
-        opened.map_err(|e| self.about(name, e))
     }
 
     /// Opens or creates a namespace with a schema, as `Database::namespace` does. An open one
@@ -217,17 +401,21 @@ impl Server {
     /// and opened again with it, which is how the engine grows a schema.
     pub fn create(&self, name: &str, schema: hinny::Schema) -> Result<Arc<Namespace>, ApiError> {
         let slot = self.slot(name)?;
-        let mut held = lock(&slot);
-        if let Some(ns) = &*held {
-            // Compared as JSON: what a client can say, not how the schema was built.
-            if hinny_json::schema_json(ns.schema()) == hinny_json::schema_json(&schema) {
-                return Ok(ns.clone());
+        let ns = {
+            let mut held = lock(&slot.held);
+            slot.used.store(self.now(), Ordering::Relaxed);
+            if let Some(ns) = &*held {
+                // Compared as JSON: what a client can say, not how the schema was built.
+                if hinny_json::schema_json(ns.schema()) == hinny_json::schema_json(&schema) {
+                    return Ok(ns.clone());
+                }
+                self.shut(&mut held, name)?;
+                self.forget_listing(name);
             }
-            close(&mut held, name)?;
-            self.forget_listing(name);
-        }
-        let ns = Arc::new(self.db.namespace(name, schema)?);
-        *held = Some(ns.clone());
+            self.hold(&mut held, self.db.namespace(name, schema)?)
+        };
+        drop(slot);
+        self.opened(name);
         Ok(ns)
     }
 
@@ -235,20 +423,29 @@ impl Server {
     pub fn fork(&self, from: &str, name: &str) -> Result<Arc<Namespace>, ApiError> {
         let source = self.namespace(from)?;
         let slot = self.slot(name)?;
-        let mut held = lock(&slot);
-        if held.is_some() {
-            return Err(ApiError::new(StatusCode::CONFLICT, "exists", format!("there is a namespace {name:?} already")));
-        }
-        let fork = Arc::new(source.fork(name)?);
-        *held = Some(fork.clone());
+        let exists = || ApiError::new(StatusCode::CONFLICT, "exists", format!("there is a namespace {name:?} already"));
+        let fork = {
+            let mut held = lock(&slot.held);
+            if held.is_some() {
+                return Err(exists());
+            }
+            slot.used.store(self.now(), Ordering::Relaxed);
+            // One that isn't open (closed while idle, or not opened since the server started) is
+            // still there: the engine's words for it name the server's directory.
+            let fork = source.fork(name).map_err(|e| if e.kind() == ErrorKind::AlreadyExists { exists() } else { e.into() })?;
+            self.hold(&mut held, fork)
+        };
+        drop(slot);
+        // The source is in use (held here), so it stays open.
+        self.opened(name);
         Ok(fork)
     }
 
     /// Closes a namespace and deletes it (`Database::delete_namespace`).
     pub fn delete(&self, name: &str) -> Result<(), ApiError> {
         let slot = self.slot(name)?;
-        let mut held = lock(&slot);
-        close(&mut held, name)?;
+        let mut held = lock(&slot.held);
+        self.shut(&mut held, name)?;
         self.forget_listing(name);
         let deleted = self.db.delete_namespace(name);
         // Its place among the open namespaces goes with it, or a name deleted is a name kept.
@@ -316,9 +513,71 @@ impl Server {
     pub fn close_all(&self) {
         let slots: Vec<Slot> = lock(&self.slots).drain().map(|(_, s)| s).collect();
         for slot in slots {
-            drop(lock(&slot).take());
+            let mut held = lock(&slot.held);
+            if held.take().is_some() {
+                self.open.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
+
+    /// Counts a request answered, for `/metrics`.
+    fn record(&self, method: &'static str, status: StatusCode, took: Duration) {
+        let mut traffic = lock(&self.traffic);
+        *traffic.requests.entry((method, status.as_u16())).or_default() += 1;
+        let seconds = traffic.seconds.entry(method).or_default();
+        seconds.0 += took.as_secs_f64();
+        seconds.1 += 1;
+    }
+
+    /// The server's counts in Prometheus' text format (version 0.0.4), as `GET /metrics` answers:
+    /// the requests answered, the namespaces open and closed for being idle, and what the open
+    /// ones hold. Namespaces that aren't open aren't opened for it; on a replica, whose replica
+    /// holds its namespaces, there are no namespace counts.
+    pub fn metrics(&self) -> String {
+        let mut out = String::new();
+        {
+            let traffic = lock(&self.traffic);
+            family(&mut out, "hinny_requests_total", "counter", "HTTP requests answered, by method and status.");
+            for ((method, status), n) in &traffic.requests {
+                let _ = writeln!(out, "hinny_requests_total{{method=\"{method}\",status=\"{status}\"}} {n}");
+            }
+            family(&mut out, "hinny_request_duration_seconds", "summary", "Time taken to answer HTTP requests (up to the response's head), by method.");
+            for (method, (sum, count)) in &traffic.seconds {
+                let _ = writeln!(out, "hinny_request_duration_seconds_sum{{method=\"{method}\"}} {sum}\nhinny_request_duration_seconds_count{{method=\"{method}\"}} {count}");
+            }
+        }
+        let mut single = |name: &str, kind: &str, help: &str, value: u64| {
+            family(&mut out, name, kind, help);
+            let _ = writeln!(out, "{name} {value}");
+        };
+        single("hinny_namespaces_evicted_total", "counter", "Namespaces closed for being idle or past the open limit.", self.evicted.load(Ordering::Relaxed));
+        if self.replica.is_some() {
+            return out;
+        }
+        single("hinny_namespaces_open", "gauge", "Namespaces this server holds open.", self.open_namespaces() as u64);
+        // The open handles, each taken from its slot only if no one holds the slot (one being
+        // opened, closed or deleted is left out of this scrape rather than waited for).
+        let slots: Vec<Slot> = lock(&self.slots).values().cloned().collect();
+        let (mut documents, mut segments, mut memtable, mut log) = (0u64, 0u64, 0u64, 0u64);
+        for slot in slots {
+            let Some(ns) = try_lock(&slot.held).and_then(|held| held.clone()) else { continue };
+            let s = ns.stats();
+            documents += s.passages.saturating_sub(s.deleted) as u64;
+            segments += s.segments as u64;
+            memtable += s.memtable_bytes as u64;
+            log += s.log_bytes;
+        }
+        single("hinny_documents", "gauge", "Live passages in the open namespaces, one per document written through the namespace API.", documents);
+        single("hinny_segments", "gauge", "Segments of the open namespaces.", segments);
+        single("hinny_memtable_bytes", "gauge", "Writes to the open namespaces not yet in a segment, as logged.", memtable);
+        single("hinny_log_bytes", "gauge", "The open namespaces' log files on disk.", log);
+        out
+    }
+}
+
+/// A metric's `# HELP` and `# TYPE` lines.
+fn family(out: &mut String, name: &str, kind: &str, help: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
 }
 
 /// Takes the handle out of a held slot and drops it once the requests using it are done, so
@@ -408,6 +667,12 @@ async fn healthz() -> Json<Value> {
     Json(json!({"ok": true}))
 }
 
+async fn metrics(State(server): State<Arc<Server>>) -> Result<Response, ApiError> {
+    // On a blocking thread: each open namespace's stats take its writer's lock.
+    let text = blocking(move || Ok(server.metrics())).await?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], text).into_response())
+}
+
 async fn list(State(server): State<Arc<Server>>) -> Answer {
     let names = blocking(move || Ok(server.names()?)).await?;
     Ok(Json(json!({"namespaces": names})))
@@ -455,14 +720,26 @@ fn document_key(key: &str) -> Result<u64, ApiError> {
     Ok(hinny_json::key(&Value::String(key.to_string()))?)
 }
 
-async fn get_document(State(server): State<Arc<Server>>, Params((name, key)): Params<(String, String)>) -> Answer {
+async fn get_document(State(server): State<Arc<Server>>, Params((name, key)): Params<(String, String)>, RawQuery(raw_query): RawQuery) -> Answer {
     let key = document_key(&key)?;
+    let full = match raw_query.as_deref() {
+        None | Some("") | Some("full=false") | Some("full=0") => false,
+        Some("full=true") | Some("full=1") | Some("full") => true,
+        Some(other) => return Err(ApiError::invalid(format!("GET a document takes only ?full=true, not ?{other}"))),
+    };
     blocking(move || {
-        // One snapshot for both, so they're of the same version of the document.
-        let snapshot = server.namespace(&name)?.snapshot();
-        let attrs = snapshot.get(key).ok_or_else(|| ApiError::not_found(format!("no document {key} in namespace {name:?}")))?;
-        let text = snapshot.text(key).unwrap_or_default();
-        Ok(Json(hinny_json::stored(&attrs, &text)))
+        // One snapshot for everything, so it's of the same version of the document. The handle is
+        // held while it's read, so the namespace isn't closed as idle meanwhile.
+        let ns = server.namespace(&name)?;
+        let snapshot = ns.snapshot();
+        if full {
+            let doc = snapshot.document(key).ok_or_else(|| ApiError::not_found(format!("no document {key} in namespace {name:?}")))?;
+            Ok(Json(hinny_json::stored_document(&doc)))
+        } else {
+            let attrs = snapshot.get(key).ok_or_else(|| ApiError::not_found(format!("no document {key} in namespace {name:?}")))?;
+            let text = snapshot.text(key).unwrap_or_default();
+            Ok(Json(hinny_json::stored(&attrs, &text)))
+        }
     })
     .await
 }
@@ -481,8 +758,37 @@ async fn query(State(server): State<Arc<Server>>, Params(name): Params<String>, 
     blocking(move || {
         let vector = hinny_json::take_vector(&mut parts, "the query")?;
         let ns = server.namespace(&name)?;
-        let hits = hinny_json::query(&ns, &Value::Object(parts), vector)?.run()?;
-        Ok(Json(json!({"hits": hinny_json::hits(&hits)})))
+        let (query, include_vector_scores) = hinny_json::query_with_scores(&ns, &Value::Object(parts), vector)?;
+        let hits = query.run()?;
+        Ok(Json(json!({"hits": hinny_json::hits_with_scores(&hits, include_vector_scores)})))
+    })
+    .await
+}
+
+async fn explain(State(server): State<Arc<Server>>, Params(name): Params<String>, bytes: Result<Bytes, BytesRejection>) -> Answer {
+    let mut parts = fields(bytes, "the query")?;
+    blocking(move || {
+        let vector = hinny_json::take_vector(&mut parts, "the query")?;
+        let ns = server.namespace(&name)?;
+        let (query, include_vector_scores) = hinny_json::query_with_scores(&ns, &Value::Object(parts), vector)?;
+        let (hits, stats) = query.explain()?;
+        Ok(Json(hinny_json::explained_with_scores(&hits, stats, include_vector_scores)))
+    })
+    .await
+}
+
+async fn versions(State(server): State<Arc<Server>>, Params(name): Params<String>) -> Answer {
+    blocking(move || {
+        let ns = server.namespace(&name)?;
+        Ok(Json(json!({"versions": hinny_json::versions(&ns.versions())})))
+    })
+    .await
+}
+
+async fn verify(State(server): State<Arc<Server>>, Params(name): Params<String>) -> Answer {
+    blocking(move || {
+        let ns = server.namespace(&name)?;
+        Ok(Json(hinny_json::verified(&ns.verify()?)))
     })
     .await
 }
@@ -711,6 +1017,55 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
     }
 }
 
+// MARK: Cross-origin requests and counting
+
+/// Lets pages from `origin` call the server: preflights (`OPTIONS`, which carry no token) are
+/// answered here, before the token is checked, and every answer says the origin may read it.
+async fn cors(State(origin): State<HeaderValue>, request: Request, next: Next) -> Response {
+    let mut response = if request.method() == Method::OPTIONS {
+        let mut preflight = StatusCode::NO_CONTENT.into_response();
+        let headers = preflight.headers_mut();
+        headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"));
+        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Authorization, Content-Type"));
+        headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+        preflight
+    } else {
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    if origin != "*" {
+        // An answer for one origin isn't one for another: caches must keep them apart.
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    response
+}
+
+/// A method as a label: the ones the routes take, and any other as one, so a client can't make
+/// up labels without end.
+fn method_label(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::OPTIONS => "OPTIONS",
+        Method::HEAD => "HEAD",
+        Method::PATCH => "PATCH",
+        _ => "other",
+    }
+}
+
+/// Counts every request and its time, whatever answers it (a route, the token check, a
+/// preflight).
+async fn measure(State(server): State<Arc<Server>>, request: Request, next: Next) -> Response {
+    let method = method_label(request.method());
+    let start = Instant::now();
+    let response = next.run(request).await;
+    server.record(method, response.status(), start.elapsed());
+    response
+}
+
 // MARK: The router
 
 /// How the server answers.
@@ -720,25 +1075,37 @@ pub struct Options {
     pub token: Option<String>,
     /// The largest request body accepted, in bytes.
     pub body_limit: usize,
+    /// The origin whose pages may call the server from a browser (`*` for any), or `None`
+    /// (the default) for no cross-origin headers. It must be a valid header value: `router`
+    /// panics on one that isn't.
+    pub cors_origin: Option<String>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { token: None, body_limit: DEFAULT_BODY_LIMIT }
+        Options { token: None, body_limit: DEFAULT_BODY_LIMIT, cors_origin: None }
     }
 }
 
 /// Every route, for `server`.
+///
+/// # Panics
+///
+/// If `options.cors_origin` isn't a valid header value.
 pub fn router(server: Arc<Server>, options: &Options) -> Router {
     let ns = "/v1/namespaces/{ns}";
     // On a replica every write is refused, whatever the route: the same answer for all.
     let replica = server.replica.is_some();
     let write = |route: MethodRouter<Arc<Server>>| if replica { any(read_only) } else { route };
     let mut v1 = Router::new()
+        .route("/metrics", get(metrics))
         .route("/v1/namespaces", get(list))
         .route(ns, if replica { get(describe).put(read_only).delete(read_only) } else { get(describe).put(open).delete(remove) })
         .route(&format!("{ns}/documents/{{key}}"), if replica { get(get_document).delete(read_only) } else { get(get_document).delete(delete_document) })
         .route(&format!("{ns}/query"), post(query))
+        .route(&format!("{ns}/explain"), post(explain))
+        .route(&format!("{ns}/versions"), get(versions))
+        .route(&format!("{ns}/verify"), post(verify))
         .route(&format!("{ns}/count"), post(count))
         .route(&format!("{ns}/count_by"), post(count_by))
         .route(&format!("{ns}/replica"), get(replica_listing))
@@ -758,20 +1125,65 @@ pub fn router(server: Arc<Server>, options: &Options) -> Router {
     for (path, route) in writes {
         v1 = v1.route(&format!("{ns}/{path}"), write(route));
     }
-    let mut v1 = v1.with_state(server);
+    // /metrics is behind the token with the namespaces: it tells how busy they are.
+    let mut v1 = v1.with_state(server.clone());
     if let Some(token) = &options.token {
         v1 = v1.route_layer(middleware::from_fn_with_state(Arc::<str>::from(token.as_str()), authorize));
     }
-    Router::new().route("/healthz", get(healthz)).merge(v1).fallback(unknown).layer(DefaultBodyLimit::max(options.body_limit))
+    let mut app = Router::new().route("/healthz", get(healthz)).merge(v1).fallback(unknown).layer(DefaultBodyLimit::max(options.body_limit));
+    if let Some(origin) = &options.cors_origin {
+        let origin = HeaderValue::from_str(origin).unwrap_or_else(|_| panic!("the CORS origin {origin:?} isn't a valid header value"));
+        app = app.layer(middleware::from_fn_with_state(origin, cors));
+    }
+    app.layer(middleware::from_fn_with_state(server, measure))
+}
+
+/// Closes idle namespaces every so often, on a thread of its own (closing one writes to disk),
+/// until dropped.
+struct Sweeper {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Sweeper {
+    fn start(server: &Arc<Server>) -> io::Result<Option<Sweeper>> {
+        let Some(every) = server.sweep_every() else { return Ok(None) };
+        let (stop, stopped) = mpsc::channel::<()>();
+        let server = server.clone();
+        let thread = std::thread::Builder::new().name("hinny-sweep".into()).spawn(move || {
+            // Until the sender is dropped (or sends): each timeout is a sweep.
+            while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+                server.evict_idle();
+            }
+        })?;
+        Ok(Some(Sweeper { stop: Some(stop), thread: Some(thread) }))
+    }
+}
+
+impl Drop for Sweeper {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// Serves until `shutdown` resolves, then lets the requests in flight finish and closes every
-/// namespace.
+/// namespace. The idle timeout and the open limit (`Server::set_idle_timeout`,
+/// `Server::set_max_open_namespaces`) are read when it starts.
 pub async fn serve(listener: tokio::net::TcpListener, server: Arc<Server>, options: &Options, shutdown: impl Future<Output = ()> + Send + 'static) -> io::Result<()> {
     let app = router(server.clone(), options);
+    // With an idle timeout or an open limit, a sweep closes namespaces past them meanwhile.
+    let sweeper = Sweeper::start(&server)?;
     let served = axum::serve(listener, app).with_graceful_shutdown(shutdown).await;
-    // Closed on a blocking thread: each checkpoints what it holds in memory.
-    let closing = tokio::task::spawn_blocking(move || server.close_all()).await;
+    // Closed on a blocking thread: each checkpoints what it holds in memory. The sweep stops
+    // first (waiting for one under way to finish).
+    let closing = tokio::task::spawn_blocking(move || {
+        drop(sweeper);
+        server.close_all()
+    })
+    .await;
     served?;
     closing.map_err(io::Error::other)
 }

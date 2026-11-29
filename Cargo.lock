@@ -524,7 +524,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hinny"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "crc32fast",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "hinny-c"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hinny",
  "hinny-json",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "hinny-json"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hinny",
  "serde_json",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "hinny-node"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hinny",
  "napi",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "hinny-python"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hinny",
  "pyo3",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "hinny-replica"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hinny",
  "serde_json",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "hinny-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "hinny",

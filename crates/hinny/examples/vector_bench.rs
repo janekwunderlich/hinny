@@ -115,7 +115,7 @@ fn main() {
     }
     let t = Instant::now();
     for i in 0..n {
-        ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![], attrs: vec![], vector: Some(data[i * dims..(i + 1) * dims].to_vec()) }).unwrap();
+        ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, data[i * dims..(i + 1) * dims].to_vec())] }).unwrap();
     }
     let logged = t.elapsed().as_secs_f64();
     ix.checkpoint().unwrap();

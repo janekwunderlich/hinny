@@ -39,6 +39,18 @@ impl Stop {
         self.cancel.as_ref().is_some_and(Cancel::is_cancelled) || self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
+    pub(crate) fn check(&self) -> std::io::Result<()> {
+        if self.stopped() { Err(self.error()) } else { Ok(()) }
+    }
+
+    /// Check on both sides of a potentially blocking read.
+    pub(crate) fn run<T>(&self, read: impl FnOnce() -> T) -> std::io::Result<T> {
+        self.check()?;
+        let value = read();
+        self.check()?;
+        Ok(value)
+    }
+
     /// The error a stopped query returns: TimedOut past its deadline, Interrupted if cancelled.
     pub fn error(&self) -> std::io::Error {
         if self.cancel.as_ref().is_some_and(Cancel::is_cancelled) {
@@ -46,5 +58,18 @@ impl Stop {
         } else {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "the query ran past its deadline")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_during_a_read_discards_its_result() {
+        let cancel = Cancel::new();
+        let stop = Stop { cancel: Some(cancel.clone()), deadline: None };
+        let err = stop.run(|| { cancel.cancel(); "partial hit" }).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
     }
 }

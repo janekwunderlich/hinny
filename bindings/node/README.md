@@ -52,28 +52,28 @@ Mirrors the Python binding using JavaScript conventions (options objects, camelC
 
 ### Databases, namespaces, and schemas
 
-- `new Database(path)` manages namespaces in a directory. `db.namespace(name, schema)` opens or creates one, where `schema` accepts `{ text, ints, floats, strings, tags, sparse, vector, metric, storeText, language, stopwords }`. Schemas can grow over time.
-- `metric` selects `'cosine'` (default), `'euclidean'`, or `'dot'`, fixed once set (`ns.schema.metric` reports it). Higher scores always indicate closer vectors: cosine similarity, negated squared distance (`0` for an exact match), or dot product. Under `'euclidean'` and `'dot'`, vectors are stored unnormalized.
-- `language: 'english'` (or any of 18 Snowball languages) stems text fields and drops stopwords by default for English and German (`stopwords: false` keeps them). Analyzers are fixed once the namespace holds data.
-- `db.open('docs')` opens an existing namespace with its stored schema; `db.namespaces()` lists namespace names; `db.delete('sandbox')` deletes a closed namespace (call `close()` first or it throws `ERR_HINNY_LOCKED`).
-- `ns.fork('sandbox')` creates an independent copy-on-write namespace via hard links in milliseconds, using no extra disk until the two diverge.
+- `new Database(path)` manages namespaces in a directory. `db.namespace(name, schema)` opens or creates one, where `schema` accepts `{ text, ints, floats, strings, tags, sparse, vector, metric, vectors, storeText, language, stopwords }`. Schemas can grow over time.
+- `metric` selects `'cosine'` (default), `'euclidean'`, or `'dot'`, fixed once set (`ns.schema.metric` reports it). Pass `vectors: { image: 512, title: { dimensions: 384, metric: 'dot' } }` for multiple named vector fields with independent dimensions and metrics. Higher scores always indicate closer vectors: cosine similarity, negated squared distance (`0` for an exact match), or dot product. Under `'euclidean'` and `'dot'`, vectors are stored unnormalized.
+- `language: 'english'` (or any of 18 Snowball languages) stems text fields and drops stopwords by default for English and German (`stopwords: false` keeps them). Analyzers can also be set per text field and are fixed once a field holds data.
+- `db.open('docs')` opens an existing namespace with its stored schema; `db.openReadOnly('docs')` opens a read-only handle (`ns.readOnly`, `ns.refresh()`); `db.namespaces()` lists namespace names; `db.delete('sandbox')` deletes a closed namespace (call `close()` first or it throws `ERR_HINNY_LOCKED`).
+- `ns.fork('sandbox')` and `ns.forkInto(otherDb, 'sandbox')` create an independent copy-on-write namespace via hard links in milliseconds, using no extra disk until the two diverge.
 
 ### Writes, mutations, and durability
 
-- `ns.upsert({ key, text, attrs, vector, version, sparse })`: immediately searchable and survives a process crash on return; call `ns.sync()` for an OS-crash/power-loss durability boundary.
+- `ns.upsert({ key, text, attrs, vector, vectors, version, sparse })`: immediately searchable and survives a process crash on return; call `ns.sync()` for an OS-crash/power-loss durability boundary.
 - `ns.upsertMany(docs)`, `ns.apply({ upsert, delete })`, `ns.delete(key)`, `ns.deleteMany(keys)`, `ns.deleteWhere(filter)`: atomic batches; invalid inputs reject the entire batch before writing.
-- `ns.patch(key, { text, attrs, vector, sparse, version, remove }, condition?)` and `ns.patchWhere(filter, patch)`: update specific fields and drop names in `remove`. In namespaces with sparse fields, supply `sparse` or list the field in `remove` (otherwise throws `ERR_HINNY_INVALID`). Patching reads and rewrites the document (requiring stored text).
+- `ns.patch(key, { text, attrs, vector, vectors, clearVector, sparse, version, remove }, condition?)` and `ns.patchWhere(filter, patch)`: update specific fields and drop names (including named vector fields) in `remove`; `clearVector: true` drops the default vector. In namespaces with sparse fields, supply `sparse` or list the field in `remove` (otherwise throws `ERR_HINNY_INVALID`). Patching reads and rewrites the document (requiring stored text).
 - Conditional writes: `ns.upsertIf(doc, condition)` and `ns.deleteIf(key, condition)` evaluate `condition` and write atomically under the writer lock, returning whether the write ran.
 - `ns.sync()`, `ns.flush()`, `ns.optimize()`, `ns.verify()`, and `ns.setLimits({ maxBatchBytes, flushBytes })` manage durability, compaction, integrity checks, and memory bounds.
 
 ### Queries, filters, and aggregations
 
-- `ns.query({ text, vector, sparse, filter, limit, orderBy, typing, textWeight, fusion, textCandidates, vectorCandidates, sparseCandidates, nprobe, timeout, snippet, withText })`: text, vector, sparse, hybrid, or filtered attribute queries (`orderBy: '-year'` for descending).
+- `ns.query({ text, vector, vectors, vectorWeights, sparse, filter, limit, offset, orderBy, typing, textWeight, fusion, textCandidates, vectorCandidates, sparseCandidates, nprobe, timeout, snippet, withText })`: text, vector, multi-vector, sparse, hybrid, or filtered attribute queries (`orderBy: '-year'` for descending, `h.vectorScores` for per-field scores).
 - `ns.explain(options)` returns `{ hits, fusion }` with per-retriever candidate counts, score ranges, and overlap.
 - `typing: 32` enables search-as-you-type prefix expansion on the final word.
 - `timeout` (milliseconds) throws `ERR_HINNY_TIMEOUT` instead of returning partial results.
 - Filters: `attr('kind').eq('pdf')`, `.ne`, `.gt`, `.gte`, `.lt`, `.lte`, `.between(a, b)`, `.oneOf([...])`, `.prefix('…')`, `.contains('…')` (case-insensitive), `.glob('…')`, `.iglob('…')`, `.exists()`, combined with `.and(f)`, `.or(f)`, `.not()`. Tag attributes (`tags: ['labels']`) add `.has('tax')`, `.hasAny([...])`, and `.hasAll([...])`.
-- Aggregations & reads: `ns.count(filter)`, `ns.size`, `ns.countBy('kind', filter, limit)`, `ns.get(key)`, `ns.text(key)`, `ns.versions()`, `ns.schema`, `ns.stats()`, `ns.snapshot()`, and `key('any string')` for stable 64-bit keys.
+- Aggregations & reads: `ns.count(filter)`, `ns.size`, `ns.countBy('kind', filter, limit)`, `ns.get(key)`, `ns.text(key)`, `ns.document(key)`, `ns.versions()`, `ns.schema`, `ns.stats()`, `ns.snapshot()`, and `key('any string')` for stable 64-bit keys.
 
 ### Synchronous by default, async for maintenance
 
@@ -100,12 +100,19 @@ Errors are standard `Error` instances with a `code` property:
 | `ERR_HINNY_INVALID` | Invalid input (unknown field, mismatched vector dimensions, `NaN` float, unknown option, batch over limit) |
 | `ERR_HINNY_TIMEOUT` | Query exceeded its `timeout` |
 | `ERR_HINNY_LOCKED` | Namespace is already open for writing in another process or unclosed handle |
+| `ERR_HINNY_READ_ONLY` | Write attempted on a read-only handle (`openReadOnly`) |
 | `ERR_HINNY_CLOSED` | Namespace, snapshot, or database handle was already closed |
 | `ERR_HINNY_IO` | Filesystem read/write failure (message includes the path) |
 
-## Build
+## Install
 
-The `hinny` package on npm is currently an empty `0.0.1` placeholder. Build from source with **Rust 1.89+** and **Node.js**:
+Requires **Node.js 18+** (prebuilt N-API 6 native addons for macOS arm64/x86_64 and Linux x86_64/aarch64 glibc):
+
+```bash
+npm install hinny
+```
+
+Or build from source with **Rust 1.89+** and **Node.js**:
 
 ```bash
 cd bindings/node
@@ -114,7 +121,7 @@ npm run build    # builds hinny.<platform>.node and native.js
 npm test         # runs node --test
 ```
 
-Use `npm run build:debug` for faster unoptimized builds. Cargo outputs to the workspace `target/` directory (or `CARGO_TARGET_DIR`). Currently tested on Linux arm64 (glibc) with Node.js 26; other platforms are not yet tested.
+Use `npm run build:debug` for faster unoptimized builds. Cargo outputs to the workspace `target/` directory (or `CARGO_TARGET_DIR`). See [RELEASING.md](RELEASING.md) for multi-platform release builds.
 
 ## License
 

@@ -20,6 +20,12 @@
 //! a real mailbox (as Bruch et al., "An Analysis of Fusion Functions for Hybrid Retrieval", 2023,
 //! found). `Query::text_weight` moves the balance: lower for a strong embedding model on its own
 //! domain, higher where exact words and names matter.
+//!
+//! A schema can have several vector fields (`Schema::vector_named`: a title's embedding and a
+//! body's, an image's and its caption's), each with its own dimensions, metric and clusters. A
+//! query searches any of them (`Query::vector_named`), each as a retriever of its own, and fuses
+//! them as it fuses text and a vector: with text, the text has `text_weight` and the vector
+//! fields share the rest (equally, or by `Query::vector_weight`).
 
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
@@ -39,8 +45,30 @@ const STORED: &str = crate::segment::LEGACY_TEXT;
 
 // MARK: Schemas
 
+/// One of a schema's vector fields: its name (`""` for the default vector, `Schema::vector`),
+/// dimensions, and how its vectors are compared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VectorField {
+    pub name: String,
+    pub dims: usize,
+    pub metric: Metric,
+}
+
+/// A vector field as `Namespace::stats` finds it: its generations of centroids among the
+/// segments, and how many centroids the one trained on the most vectors has (0: no segment
+/// has clusters of it yet).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VectorFieldStats {
+    pub name: String,
+    pub dims: usize,
+    pub metric: Metric,
+    pub generations: usize,
+    pub clusters: usize,
+}
+
 /// What a namespace's documents hold: text fields (searched with BM25, each with a boost),
-/// typed attributes (filtered and returned), and optionally a vector of fixed dimensions.
+/// typed attributes (filtered and returned), and vectors of fixed dimensions: a default one
+/// (`vector`), named ones (`vector_named`), or both.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Schema {
     pub text: Vec<(String, f32)>,
@@ -49,9 +77,14 @@ pub struct Schema {
     /// data.
     pub analysis: Vec<Analyzer>,
     pub attrs: Vec<(String, Kind)>,
+    /// Every vector field, in the order they were declared (which is how the index numbers
+    /// them: fields can be added at the end, never moved), the default vector named `""`.
+    pub vectors: Vec<VectorField>,
+    /// The default vector's dimensions, as `vectors` has them (kept beside it for callers that
+    /// know only the one vector; set alone, opening a namespace adds it to `vectors`).
     pub vector: Option<usize>,
-    /// How vectors are compared (cosine unless `vector_with` says otherwise). Fixed once the
-    /// namespace has a vector.
+    /// How the default vector's vectors are compared (cosine unless `vector_with` says
+    /// otherwise), as `vectors` has it. Fixed once the namespace has vectors of it.
     pub metric: Metric,
     /// Whether text fields are stored, to come back with hits and as snippets (on by default).
     pub store_text: bool,
@@ -61,7 +94,7 @@ pub struct Schema {
 
 impl Default for Schema {
     fn default() -> Schema {
-        Schema { text: Vec::new(), analysis: Vec::new(), attrs: Vec::new(), vector: None, metric: Metric::Cosine, store_text: true, next_analyzer: Analyzer::PLAIN }
+        Schema { text: Vec::new(), analysis: Vec::new(), attrs: Vec::new(), vectors: Vec::new(), vector: None, metric: Metric::Cosine, store_text: true, next_analyzer: Analyzer::PLAIN }
     }
 }
 
@@ -145,7 +178,51 @@ impl Schema {
     pub fn vector_with(mut self, dims: usize, metric: Metric) -> Schema {
         self.vector = Some(dims);
         self.metric = metric;
+        match self.vectors.iter_mut().find(|f| f.name.is_empty()) {
+            Some(f) => (f.dims, f.metric) = (dims, metric),
+            None => self.vectors.push(VectorField { name: String::new(), dims, metric }),
+        }
         self
+    }
+
+    /// A named vector field of `dims` dimensions (cosine similarity): for documents with more
+    /// than one embedding (of their title and of their body, of an image and of its caption),
+    /// each searched on its own (`Query::vector_named`), and fused together. Beside the
+    /// default vector (`vector`) or without it; a document may have any of them.
+    pub fn vector_named(self, name: &str, dims: usize) -> Schema {
+        self.vector_named_with(name, dims, Metric::Cosine)
+    }
+
+    /// A named vector field compared by `metric` (see `vector_with`). Its name is its own: no
+    /// text field, attribute or other vector field may have it.
+    pub fn vector_named_with(mut self, name: &str, dims: usize, metric: Metric) -> Schema {
+        match self.vectors.iter_mut().find(|f| f.name == name && !name.is_empty()) {
+            Some(f) => (f.dims, f.metric) = (dims, metric),
+            None => self.vectors.push(VectorField { name: name.to_string(), dims, metric }),
+        }
+        self
+    }
+
+    /// A vector field's number in the index (its place in `vectors`), and the field.
+    fn vector_field(&self, name: &str) -> Option<(u16, &VectorField)> {
+        self.vectors.iter().enumerate().find(|(_, f)| f.name == name).map(|(i, f)| (i as u16, f))
+    }
+
+    /// The default vector's field, if the schema has one.
+    fn default_vector(&self) -> Option<(u16, &VectorField)> {
+        self.vector_field("")
+    }
+
+    /// `vectors` with `vector` and `metric` in it: what someone who set those alone meant. An
+    /// unnamed field in `vectors` without `vector` is `vector_named("")`, which is refused.
+    fn normalized(mut self) -> Result<Schema> {
+        match (self.vector, self.vectors.iter().position(|f| f.name.is_empty())) {
+            (Some(dims), Some(i)) => (self.vectors[i].dims, self.vectors[i].metric) = (dims, self.metric),
+            (Some(dims), None) => self.vectors.push(VectorField { name: String::new(), dims, metric: self.metric }),
+            (None, Some(_)) => return Err(Error::new(ErrorKind::InvalidInput, "a named vector field needs a name; the unnamed one is Schema::vector")),
+            (None, None) => {}
+        }
+        Ok(self)
     }
 
     fn field(&self, name: &str) -> Option<u8> {
@@ -170,7 +247,11 @@ impl Schema {
                 parts.push(format!("{name} {}", names.join(", ")));
             }
         }
-        if let Some(d) = self.vector {
+        for f in &self.vectors {
+            let name = if f.name.is_empty() { String::new() } else { format!("{} ", f.name) };
+            parts.push(if f.metric == Metric::Cosine { format!("vector {name}{}", f.dims) } else { format!("vector {name}{} ({})", f.dims, f.metric.name()) });
+        }
+        if self.vectors.is_empty() && let Some(d) = self.vector {
             parts.push(if self.metric == Metric::Cosine { format!("vector {d}") } else { format!("vector {d} ({})", self.metric.name()) });
         }
         if !self.store_text {
@@ -180,12 +261,14 @@ impl Schema {
     }
 
     fn encode(&self) -> String {
-        // 3 only with what 2 hasn't (a float attribute), 4 with what 3 hasn't (tags) and 5 with
-        // what 4 hasn't (vectors compared by another metric than cosine), so a schema an earlier
-        // release could read stays one it can.
+        // 3 only with what 2 hasn't (a float attribute), 4 with what 3 hasn't (tags), 5 with
+        // what 4 hasn't (vectors compared by another metric than cosine) and 6 with what 5
+        // hasn't (named vector fields), so a schema an earlier release could read stays one it
+        // can.
         let has = |kind: Kind| self.attrs.iter().any(|(_, k)| *k == kind);
         let metric = self.vector.map(|_| self.metric).filter(|m| *m != Metric::Cosine);
-        let version = if metric.is_some() { 5 } else if has(Kind::Tags) { 4 } else if has(Kind::Float) { 3 } else { 2 };
+        let named = self.vectors.iter().any(|f| !f.name.is_empty());
+        let version = if named { 6 } else if metric.is_some() { 5 } else if has(Kind::Tags) { 4 } else if has(Kind::Float) { 3 } else { 2 };
         let mut s = format!("fugudb schema {version}\n");
         for ((n, b), a) in self.text.iter().zip(self.analyzers()) {
             s.push_str(&format!("text {b} {} {n}\n", a.code()));
@@ -199,10 +282,13 @@ impl Schema {
             };
             s.push_str(&format!("{kind} {n}\n"));
         }
-        if let Some(d) = self.vector {
-            s.push_str(&match metric {
-                Some(m) => format!("vector {d} {}\n", m.name()),
-                None => format!("vector {d}\n"),
+        // Vector fields in the index's order: the default one as it always was, a named one
+        // with its metric and then its name (which, like a text field's, can have spaces).
+        for f in &self.vectors {
+            s.push_str(&match (f.name.is_empty(), f.metric) {
+                (true, Metric::Cosine) => format!("vector {}\n", f.dims),
+                (true, m) => format!("vector {} {}\n", f.dims, m.name()),
+                (false, m) => format!("vectorfield {} {} {}\n", f.dims, m.name(), f.name),
             });
         }
         if !self.store_text {
@@ -215,9 +301,9 @@ impl Schema {
         let mut s = Schema::new();
         let mut lines = text.lines();
         // 1: text fields without an analyzer (plain). 2: "text BOOST ANALYZER NAME". 3: float
-        // attributes. 4: tags. 5: "vector DIMS METRIC".
+        // attributes. 4: tags. 5: "vector DIMS METRIC". 6: "vectorfield DIMS METRIC NAME".
         let version = lines.next()?.strip_prefix("fugudb schema ")?.parse::<u32>().ok()?;
-        if !(1..=5).contains(&version) {
+        if !(1..=6).contains(&version) {
             return None;
         }
         for line in lines {
@@ -242,12 +328,22 @@ impl Schema {
                 s = s.text_with(n, b.parse().ok()?, Analyzer::from_code(a)?);
                 continue;
             }
+            if version >= 6 && line.starts_with("vectorfield ") {
+                let mut it = line.splitn(4, ' ');
+                let (_, d, m, n) = (it.next()?, it.next()?, it.next()?, it.next()?);
+                if n.is_empty() || s.vector_field(n).is_some() {
+                    return None;
+                }
+                s = s.vector_named_with(n, d.parse().ok()?, Metric::from_name(m)?);
+                continue;
+            }
             let mut it = line.splitn(3, ' ');
             match (it.next()?, it.next(), it.next()) {
                 ("text", Some(b), Some(n)) => s = s.text_with(n, b.parse().ok()?, Analyzer::PLAIN),
                 ("int", Some(n), None) => s.attrs.push((n.to_string(), Kind::Int)),
                 ("string", Some(n), None) => s.attrs.push((n.to_string(), Kind::Str)),
-                ("vector", Some(d), None) => s.vector = Some(d.parse().ok()?),
+                ("vector", _, _) if s.vector.is_some() => return None,
+                ("vector", Some(d), None) => s = s.vector(d.parse().ok()?),
                 ("vector", Some(d), Some(m)) if version >= 5 => s = s.vector_with(d.parse().ok()?, Metric::from_name(m)?),
                 ("store_text", Some(b), None) => s.store_text = b.parse().ok()?,
                 _ => return None,
@@ -257,13 +353,14 @@ impl Schema {
     }
 
     /// Whether data written under `self` can be read under `next`: the same text fields in the
-    /// same order (more may follow), the same vector dimensions compared the same way,
-    /// attributes of unchanged kinds.
+    /// same order (more may follow), the same vector fields in the same order, of the same
+    /// dimensions compared the same way (more may follow), attributes of unchanged kinds.
     fn evolves_to(&self, next: &Schema) -> bool {
         // (Analyzers are the index's to check: they can change only while it's empty.)
         self.text.iter().zip(&next.text).all(|(a, b)| a.0 == b.0)
             && next.text.len() >= self.text.len()
-            && (self.vector.is_none() || self.vector == next.vector && self.metric == next.metric)
+            && next.vectors.len() >= self.vectors.len()
+            && self.vectors.iter().zip(&next.vectors).all(|(a, b)| a == b)
             && self.attrs.iter().all(|(n, k)| next.kind(n).is_none_or(|nk| nk == *k))
     }
 }
@@ -282,15 +379,27 @@ impl Database {
     }
 
     /// Opens a namespace (or creates it with `schema`). A namespace's schema can grow: more text
-    /// fields at the end, more attributes, a vector if it had none.
+    /// fields at the end, more attributes, more vector fields at the end (the default vector
+    /// among them, if it had none).
     pub fn namespace(&self, name: &str, schema: Schema) -> Result<Namespace> {
         if !valid_name(name) {
             return Err(Error::new(ErrorKind::InvalidInput, "namespace names are letters, digits, - and _"));
         }
+        let schema = schema.normalized()?;
         if schema.text.len() > MAX_FIELDS {
             return Err(Error::new(ErrorKind::InvalidInput, format!("at most {MAX_FIELDS} text fields")));
         }
-        let mut names: Vec<&str> = schema.text.iter().map(|(n, _)| n.as_str()).chain(schema.attrs.iter().map(|(n, _)| n.as_str())).collect();
+        if schema.vectors.len() > crate::index::MAX_VECTOR_FIELDS {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("at most {} vector fields", crate::index::MAX_VECTOR_FIELDS)));
+        }
+        if schema.vectors.iter().filter(|f| f.name.is_empty()).count() > 1 {
+            return Err(Error::new(ErrorKind::InvalidInput, "a named vector field needs a name; the unnamed one is Schema::vector"));
+        }
+        if let Some(f) = schema.vectors.iter().find(|f| f.dims == 0) {
+            return Err(Error::new(ErrorKind::InvalidInput, if f.name.is_empty() { "the vector has 0 dimensions; it needs at least 1".to_string() } else { format!("vector field {:?} has 0 dimensions; it needs at least 1", f.name) }));
+        }
+        let named = schema.vectors.iter().filter(|f| !f.name.is_empty()).map(|f| f.name.as_str());
+        let mut names: Vec<&str> = schema.text.iter().map(|(n, _)| n.as_str()).chain(schema.attrs.iter().map(|(n, _)| n.as_str())).chain(named).collect();
         if names.iter().any(|n| n.is_empty() || n.chars().any(char::is_control)) {
             return Err(Error::new(ErrorKind::InvalidInput, "field names must be nonempty and contain no control characters"));
         }
@@ -305,6 +414,9 @@ impl Database {
         }
         if let Some((n, _)) = schema.attrs.iter().find(|(n, _)| n.starts_with("_fugu.")) {
             return Err(Error::new(ErrorKind::InvalidInput, format!("attribute names can't start with \"_fugu.\" ({n:?})")));
+        }
+        if let Some(f) = schema.vectors.iter().find(|f| f.name.starts_with("_fugu.")) {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("vector field names can't start with \"_fugu.\" ({:?})", f.name)));
         }
         let dir = self.dir.join(name);
         let file = dir.join("schema");
@@ -324,13 +436,14 @@ impl Database {
         validate()?;
         // Revalidate under the lock before replay: a rejected schema must not leave a partially
         // opened Index whose Drop checkpoints data using the caller's obsolete field count.
-        let mut index = Index::open_validated(&dir, schema.text.len().max(1), validate)?;
+        let dims: Vec<_> = schema.vectors.iter().map(|field| field.dims).collect();
+        let mut index = Index::open_validated(&dir, schema.text.len().max(1), Some(&dims), validate)?;
         index.store_text = schema.store_text;
         index.set_analyzers(schema.analyzers())?;
-        // The index keeps its own record of how its vectors are compared (it replays its log
-        // by it), and refuses another once it holds vectors.
-        if schema.vector.is_some() {
-            index.set_metric(schema.metric)?;
+        // The index keeps its own record of how each vector field's vectors are compared (it
+        // replays its log by it), and refuses another once the field holds vectors.
+        if !schema.vectors.is_empty() {
+            index.set_vectors(schema.vectors.iter().map(|f| f.metric).collect())?;
         }
         crate::index::write_atomic(&file, schema.encode().as_bytes())?;
         Ok(Namespace { name: name.to_string(), schema, home: self.dir.clone(), index: Arc::new(Shared::new(index)) })
@@ -366,12 +479,21 @@ impl Database {
         };
         let schema = Schema::decode(&stored).ok_or_else(|| Error::new(ErrorKind::InvalidData, "unreadable schema"))?;
         let seen = Index::on_disk(&dir);
-        let index = Index::open_read_only(&dir, schema.text.len().max(1))?;
+        let dims: Vec<_> = schema.vectors.iter().map(|field| field.dims).collect();
+        let index = Index::open_reader(&dir, schema.text.len().max(1), Some(&dims))?;
         // Vectors stored for one metric aren't another's: a schema beside an index that
-        // compares its vectors otherwise is files of two namespaces, and is refused.
-        if schema.vector.is_some() && index.view().dims() != 0 && index.metric() != schema.metric {
-            return Err(Error::new(ErrorKind::InvalidData, format!("namespace {name:?}'s schema compares vectors by {}, its index by {}", schema.metric.name(), index.metric().name())));
+        // compares a field's vectors otherwise is files of two namespaces, and is refused.
+        let view = index.view();
+        for (f, field) in schema.vectors.iter().enumerate() {
+            if let Some(&(dims, metric)) = view.vector_fields().get(f)
+                && dims != 0
+                && metric != field.metric
+            {
+                let which = if field.name.is_empty() { String::new() } else { format!(" {:?}", field.name) };
+                return Err(Error::new(ErrorKind::InvalidData, format!("namespace {name:?}'s schema compares vectors{which} by {}, its index by {}", field.metric.name(), metric.name())));
+            }
         }
+        drop(view);
         let shared = Shared::new(index);
         shared.seen.store(seen, std::sync::atomic::Ordering::Relaxed);
         Ok(Namespace { name: name.to_string(), schema, home: self.dir.clone(), index: Arc::new(shared) })
@@ -404,6 +526,17 @@ impl Database {
 /// A namespace is a directory of that name, so nothing else is allowed in it.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// A stable 63-bit integer key for a string id (FNV-1a), matching Python's `hinny.key`, Node's
+/// `key`, and C's `hinny_key`.
+pub fn key(id: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in id.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h & (u64::MAX >> 1)
 }
 
 /// The index: writes take turns on a mutex; queries take a view (`Reader`), never the mutex, so
@@ -440,13 +573,13 @@ pub enum Change {
 /// The namespace as of one moment: queries and reads on it see exactly the writes before it was
 /// taken, however many come after, for as long as it's kept.
 pub struct Snapshot {
-    ns: Namespace,
+    schema: Schema,
     view: Arc<View>,
 }
 
 impl Snapshot {
     pub fn query(&self) -> Query<'_> {
-        Query { view: Some(self.view.clone()), ..self.ns.query() }
+        Query::new(&self.schema, QueryView::Snapshot(&self.view))
     }
 
     pub fn get(&self, key: u64) -> Option<Vec<(String, Value)>> {
@@ -455,7 +588,12 @@ impl Snapshot {
 
     pub fn text(&self, key: u64) -> Option<Vec<(String, String)>> {
         self.view.get(key)?;
-        Some(named(&self.ns.schema, self.view.text(key)))
+        Some(named(&self.schema, self.view.text(key)))
+    }
+
+    /// A document as stored (see [`Namespace::document`]).
+    pub fn document(&self, key: u64) -> Option<StoredDocument> {
+        stored_document(&self.schema, &self.view, key)
     }
 
     pub fn versions(&self) -> HashMap<u64, u64> {
@@ -475,6 +613,18 @@ impl Snapshot {
     /// The sequence number of the newest batch it includes.
     pub fn seq(&self) -> u64 {
         self.view.seq()
+    }
+}
+
+fn reserve_fork_dir(parent: &Path, name: &str, sequence: &std::sync::atomic::AtomicU64) -> Result<PathBuf> {
+    loop {
+        let seq = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = parent.join(format!(".fork-{name}-{}-{seq}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -503,7 +653,7 @@ pub struct Files {
 }
 
 /// What to change of a document that is there (`Namespace::patch`): the text fields,
-/// attributes and vector named here are replaced, those in `remove` taken away, and everything
+/// attributes and vectors named here are replaced, those in `remove` taken away, and everything
 /// else stays as it is.
 #[derive(Clone, Debug, Default)]
 pub struct Patch {
@@ -511,7 +661,9 @@ pub struct Patch {
     texts: Vec<(String, String)>,
     attrs: Vec<(String, Value)>,
     removed: Vec<String>,
-    vector: Option<Vec<f32>>,
+    /// Vectors by field name (`""`: the default vector), each at most once.
+    vectors: Vec<(String, Vec<f32>)>,
+    clear_vector: bool,
 }
 
 impl Patch {
@@ -556,26 +708,49 @@ impl Patch {
         self
     }
 
-    pub fn vector(mut self, vector: Vec<f32>) -> Patch {
-        self.vector = Some(vector);
+    /// The default vector (its other vectors, if it has named ones, stay as they are).
+    pub fn vector(self, vector: Vec<f32>) -> Patch {
+        self.vector_named("", vector)
+    }
+
+    /// A named vector field's vector.
+    pub fn vector_named(mut self, name: &str, vector: Vec<f32>) -> Patch {
+        set_vector(&mut self.vectors, name, vector);
         self
     }
 
-    /// Takes an attribute or a text field away from the document.
+    /// Takes the document's default vector away (it is then found by text, attributes and its
+    /// named vectors only). Not with `vector` in the same patch.
+    pub fn clear_vector(mut self) -> Patch {
+        self.clear_vector = true;
+        self
+    }
+
+    /// Takes an attribute, a text field, a sparse field or a named vector away from the
+    /// document. Not with a value for it in the same patch.
     pub fn remove(mut self, name: &str) -> Patch {
         self.removed.push(name.to_string());
         self
     }
 }
 
-/// A document to write: a key (unique in its namespace), text fields, attributes, a vector.
+/// A document to write: a key (unique in its namespace), text fields, attributes, vectors.
 #[derive(Clone, Debug, Default)]
 pub struct Document {
     key: u64,
     version: u64,
     texts: Vec<(String, String)>,
     attrs: Vec<(String, Value)>,
-    vector: Option<Vec<f32>>,
+    /// Vectors by field name (`""`: the default vector), each at most once.
+    vectors: Vec<(String, Vec<f32>)>,
+}
+
+/// Sets `name`'s vector among `vectors` (in place of one it had).
+fn set_vector(vectors: &mut Vec<(String, Vec<f32>)>, name: &str, v: Vec<f32>) {
+    match vectors.iter_mut().find(|(n, _)| n == name) {
+        Some((_, old)) => *old = v,
+        None => vectors.push((name.to_string(), v)),
+    }
 }
 
 impl Document {
@@ -622,8 +797,15 @@ impl Document {
         self
     }
 
-    pub fn vector(mut self, v: Vec<f32>) -> Document {
-        self.vector = Some(v);
+    /// Its default vector (`Schema::vector`).
+    pub fn vector(self, v: Vec<f32>) -> Document {
+        self.vector_named("", v)
+    }
+
+    /// Its vector of a named vector field (`Schema::vector_named`). A document has any of the
+    /// schema's vector fields, or none.
+    pub fn vector_named(mut self, name: &str, v: Vec<f32>) -> Document {
+        set_vector(&mut self.vectors, name, v);
         self
     }
 }
@@ -636,10 +818,15 @@ pub struct Hit {
     pub score: f32,
     /// BM25 score, when the query had text and this document matched it.
     pub text_score: Option<f32>,
-    /// When the query had a vector: how near this document's is, by the schema's metric. The
+    /// When the query had a vector: how near this document's is, by the field's metric. The
     /// cosine; for `Metric::Euclidean` the squared distance negated (0 for the query itself,
-    /// lower the farther); for `Metric::Dot` the dot product.
+    /// lower the farther); for `Metric::Dot` the dot product. The default vector's, when the
+    /// query searched it (and found this document); else, when it searched one named vector
+    /// field alone, that field's; else none (`vector_scores` has each).
     pub vector_score: Option<f32>,
+    /// The same for every vector field the query searched and found this document by, in the
+    /// schema's order (`""`: the default vector).
+    pub vector_scores: Vec<(String, f32)>,
     pub attributes: Vec<(String, Value)>,
     /// Stored text by field (empty when the schema doesn't store text, or `Query::with_text(false)`).
     pub text: Vec<(String, String)>,
@@ -657,6 +844,55 @@ impl Hit {
     pub fn text(&self, field: &str) -> Option<&str> {
         self.text.iter().find(|(n, _)| n == field).map(|(_, t)| t.as_str())
     }
+}
+
+/// A document as it is stored (`Namespace::document`): its version, attributes, stored text by
+/// field (empty when the schema doesn't store text) and vectors. A sparse field's text is its
+/// terms as the index keeps them, not as they were given.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredDocument {
+    pub key: u64,
+    pub version: u64,
+    pub attributes: Vec<(String, Value)>,
+    pub text: Vec<(String, String)>,
+    /// Its default vector. As stored: in half precision (11 bits of each component), and
+    /// normalized for cosine.
+    pub vector: Option<Vec<f32>>,
+    /// Its vectors of named vector fields, as stored, in the schema's order (those it has).
+    pub vectors: Vec<(String, Vec<f32>)>,
+}
+
+impl StoredDocument {
+    pub fn attr(&self, name: &str) -> Option<&Value> {
+        self.attributes.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    /// A text field's stored text.
+    pub fn text(&self, field: &str) -> Option<&str> {
+        self.text.iter().find(|(n, _)| n == field).map(|(_, t)| t.as_str())
+    }
+
+    /// Its vector of a vector field (`""`: the default vector), as stored.
+    pub fn vector_named(&self, name: &str) -> Option<&[f32]> {
+        if name.is_empty() {
+            return self.vector.as_deref();
+        }
+        self.vectors.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_slice())
+    }
+}
+
+/// `key`'s document in `view`, as stored.
+fn stored_document(schema: &Schema, view: &View, key: u64) -> Option<StoredDocument> {
+    let whole = view.document(key)?;
+    let (mut vector, mut vectors) = (None, Vec::new());
+    for (field, v) in schema.vectors.iter().zip(whole.vectors) {
+        match (field.name.is_empty(), v) {
+            (true, v) => vector = v,
+            (false, Some(v)) => vectors.push((field.name.clone(), v)),
+            (false, None) => {}
+        }
+    }
+    Some(StoredDocument { key, version: whole.version, attributes: without_legacy_text(whole.attrs), text: named(schema, whole.text), vector, vectors })
 }
 
 impl Namespace {
@@ -686,12 +922,26 @@ impl Namespace {
                 (None, _) => return Err(Error::new(ErrorKind::InvalidInput, format!("no attribute {name:?} in the schema"))),
             }
         }
-        if let Some(v) = &d.vector {
-            if self.schema.vector != Some(v.len()) {
-                return Err(Error::new(ErrorKind::InvalidInput, format!("a vector of {} dimensions; the schema has {:?}", v.len(), self.schema.vector)));
-            }
+        let mut vectors: Vec<(u16, Vec<f32>)> = Vec::with_capacity(d.vectors.len());
+        for (name, v) in d.vectors {
+            let field = self.vector_field_for(&name, &v)?;
+            vectors.push((field, v));
         }
-        Ok(Doc { key: d.key, version: d.version, passages: vec![texts], attrs: d.attrs, vector: d.vector })
+        // In field order, as they are stored.
+        vectors.sort_unstable_by_key(|(f, _)| *f);
+        Ok(Doc { key: d.key, version: d.version, passages: vec![texts], attrs: d.attrs, vectors })
+    }
+
+    /// The field a document's (or a patch's) vector of field `name` is of, if the schema has
+    /// one by that name with its dimensions (`""`: the default vector).
+    fn vector_field_for(&self, name: &str, v: &[f32]) -> Result<u16> {
+        match self.schema.vector_field(name) {
+            Some((f, field)) if field.dims == v.len() => Ok(f),
+            // (As this was said when there was only the default vector.)
+            _ if name.is_empty() => Err(Error::new(ErrorKind::InvalidInput, format!("a vector of {} dimensions; the schema has {:?}", v.len(), self.schema.vector))),
+            Some((_, field)) => Err(Error::new(ErrorKind::InvalidInput, format!("a vector {name:?} of {} dimensions; the schema's has {}", v.len(), field.dims))),
+            None => Err(Error::new(ErrorKind::InvalidInput, format!("no vector field {name:?} in the schema"))),
+        }
     }
 
     /// Adds or replaces a document, searchable on return and recoverable after a process crash.
@@ -701,25 +951,26 @@ impl Namespace {
         self.index.write().upsert(&doc)
     }
 
-    /// The document with `key` as it is, with `patch` applied; none if there is no such
-    /// document.
-    fn patched(&self, view: &crate::index::View, key: u64, patch: &Patch) -> Result<Option<Doc>> {
-        let Some(whole) = view.document(key) else { return Ok(None) };
+    /// Checks a patch against the schema before applying it (so invalid patches are refused even
+    /// when no document matches a filter or condition).
+    fn validate_patch(&self, patch: &Patch) -> Result<()> {
         let refuse = |what: String| Err(Error::new(ErrorKind::InvalidInput, what));
-        // Its text is indexed again from what was stored: without that there is none to index.
         if !self.schema.text.is_empty() && !self.schema.store_text {
             return refuse(format!("namespace {:?} doesn't keep text (store_text is off), so a document can't be changed in part: write it whole", self.name));
-        }
-        if whole.passages > 1 {
-            return refuse(format!("document {key} has {} passages; one of several passages can't be changed in part", whole.passages));
         }
         if let Some((name, _)) = patch.texts.iter().find(|(n, _)| self.schema.field(n).is_none()) {
             return refuse(format!("no text field {name:?} in the schema"));
         }
-        if let Some(name) = patch.removed.iter().find(|n| self.schema.field(n).is_none() && self.schema.kind(n).is_none()) {
-            return refuse(format!("no text field or attribute {name:?} in the schema"));
+        // (A named vector field's name: `remove` takes its vector away; the default vector's,
+        // `""`, isn't a name to give, `clear_vector` is.)
+        let vector_named = |n: &str| !n.is_empty() && self.schema.vector_field(n).is_some();
+        if let Some(name) = patch.removed.iter().find(|n| self.schema.field(n).is_none() && self.schema.kind(n).is_none() && !vector_named(n)) {
+            return refuse(format!("no text field, attribute or vector field {name:?} in the schema"));
         }
         let gone = |name: &str| patch.removed.iter().any(|r| r == name);
+        for name in patch.texts.iter().map(|(n, _)| n).chain(patch.attrs.iter().map(|(n, _)| n)) {
+            if gone(name) { return refuse(format!("a patch can't both set and remove {name:?}")); }
+        }
         // A sparse field's terms aren't kept as they were given (they aren't text to show), so
         // there is nothing to write them again from: the patch has to bring them, or drop them.
         for ((field, _), analyzer) in self.schema.text.iter().zip(self.schema.analyzers()) {
@@ -727,7 +978,48 @@ impl Namespace {
                 return refuse(format!("namespace {:?} has the sparse field {field:?}, whose terms aren't kept as they were given: a patch must give them again (Patch::sparse) or remove the field, or the document be written whole", self.name));
             }
         }
+        for (name, v) in &patch.attrs {
+            match (self.schema.kind(name), v) {
+                (Some(Kind::Float), Value::Float(x)) if x.is_nan() => return refuse(format!("attribute {name:?} is not a number (NaN)")),
+                (Some(Kind::Int), Value::Int(crate::attrs::NO_INT)) => return refuse(format!("attribute {name:?} is -2^63, the one integer an attribute can't be")),
+                (Some(Kind::Float), Value::Int(_)) => {}
+                (Some(Kind::Tags), Value::Str(_)) => {}
+                (Some(k), _) if k == v.kind() => {}
+                (Some(_), _) => return refuse(format!("attribute {name:?} has another type in the schema")),
+                (None, _) => return refuse(format!("no attribute {name:?} in the schema")),
+            }
+        }
+        if patch.clear_vector && patch.vectors.iter().any(|(n, _)| n.is_empty()) {
+            return refuse("a patch can't both give a vector and clear it".to_string());
+        }
+        for (name, v) in &patch.vectors {
+            let f = self.vector_field_for(name, v)?;
+            crate::index::validate_components(v, self.schema.vectors[f as usize].metric)?;
+            if gone(name) && !name.is_empty() {
+                return refuse(format!("a patch can't both give the vector {name:?} and remove it"));
+            }
+
+        }
+        Ok(())
+    }
+
+    /// The document with `key` as it is, with `patch` applied; none if there is no such
+    /// document.
+    fn patched(&self, view: &crate::index::View, key: u64, patch: &Patch) -> Result<Option<Doc>> {
+        let Some(whole) = view.document(key) else { return Ok(None) };
+        if whole.passages > 1 {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("document {key} has {} passages; one of several passages can't be changed in part", whole.passages)));
+        }
+        let gone = |name: &str| patch.removed.iter().any(|r| r == name);
         let mut d = Document::new(key).version(patch.version.unwrap_or(whole.version));
+        for (i, (field, _)) in self.schema.text.iter().enumerate() {
+            if whole.text.as_ref().and_then(|texts| texts.get(i)).is_none_or(String::is_empty)
+                && !gone(field) && !patch.texts.iter().any(|(n, _)| n == field)
+                && view.has_indexed_text(key, i)
+            {
+                return Err(Error::new(ErrorKind::InvalidInput, format!("document {key} has unstored text in {field:?}: supply or remove that field")));
+            }
+        }
         for (field, text) in named(&self.schema, whole.text) {
             if !gone(&field) && !patch.texts.iter().any(|(n, _)| *n == field) {
                 d = d.text(&field, text);
@@ -736,7 +1028,17 @@ impl Namespace {
         d.texts.extend(patch.texts.iter().cloned());
         d.attrs = without_legacy_text(whole.attrs).into_iter().filter(|(n, _)| !gone(n) && !patch.attrs.iter().any(|(p, _)| p == n)).collect();
         d.attrs.extend(patch.attrs.iter().cloned());
-        d.vector = patch.vector.clone().or(whole.vector);
+        // Each vector field's: the patch's, none if it takes it away, else the document's.
+        let mut stored = whole.vectors.into_iter();
+        for field in &self.schema.vectors {
+            let (name, v) = (field.name.as_str(), stored.next().flatten());
+            let cleared = if name.is_empty() { patch.clear_vector } else { gone(name) };
+            match patch.vectors.iter().find(|(n, _)| n == name) {
+                Some((_, v)) => d.vectors.push((name.to_string(), v.clone())),
+                None if cleared => {}
+                None => d.vectors.extend(v.map(|v| (name.to_string(), v))),
+            }
+        }
         self.to_doc(d).map(Some)
     }
 
@@ -747,6 +1049,7 @@ impl Namespace {
     /// The document is read and written again whole under the writer's lock, so a patch costs
     /// what an upsert does, and needs the text to have been stored (the default).
     pub fn patch(&self, key: u64, patch: &Patch) -> Result<bool> {
+        self.validate_patch(patch)?;
         let mut index = self.index.write();
         match self.patched(&index.view(), key, patch)? {
             Some(doc) => index.upsert(&doc).map(|()| true),
@@ -757,6 +1060,7 @@ impl Namespace {
     /// `patch`, for every document that passes `filter` now; how many that was. In batches of
     /// 10,000 documents, each all or nothing.
     pub fn patch_where(&self, filter: &Filter, patch: &Patch) -> Result<u64> {
+        self.validate_patch(patch)?;
         let mut index = self.index.write();
         let keys = index.view().keys(filter);
         for batch in keys.chunks(10_000) {
@@ -782,6 +1086,7 @@ impl Namespace {
 
     /// `patch`, only if the document passes `condition`. Whether it was changed.
     pub fn patch_if(&self, key: u64, patch: &Patch, condition: &Filter) -> Result<bool> {
+        self.validate_patch(patch)?;
         let mut index = self.index.write();
         let view = index.view();
         if view.passes(key, condition) != Some(true) {
@@ -845,7 +1150,7 @@ impl Namespace {
 
     /// The namespace as of now, kept consistent while it's held.
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot { ns: self.clone(), view: self.index.view() }
+        Snapshot { schema: self.schema.clone(), view: self.index.view() }
     }
 
     /// A document's attributes, if it exists.
@@ -859,6 +1164,12 @@ impl Namespace {
         let view = self.index.view();
         view.get(key)?;
         Some(named(&self.schema, view.text(key)))
+    }
+
+    /// A document whole, as stored: version, attributes, text and vector, read at once (so
+    /// from one state of the namespace). None if there is no such document.
+    pub fn document(&self, key: u64) -> Option<StoredDocument> {
+        stored_document(&self.schema, &self.index.view(), key)
     }
 
     /// Every document's version, by key.
@@ -967,26 +1278,26 @@ impl Namespace {
         if to.exists() {
             return Err(Error::new(ErrorKind::AlreadyExists, format!("there is a namespace {name:?} in {} already", database.dir.display())));
         }
-        // Built under a name no namespace can have and renamed whole, so a fork is there or it
-        // isn't; what a process that died left under that name goes first.
-        let building = database.dir.join(format!(".fork-{name}"));
-        let _ = std::fs::remove_dir_all(&building);
+        // Built under a unique hidden name and renamed whole, so a fork is there or it isn't and
+        // concurrent forks for the same target never clobber each other's staging directory.
+        static FORK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let building = reserve_fork_dir(&database.dir, name, &FORK_SEQ)?;
         let mut renamed = false;
         let made = (|| -> Result<Namespace> {
             self.index.write().fork(&building)?;
             crate::index::write_atomic(&building.join("schema"), self.schema.encode().as_bytes())?;
-            std::fs::rename(&building, &to)?;
+            if let Err(e) = std::fs::rename(&building, &to) {
+                if e.kind() == ErrorKind::DirectoryNotEmpty || to.exists() {
+                    return Err(Error::new(ErrorKind::AlreadyExists, format!("there is a namespace {name:?} in {} already", database.dir.display())));
+                }
+                return Err(e);
+            }
             renamed = true;
             crate::index::sync_dir(&database.dir)?;
             database.namespace(name, self.schema.clone())
         })();
-        // A fork that failed is not there, whichever step failed (unless someone else has it
-        // open by now: then it is theirs).
-        if let Err(e) = &made {
+        if !renamed {
             let _ = std::fs::remove_dir_all(&building);
-            if renamed && e.kind() != ErrorKind::WouldBlock {
-                let _ = std::fs::remove_dir_all(&to);
-            }
         }
         made
     }
@@ -1011,8 +1322,21 @@ impl Namespace {
         }
     }
 
+    /// The index as of now, its vector fields by the schema's names and dimensions.
     pub fn stats(&self) -> crate::index::Stats {
-        self.index.write().stats()
+        let mut s = self.index.write().stats();
+        let fields = std::mem::take(&mut s.vector_fields);
+        s.vector_fields = self
+            .schema
+            .vectors
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let found = fields.get(i);
+                VectorFieldStats { name: f.name.clone(), dims: f.dims, metric: f.metric, generations: found.map_or(0, |x| x.generations), clusters: found.map_or(0, |x| x.clusters) }
+            })
+            .collect();
+        s
     }
 
     /// Reads every file on disk against the checksums written with it and says what it read; an
@@ -1033,13 +1357,18 @@ impl Namespace {
     }
 
     pub fn set_limits(&self, max_batch_bytes: usize, flush_bytes: usize) {
+        self.update_limits(Some(max_batch_bytes), Some(flush_bytes));
+    }
+
+    /// Updates the supplied writer limits atomically.
+    pub fn update_limits(&self, max_batch_bytes: Option<usize>, flush_bytes: Option<usize>) {
         let mut index = self.index.write();
-        index.max_batch_bytes = max_batch_bytes;
-        index.flush_bytes = flush_bytes.max(1);
+        if let Some(n) = max_batch_bytes { index.max_batch_bytes = n; }
+        if let Some(n) = flush_bytes { index.flush_bytes = n.max(1); }
     }
 
     pub fn query(&self) -> Query<'_> {
-        Query { ns: self, view: None, text: None, vector: None, filter: None, limit: 10, order_by: None, all_words: false, typing: 0, nprobe: 0, snippet: 240, with_text: true, fusion: Fusion::default(), sparse: Vec::new(), candidates: (0, 0), sparse_candidates: 0, deadline: None, cancel: None }
+        Query::new(&self.schema, QueryView::Live(&self.index.reader))
     }
 }
 
@@ -1081,39 +1410,36 @@ pub const MAX_QUERY_TERMS: usize = 4096;
 
 /// Fuses ranked (key, score) lists: (key, fused score, text score, vector score), best first.
 pub fn fuse(text: &[(u64, f32)], vector: &[(u64, f32)], fusion: Fusion) -> Vec<(u64, f32, Option<f32>, Option<f32>)> {
-    let mut fused: HashMap<u64, (f32, Option<f32>, Option<f32>)> = HashMap::new();
-    let scaled = |list: &[(u64, f32)]| -> Vec<(u64, f32, f32)> {
-        let (lo, hi) = list.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &(_, s)| (lo.min(s), hi.max(s)));
-        list.iter().map(|&(k, s)| (k, s, if hi > lo { (s - lo) / (hi - lo) } else { 1.0 })).collect()
+    let (t, v) = match fusion {
+        Fusion::Convex { text_weight } => (text_weight.clamp(0.0, 1.0), 1.0 - text_weight.clamp(0.0, 1.0)),
+        Fusion::Rrf { .. } => (1.0, 1.0),
     };
-    match fusion {
-        Fusion::Convex { text_weight } => {
-            let w = text_weight.clamp(0.0, 1.0);
-            for (k, s, x) in scaled(text) {
-                let e = fused.entry(k).or_default();
-                e.0 += w * x;
-                e.1 = Some(s);
-            }
-            for (k, s, x) in scaled(vector) {
-                let e = fused.entry(k).or_default();
-                e.0 += (1.0 - w) * x;
-                e.2 = Some(s);
-            }
-        }
-        Fusion::Rrf { k: rk } => {
-            for (rank, &(k, s)) in text.iter().enumerate() {
-                let e = fused.entry(k).or_default();
-                e.0 += 1.0 / (rk + rank as f32 + 1.0);
-                e.1 = Some(s);
-            }
-            for (rank, &(k, s)) in vector.iter().enumerate() {
-                let e = fused.entry(k).or_default();
-                e.0 += 1.0 / (rk + rank as f32 + 1.0);
-                e.2 = Some(s);
-            }
+    fuse_many(&[(text, t), (vector, v)], fusion).into_iter().map(|(k, s, parts)| (k, s, parts[0], parts[1])).collect()
+}
+
+/// Fuses any number of ranked (key, score) lists, each with its weight: (key, fused score, each
+/// list's score for it), best first. `Fusion::Convex` adds each list's scores scaled to 0–1 over
+/// what it found, times its weight (a document a list didn't find gets 0 from it; the weights
+/// say what `text_weight` would, and it isn't read); `Fusion::Rrf` adds 1 / (k + rank), times
+/// the weight.
+pub fn fuse_many(lists: &[(&[(u64, f32)], f32)], fusion: Fusion) -> Vec<(u64, f32, Vec<Option<f32>>)> {
+    let mut fused: HashMap<u64, (f64, Vec<Option<f32>>)> = HashMap::new();
+    let scaled = |list: &[(u64, f32)]| -> Vec<(u64, f32, f64)> {
+        let (lo, hi) = list.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &(_, s)| (lo.min(s), hi.max(s)));
+        list.iter().map(|&(k, s)| (k, s, if hi > lo { (f64::from(s) - f64::from(lo)) / (f64::from(hi) - f64::from(lo)) } else { 1.0 })).collect()
+    };
+    for (i, &(list, weight)) in lists.iter().enumerate() {
+        let parts: Vec<(u64, f32, f64)> = match fusion {
+            Fusion::Convex { .. } => scaled(list),
+            Fusion::Rrf { k: rk } => list.iter().enumerate().map(|(rank, &(k, s))| (k, s, 1.0 / (f64::from(rk) + rank as f64 + 1.0))).collect(),
+        };
+        for (k, s, x) in parts {
+            let e = fused.entry(k).or_insert_with(|| (0.0, vec![None; lists.len()]));
+            e.0 += f64::from(weight) * x;
+            e.1[i] = Some(s);
         }
     }
-    let mut v: Vec<_> = fused.into_iter().map(|(k, (s, t, ve))| (k, s, t, ve)).collect();
+    let mut v: Vec<_> = fused.into_iter().map(|(k, (s, parts))| (k, s as f32, parts)).collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     v
 }
@@ -1128,13 +1454,19 @@ pub struct Retrieved {
     pub scores: Option<(f32, f32)>,
 }
 
-/// How a hybrid query's two rankings became one (`Query::explain`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// How a fused query's rankings became one (`Query::explain`): a hybrid query's text and
+/// vectors, or the vector fields of a query that searched several.
+#[derive(Clone, Debug, PartialEq)]
 pub struct FusionStats {
-    /// BM25 over the text fields, plus any sparse fields.
+    /// BM25 over the text fields, plus any sparse fields (nothing, of depth 0, for a query of
+    /// vectors alone).
     pub lexical: Retrieved,
+    /// The default vector's retriever, when the query searched it; else the first vector field's
+    /// it searched (`vectors` has each).
     pub vector: Retrieved,
-    /// Candidates both retrievers found.
+    /// Each vector field's retriever, in the schema's order (`""`: the default vector).
+    pub vectors: Vec<(String, Retrieved)>,
+    /// Candidates more than one retriever found (of two, both).
     pub both: usize,
     /// Distinct candidates fused, before the limit.
     pub fused: usize,
@@ -1149,13 +1481,19 @@ impl Retrieved {
 
 /// A query: text, a vector, or both; a filter; a limit; or attributes alone, ordered.
 pub struct Query<'a> {
-    ns: &'a Namespace,
-    /// A snapshot's view; none for the newest.
-    view: Option<Arc<View>>,
+    schema: &'a Schema,
+    view: QueryView<'a>,
     text: Option<String>,
+    /// The default vector's query vector.
     vector: Option<Vec<f32>>,
+    /// Named vector fields' query vectors, as given.
+    named: Vec<(String, Vec<f32>)>,
+    /// Weights among the vector fields searched, by name (1 for one not named here).
+    vector_weights: Vec<(String, f32)>,
     filter: Option<Filter>,
     limit: usize,
+    /// Results skipped before the first returned (for pages).
+    offset: usize,
     order_by: Option<(String, bool)>,
     all_words: bool,
     /// Completions of the text's last word to search for too (0: it is a whole word).
@@ -1174,7 +1512,16 @@ pub struct Query<'a> {
     cancel: Option<crate::stop::Cancel>,
 }
 
-impl Query<'_> {
+enum QueryView<'a> {
+    Live(&'a Reader),
+    Snapshot(&'a View),
+}
+
+impl<'a> Query<'a> {
+    fn new(schema: &'a Schema, view: QueryView<'a>) -> Self {
+        Query { schema, view, text: None, vector: None, named: Vec::new(), vector_weights: Vec::new(), filter: None, limit: 10, offset: 0, order_by: None, all_words: false, typing: 0, nprobe: 0, snippet: 240, with_text: true, fusion: Fusion::default(), sparse: Vec::new(), candidates: (0, 0), sparse_candidates: 0, deadline: None, cancel: None }
+    }
+
     /// Weighted terms for a sparse field (a learned sparse model's query side: SPLADE's encoder,
     /// or for inference-free models the tokenizer's tokens with the model's weights). Scored by
     /// dot product with the documents' weights, together with any `text`, as the lexical side of
@@ -1192,9 +1539,29 @@ impl Query<'_> {
         self
     }
 
-    /// Nearest neighbours by cosine similarity. With `text` too, the query is hybrid.
+    /// Nearest neighbours of the default vector (`Schema::vector`), by its metric. With `text`
+    /// too, the query is hybrid.
     pub fn vector(mut self, v: Vec<f32>) -> Self {
         self.vector = Some(v);
+        self
+    }
+
+    /// Nearest neighbours of a named vector field (`Schema::vector_named`), by its metric. One
+    /// vector field alone ranks by its scores; several (each at most once, the default vector
+    /// among them if `vector` is given too) are fused as `fusion` says, and with `text` the
+    /// query is hybrid: the text has `text_weight` and the vector fields share the rest, by
+    /// `vector_weight`. Each field finds `candidates` of its own.
+    pub fn vector_named(mut self, name: &str, v: Vec<f32>) -> Self {
+        self.named.push((name.to_string(), v));
+        self
+    }
+
+    /// A vector field's weight among the vector fields the query searches (`""`: the default
+    /// vector; 1 for each unless said, so they share equally): each has its weight over all
+    /// theirs of the vectors' part of the fusion. Finite and at least 0; a field the query
+    /// doesn't search is passed over.
+    pub fn vector_weight(mut self, name: &str, weight: f32) -> Self {
+        self.vector_weights.push((name.to_string(), weight));
         self
     }
 
@@ -1208,6 +1575,14 @@ impl Query<'_> {
 
     pub fn limit(mut self, n: usize) -> Self {
         self.limit = n;
+        self
+    }
+
+    /// Skips the first `n` results (default 0): the page from `offset` to `offset + limit`. Pages
+    /// of a query are its results with a limit of `offset + limit`, cut, so they don't overlap
+    /// or leave gaps; a hybrid query's candidates grow to `offset + limit` past their budgets.
+    pub fn offset(mut self, n: usize) -> Self {
+        self.offset = n;
         self
     }
 
@@ -1315,18 +1690,54 @@ impl Query<'_> {
         if let Some((_, t, w)) = self.sparse.iter().find(|(_, _, w)| !w.is_finite()) {
             return Err(Error::new(ErrorKind::InvalidInput, format!("sparse term {t:?} has a weight of {w}; weights are finite")));
         }
-        let schema = &self.ns.schema;
+        let schema = self.schema;
+        // The vector fields searched, in the schema's order: (field, name, query vector).
+        let mut searched: Vec<(u16, &str, &[f32])> = Vec::new();
         if let Some(v) = &self.vector {
-            if schema.vector != Some(v.len()) {
-                return Err(Error::new(ErrorKind::InvalidInput, format!("a query vector of {} dimensions; the schema has {:?}", v.len(), schema.vector)));
+            match schema.default_vector() {
+                Some((f, field)) if field.dims == v.len() => searched.push((f, "", v)),
+                _ => return Err(Error::new(ErrorKind::InvalidInput, format!("a query vector of {} dimensions; the schema has {:?}", v.len(), schema.vector))),
             }
         }
+        for (name, v) in &self.named {
+            let (f, field) = schema.vector_field(name).ok_or_else(|| Error::new(ErrorKind::InvalidInput, format!("no vector field {name:?} in the schema")))?;
+            if field.dims != v.len() {
+                return Err(Error::new(ErrorKind::InvalidInput, format!("a query vector {name:?} of {} dimensions; the schema's has {}", v.len(), field.dims)));
+            }
+            if searched.iter().any(|(g, _, _)| *g == f) {
+                return Err(Error::new(ErrorKind::InvalidInput, if name.is_empty() { "the query gives the default vector twice".to_string() } else { format!("the query gives the vector {name:?} twice") }));
+            }
+            searched.push((f, field.name.as_str(), v));
+        }
+        if let Some((_, name, _)) = searched.iter().find(|(_, _, v)| !v.iter().all(|x| x.is_finite())) {
+            return Err(Error::new(ErrorKind::InvalidInput, if name.is_empty() { "the query vector has a non-finite value (NaN or infinity)".to_string() } else { format!("the query vector {name:?} has a non-finite value (NaN or infinity)") }));
+        }
+        searched.sort_by_key(|(f, _, _)| *f);
+        for (name, w) in &self.vector_weights {
+            if !w.is_finite() || *w < 0.0 {
+                return Err(Error::new(ErrorKind::InvalidInput, format!("vector field {name:?} has a weight of {w}; weights are finite and at least 0")));
+            }
+            if schema.vector_field(name).is_none() {
+                return Err(Error::new(ErrorKind::InvalidInput, format!("no vector field {name:?} in the schema")));
+            }
+        }
+        if let Some((name, _)) = &self.order_by && !matches!(schema.kind(name), Some(Kind::Int | Kind::Float)) {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("order_by needs a numeric attribute, got {name:?}")));
+        }
+        let weight = |name: &str| self.vector_weights.iter().rev().find(|(n, _)| n == name).map_or(1.0, |(_, w)| *w);
+        match self.fusion {
+            Fusion::Convex { text_weight } if !text_weight.is_finite() => return Err(Error::new(ErrorKind::InvalidInput, "text_weight must be finite")),
+            Fusion::Rrf { k } if !k.is_finite() || k <= 0.0 => return Err(Error::new(ErrorKind::InvalidInput, "RRF k must be positive and finite")),
+            _ => {}
+        }
+        // What is ranked: the page and every result before it.
+        let need = self.limit.saturating_add(self.offset);
         // A snapshot's view, or the newest for the length of the query (no shared count to bump).
         let current;
-        let index: &View = match &self.view {
-            Some(v) => v,
-            None => {
-                current = self.ns.index.reader.current();
+        let index: &View = match self.view {
+            QueryView::Snapshot(v) => v,
+            QueryView::Live(reader) => {
+                current = reader.current();
                 &current
             }
         };
@@ -1336,21 +1747,24 @@ impl Query<'_> {
             let f = schema.field(field).filter(|&f| schema.analyzers()[f as usize].sparse).ok_or_else(|| Error::new(ErrorKind::InvalidInput, format!("no sparse field {field:?} in the schema")))?;
             sparse.push((f, term.clone(), *w));
         }
+        stop.check()?;
+        if self.limit == 0 { return Ok((Vec::new(), None)); }
         let text = self.text.as_deref().filter(|t| !t.trim().is_empty());
         // The lexical retriever: BM25 over the text fields, plus sparse fields' dot products.
         let lexical = text.is_some() || !sparse.is_empty();
-        let hybrid = lexical && self.vector.is_some();
+        // Fused: a hybrid query (text and vectors), or one of several vector fields.
+        let fused = lexical as usize + searched.len() > 1;
         // Fused retrievers look deeper than the limit, by fixed budgets rather than a multiple of
         // it: scores are scaled over what each found, so a depth that grew with the limit made the
-        // ranking depend on how many results were asked for.
+        // ranking depend on how many results were asked for. (Each vector field has its own.)
         let budget = |set: usize, default: usize| if set == 0 { default } else { set };
         let lexical_budget = match (text.is_some(), !sparse.is_empty()) {
             (_, false) => budget(self.candidates.0, TEXT_CANDIDATES),
             (false, true) => budget(self.sparse_candidates, SPARSE_CANDIDATES),
             (true, true) => budget(self.candidates.0, TEXT_CANDIDATES).max(budget(self.sparse_candidates, SPARSE_CANDIDATES)),
         };
-        let depth = if hybrid { lexical_budget.max(self.limit) } else { self.limit };
-        let vector_depth = if hybrid { budget(self.candidates.1, VECTOR_CANDIDATES).max(self.limit) } else { self.limit };
+        let depth = if fused || self.order_by.is_some() { lexical_budget.max(need) } else { need };
+        let vector_depth = if fused || self.order_by.is_some() { budget(self.candidates.1, VECTOR_CANDIDATES).max(need) } else { need };
         let lexical_hits = || -> Vec<Found> {
             if lexical {
                 index.search(&Request { text: text.unwrap_or(""), fields: &fields, k: depth, all: self.all_words, expand: 0, prefix_last: self.typing, filter: self.filter.as_ref(), sparse: &sparse, stop: Some(&stop) })
@@ -1358,65 +1772,130 @@ impl Query<'_> {
                 Vec::new()
             }
         };
-        let nearest_hits = || -> Vec<Found> { self.vector.as_ref().map_or_else(Vec::new, |v| index.nearest_until(v, vector_depth, self.filter.as_ref(), self.nprobe, &stop)) };
-        // A hybrid query's two retrievers at once: it takes as long as the slower one.
-        let (text_hits, vector_hits) = if hybrid { crate::index::query_pool().join(lexical_hits, nearest_hits) } else { (lexical_hits(), nearest_hits()) };
+        let nearest = |&(field, _, v): &(u16, &str, &[f32])| -> Vec<Found> { index.nearest_in_until(field, v, vector_depth, self.filter.as_ref(), self.nprobe, &stop) };
+        let mut text_hits: Vec<Found> = Vec::new();
+        let mut vector_hits: Vec<Vec<Found>> = vec![Vec::new(); searched.len()];
+        if fused {
+            // Every retriever at once: the query takes as long as the slowest one.
+            let (lexical_hits, nearest) = (&lexical_hits, &nearest);
+            crate::index::query_pool().scope(|scope| {
+                if lexical {
+                    let text_hits = &mut text_hits;
+                    scope.spawn(move |_| *text_hits = lexical_hits());
+                }
+                for (hits, field) in vector_hits.iter_mut().zip(&searched) {
+                    scope.spawn(move |_| *hits = nearest(field));
+                }
+            });
+        } else if lexical {
+            text_hits = lexical_hits();
+        } else if let Some(field) = searched.first() {
+            vector_hits[0] = nearest(field);
+        }
         // A search that gave up returned what it had: report the stop, not partial results.
         if stop.stopped() {
             return Err(stop.error());
         }
-        let stats = (hybrid && explain).then(|| {
-            let lexical: std::collections::HashSet<u64> = text_hits.iter().map(|h| h.key).collect();
-            let both = vector_hits.iter().filter(|h| lexical.contains(&h.key)).count();
-            FusionStats { lexical: Retrieved::of(depth, &text_hits), vector: Retrieved::of(vector_depth, &vector_hits), both, fused: text_hits.len() + vector_hits.len() - both }
+        let stats = (fused && explain).then(|| {
+            // How many retrievers found each candidate.
+            let mut found: HashMap<u64, usize> = HashMap::new();
+            for hits in std::iter::once(&text_hits).chain(&vector_hits) {
+                for key in hits.iter().map(|h| h.key).collect::<std::collections::HashSet<u64>>() {
+                    *found.entry(key).or_default() += 1;
+                }
+            }
+            let vectors: Vec<(String, Retrieved)> = searched.iter().zip(&vector_hits).map(|((_, name, _), hits)| (name.to_string(), Retrieved::of(vector_depth, hits))).collect();
+            let vector = vectors.iter().find(|(name, _)| name.is_empty()).or(vectors.first()).map_or(Retrieved { depth: 0, found: 0, scores: None }, |(_, r)| *r);
+            let lexical = if lexical { Retrieved::of(depth, &text_hits) } else { Retrieved { depth: 0, found: 0, scores: None } };
+            FusionStats { lexical, vector, vectors, both: found.values().filter(|&&n| n > 1).count(), fused: found.len() }
         });
-        let mut scored: Vec<(u64, f32, Option<f32>, Option<f32>)> = if hybrid {
-            let t: Vec<(u64, f32)> = text_hits.iter().map(|h| (h.key, h.score)).collect();
-            let v: Vec<(u64, f32)> = vector_hits.iter().map(|h| (h.key, h.score)).collect();
-            fuse(&t, &v, self.fusion)
+        let mut scored: Vec<Scored> = if fused {
+            let pairs = |hits: &[Found]| -> Vec<(u64, f32)> { hits.iter().map(|h| (h.key, h.score)).collect() };
+            let t = pairs(&text_hits);
+            let vs: Vec<Vec<(u64, f32)>> = vector_hits.iter().map(|h| pairs(h)).collect();
+            // The text's weight, and the vector fields' together, which each has its share of.
+            let (text_weight, vectors_weight) = match self.fusion {
+                Fusion::Convex { text_weight } if lexical => (text_weight.clamp(0.0, 1.0), 1.0 - text_weight.clamp(0.0, 1.0)),
+                _ => (1.0, 1.0),
+            };
+            let total: f64 = searched.iter().map(|(_, name, _)| f64::from(weight(name))).sum();
+            let share = |name: &str| if total > 0.0 { (f64::from(weight(name)) / total) as f32 } else { 0.0 };
+            let mut lists: Vec<(&[(u64, f32)], f32)> = Vec::with_capacity(1 + vs.len());
+            if lexical {
+                lists.push((&t, text_weight));
+            }
+            for ((_, name, _), v) in searched.iter().zip(&vs) {
+                lists.push((v, vectors_weight * share(name)));
+            }
+            fuse_many(&lists, self.fusion)
+                .into_iter()
+                .map(|(key, score, mut parts)| {
+                    let text_score = if lexical { parts.remove(0) } else { None };
+                    (key, score, text_score, parts)
+                })
+                .collect()
         } else if lexical {
-            text_hits.iter().map(|h| (h.key, h.score, Some(h.score), None)).collect()
-        } else if self.vector.is_some() {
-            vector_hits.iter().map(|h| (h.key, h.score, None, Some(h.score))).collect()
+            text_hits.iter().map(|h| (h.key, h.score, Some(h.score), Vec::new())).collect()
+        } else if !searched.is_empty() {
+            vector_hits[0].iter().map(|h| (h.key, h.score, None, vec![Some(h.score)])).collect()
         } else {
             let order = self.order_by.as_ref().map(|(a, d)| (a.as_str(), *d));
-            index.query(self.filter.as_ref(), order, self.limit).iter().map(|h| (h.key, 0.0, None, None)).collect()
+            let rows = index.query_until(self.filter.as_ref(), order, need, &stop);
+            if stop.stopped() {
+                return Err(stop.error());
+            }
+            rows.iter().map(|h| (h.key, 0.0, None, Vec::new())).collect()
         };
-        scored.truncate(self.limit);
+        let ranked = lexical || !searched.is_empty();
+        // Equal scores in key order, whichever retriever found them and wherever the documents
+        // are stored, before the cut. Attribute-only results already have their requested order.
+        if ranked {
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        }
+        if fused || self.order_by.is_none() { scored.truncate(need); }
+        // Without an order of their own, the skipped results are known now and never read; with
+        // one, they're reordered first.
+        if self.order_by.is_none() {
+            scored.drain(..self.offset.min(scored.len()));
+        }
         // The query's words, weighted by how informative they are here (idf), for snippets.
-        let weights = if self.snippet == 0 { Vec::new() } else { index.term_weights(text.unwrap_or(""), &fields) };
+        let weights = if self.snippet == 0 { Vec::new() } else { index.term_weights_with(text.unwrap_or(""), &fields, self.typing) };
+        // A hit's one vector score: the default vector's, else a lone named field's.
+        let one = searched.iter().position(|(_, name, _)| name.is_empty()).or((searched.len() == 1).then_some(0));
         let mut hits: Vec<Hit> = scored
             .into_iter()
-            .map(|(key, score, text_score, vector_score)| {
+            .map(|(key, score, text_score, vector_scores)| {
                 // Text only when it's wanted: it's read from a blob file and decompressed. The item
                 // is looked up once for both.
-                let (attributes, texts) = index.hydrate(key, self.with_text || self.snippet > 0).unwrap_or_default();
+                let (attributes, texts) = stop.run(|| index.hydrate(key, self.with_text || self.snippet > 0).unwrap_or_default())?;
                 let attributes = without_legacy_text(attributes);
                 let stored = named(schema, texts);
-                let snippet = if self.snippet == 0 { None } else { best_snippet(schema, index.analyzers(), &stored, &weights, self.snippet) };
-                Hit { key, score, text_score, vector_score, attributes, text: if self.with_text { stored } else { Vec::new() }, snippet }
+                let snippet = if self.snippet == 0 { None } else { best_snippet(schema, index.analyzers(), &stored, &weights, self.snippet, &stop)? };
+                let vector_score = one.and_then(|i| vector_scores.get(i).copied().flatten());
+                let vector_scores = searched.iter().zip(vector_scores).filter_map(|((_, name, _), s)| s.map(|s| (name.to_string(), s))).collect();
+                Ok(Hit { key, score, text_score, vector_score, vector_scores, attributes, text: if self.with_text { stored } else { Vec::new() }, snippet })
             })
-            .collect();
-        // Equal scores in key order, whichever retriever found them and wherever the documents
-        // are stored. (Which of several exactly equal ones a full top k of a vector search
-        // holds is as they were met; with real embeddings two scores are never bit for bit the
-        // same unless the vectors are.)
-        if self.order_by.is_none() {
-            hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.key.cmp(&b.key)));
-        }
+            .collect::<Result<_>>()?;
         if let Some((name, descending)) = &self.order_by {
-            if text.is_some() || self.vector.is_some() {
+            if ranked {
                 let value = |h: &Hit| match h.attr(name) {
                     Some(Value::Int(x)) => *x,
                     Some(Value::Float(x)) => crate::attrs::float_code(*x),
                     _ => i64::MIN,
                 };
+                // Stable: equal values stay best first.
                 hits.sort_by(|a, b| if *descending { value(b).cmp(&value(a)) } else { value(a).cmp(&value(b)) });
             }
+            hits.drain(..self.offset.min(hits.len()));
         }
+        hits.truncate(self.limit);
+        stop.check()?;
         Ok((hits, stats))
     }
 }
+
+/// A result before it's read: (key, score, text score, each searched vector field's score).
+type Scored = (u64, f32, Option<f32>, Vec<Option<f32>>);
 
 /// Attributes without the text that segments from before blob files kept among them.
 fn without_legacy_text(attrs: Vec<(String, Value)>) -> Vec<(String, Value)> {
@@ -1430,10 +1909,11 @@ fn named(schema: &Schema, texts: Option<Vec<String>>) -> Vec<(String, String)> {
 
 /// The snippet of the field that matches best (the weightiest distinct words, then matches, then
 /// the higher boost, then schema order).
-fn best_snippet(schema: &Schema, analyzers: &[crate::analysis::Analyzer], stored: &[(String, String)], weights: &[(u8, String, f32)], size: usize) -> Option<(String, Snippet)> {
+fn best_snippet(schema: &Schema, analyzers: &[crate::analysis::Analyzer], stored: &[(String, String)], weights: &[(u8, String, f32)], size: usize, stop: &crate::stop::Stop) -> Result<Option<(String, Snippet)>> {
     let boost = |field: &str| schema.text.iter().find(|(n, _)| n == field).map_or(1.0, |(_, b)| *b);
     let mut best: Option<((f32, usize), f32, String, Snippet)> = None;
     for (field, text) in stored {
+        stop.check()?;
         let Some(f) = schema.field(field) else { continue };
         let words: Vec<(String, f32)> = weights.iter().filter(|(wf, _, _)| *wf == f).map(|(_, t, w)| (t.clone(), *w)).collect();
         let (s, score) = snippet_analyzed(text, &words, size, analyzers.get(f as usize).copied().unwrap_or_default());
@@ -1442,7 +1922,7 @@ fn best_snippet(schema: &Schema, analyzers: &[crate::analysis::Analyzer], stored
             best = Some((score, boost(field), field.clone(), s));
         }
     }
-    best.map(|(_, _, f, s)| (f, s))
+    Ok(best.map(|(_, _, f, s)| (f, s)))
 }
 
 // MARK: Filters
@@ -1628,5 +2108,25 @@ impl std::ops::Not for Filter {
     type Output = Filter;
     fn not(self) -> Filter {
         Filter::Not(Box::new(self))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fork_reservation_retries_a_stale_process_and_sequence() {
+        let parent = std::env::temp_dir();
+        let name = "hinny-test-reservation";
+        let sequence = std::sync::atomic::AtomicU64::new(0);
+        let first = reserve_fork_dir(&parent, name, &sequence).unwrap();
+        std::fs::write(first.join("owner"), b"original").unwrap();
+        sequence.store(0, std::sync::atomic::Ordering::Relaxed);
+        let second = reserve_fork_dir(&parent, name, &sequence).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first.join("owner")).unwrap(), b"original");
+        std::fs::remove_dir_all(second).unwrap();
+        std::fs::remove_dir_all(first).unwrap();
     }
 }

@@ -161,6 +161,16 @@ test('filters on floats', () => {
   }
 })
 
+test('exclusive integer bounds on float attributes', () => {
+  const priced = db.namespace('priced', { floats: ['price'] })
+  priced.upsertMany([1, 1.5, 2].map((price, i) => ({ key: i + 1, attrs: { price } })))
+  for (const where of ['memory', 'segment']) {
+    assert.deepEqual(keys(priced.query({ filter: attr('price').gt(1), orderBy: 'price' })), [2, 3], where)
+    assert.deepEqual(keys(priced.query({ filter: attr('price').lt(2), orderBy: 'price' })), [1, 2], where)
+    priced.flush()
+  }
+})
+
 test('filters on strings', () => {
   const s = db.namespace('files', { text: 'name', strings: ['path', 'kind'] })
   s.upsertMany([
@@ -377,10 +387,16 @@ test('reopening a database', () => {
   throws(() => snap.count(), 'ERR_HINNY_CLOSED')
   throws(() => db2.namespace('docs', SCHEMA), 'ERR_HINNY_CLOSED')
   {
-    using third = new Database(dir).namespace('docs', SCHEMA)
+    const third = new Database(dir).namespace('docs', SCHEMA)
     assert.deepEqual(keys(third.query(q)), before)
+    if (typeof Symbol.dispose === 'symbol') {
+      third[Symbol.dispose]()
+    } else {
+      third.close()
+    }
+    assert.equal(third.closed, true)
   }
-  // `using` closed it.
+  // `Symbol.dispose` closed it.
   const fourth = db.namespace('docs', SCHEMA)
   assert.equal(fourth.size, 4)
   // A schema can grow, but not change.
@@ -671,6 +687,22 @@ test('language', () => {
   assert.deepEqual(keys(kept.query({ text: 'the' })), [1])
 })
 
+test('per-field stopwords override the inherited language', () => {
+  const mixed = db.namespace('mixed', { text: { kept: { stopwords: false }, dropped: 1 }, language: 'english' })
+  mixed.upsert({ key: 1, text: { kept: 'the running' } })
+  mixed.upsert({ key: 2, text: { dropped: 'the running' } })
+  assert.deepEqual(keys(mixed.query({ text: 'the' })), [1])
+  assert.deepEqual(new Set(keys(mixed.query({ text: 'runs' }))), new Set([1, 2]))
+  const schema = mixed.schema
+  assert.deepEqual(schema.text, {
+    kept: { boost: 1, language: 'english', stopwords: false },
+    dropped: { boost: 1, language: 'english', stopwords: true },
+  })
+  mixed.close()
+  const reopened = db.namespace('mixed', schema)
+  assert.deepEqual(keys(reopened.query({ text: 'the' })), [1])
+})
+
 test('sparse fields', () => {
   const sp = db.namespace('sp', { text: 'body', sparse: ['terms'], vector: 2 })
   assert.deepEqual(sp.schema.sparse, ['terms'])
@@ -796,4 +828,315 @@ test('a patch gives sparse terms again', () => {
   assert.equal(sp.patch(1, { attrs: { year: 2028 }, remove: ['terms'] }), true)
   assert.deepEqual([sp.get(1), found()], [{ year: 2028 }, []])
   throws(() => sp.patch(1, { sparse: ['lease'] }), 'ERR_HINNY_INVALID')
+})
+
+test('readOnly, refresh, forkInto, and per-field analyzers', () => {
+  const mixed = db.namespace('mixed', {
+    text: { body: { boost: 1, language: 'english' }, code: { boost: 2, language: null } },
+    language: 'english',
+  })
+  mixed.upsert({ key: 1, text: { body: 'Filing taxes', code: 'running' } })
+  mixed.upsert({ key: 2, text: { body: 'Other', code: 'run' } })
+  assert.deepEqual(keys(mixed.query({ text: 'taxed' })), [1])
+  assert.deepEqual(keys(mixed.query({ text: 'run' })), [2])
+  mixed.flush()
+
+  const ro = db.openReadOnly('mixed')
+  assert.equal(ro.readOnly, true)
+  assert.equal(mixed.readOnly, false)
+  assert.equal(ro.count(), 2)
+  throws(() => ro.upsert({ key: 9, text: { body: 'nope' } }), 'ERR_HINNY_READ_ONLY')
+  assert.equal(ro.refresh(), false)
+
+  mixed.upsert({ key: 3, text: { body: 'Tax return' } })
+  mixed.flush()
+  assert.equal(ro.refresh(), true)
+  assert.equal(ro.count(), 3)
+  ro.close()
+
+  const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hinny-node-other-'))
+  try {
+    const other = new Database(otherDir)
+    const copy = mixed.forkInto(other, 'copied')
+    assert.equal(copy.count(), 3)
+    other.close()
+  } finally {
+    fs.rmSync(otherDir, { recursive: true, force: true })
+  }
+})
+
+test('offset pages, documents whole, and clearVector', () => {
+  // Pages are the results cut: page 2 is what follows page 1, on a namespace and a snapshot.
+  const q = { text: 'lease apartment photos groceries', vector: [0.5, 0.5, 0.5] }
+  const all = keys(ns.query({ ...q, limit: 4 }))
+  assert.equal(all.length, 4)
+  assert.deepEqual([...keys(ns.query({ ...q, limit: 2 })), ...keys(ns.query({ ...q, limit: 2, offset: 2 }))], all)
+  assert.deepEqual(keys(ns.query({ filter: attr('year').gte(0), orderBy: '-year', offset: 1, limit: 2 })), [1, 2])
+  assert.deepEqual(keys(ns.snapshot().query({ filter: attr('year').gte(0), orderBy: 'year', offset: 3 })), [3])
+  assert.deepEqual(ns.query({ text: 'lease', offset: 10 }), [])
+  assert.deepEqual(ns.query({ text: 'lease', limit: 0, offset: 1 }), [])
+  assert.deepEqual(keys(ns.explain({ ...q, offset: 3 }).hits), all.slice(3))
+  throws(() => ns.query({ text: 'lease', offset: -1 }), 'ERR_HINNY_INVALID', /offset/)
+  throws(() => ns.query({ text: 'lease', offset: 1.5 }), 'ERR_HINNY_INVALID', /offset/)
+
+  // A document whole, as stored.
+  const doc = ns.document(1)
+  assert.deepEqual({ key: doc.key, version: doc.version, attrs: doc.attrs, text: doc.text }, { key: 1n, version: 0n, attrs: { year: 2025, kind: 'pdf' }, text: { title: 'apartment lease', body: 'the lease for the apartment' } })
+  assert.ok(doc.vector instanceof Float32Array)
+  assert.equal(doc.vector.length, 3)
+  assert.ok(Math.abs(doc.vector[2] - 1) < 1e-3)
+  assert.equal(ns.document(99), null)
+  const snap = ns.snapshot()
+
+  // clearVector: no longer found by a vector, and the rest kept.
+  assert.equal(ns.patch(1, { clearVector: true, attrs: { year: 2027 } }), true)
+  const cleared = ns.document(1)
+  assert.equal(cleared.vector, null)
+  assert.deepEqual(cleared.attrs, { year: 2027, kind: 'pdf' })
+  assert.ok(!keys(ns.query({ vector: [0, 0, 1], limit: 10 })).includes(1))
+  assert.ok(keys(ns.query({ text: 'apartment' })).includes(1))
+  assert.equal(snap.document(1).vector.length, 3, 'a snapshot from before')
+  assert.equal(snap.document(99), null)
+  throws(() => ns.patch(2, { vector: [1, 0, 0], clearVector: true }), 'ERR_HINNY_INVALID', /clear/)
+  throws(() => ns.patchWhere(attr('year').eq(1900), { vector: [1, 0, 0], clearVector: true }), 'ERR_HINNY_INVALID')
+  throws(() => ns.patch(2, { clearVector: 'yes' }), 'ERR_HINNY_INVALID', /clearVector/)
+  assert.equal(ns.patch(2, { clearVector: false }), true)
+  assert.notEqual(ns.document(2).vector, null)
+  assert.equal(ns.patchWhere(attr('kind').eq('pdf'), { clearVector: true }), 2)
+  assert.equal(ns.document(3).vector, null)
+  assert.deepEqual(keys(ns.query({ vector: [1, 0, 0], limit: 10 })), [2, 4])
+})
+
+// Named vector fields: several embeddings of a document, each with its own dimensions and
+// metric. Against the title query [1, 0] (dot product) the titles rank by key, 4 having none;
+// against the image query [2, 2] (Euclidean) the even keys' images rank 2, 4, 6.
+const NAMED = { text: 'title', ints: ['n'], vector: 3, vectors: { 'title vec': { dimensions: 2, metric: 'dot' }, image: { dimensions: 2, metric: 'euclidean' } } }
+
+function named() {
+  const nv = db.namespace('named', NAMED)
+  const docs = []
+  for (let k = 1; k <= 6; k++) {
+    const vectors = {}
+    if (k !== 4) vectors['title vec'] = [k * 0.1 + 0.5, 1]
+    if (k % 2 === 0) vectors.image = new Float32Array([k, 2])
+    const d = { key: k, text: k % 2 === 0 ? 'even doc' : 'odd doc', attrs: { n: k }, vectors }
+    if (k !== 5) d.vector = [Math.cos(0.3 * k), Math.sin(0.3 * k), 0.3]
+    docs.push(d)
+  }
+  nv.upsertMany(docs)
+  return nv
+}
+
+const near = (a, b, eps = 1e-2) => Math.abs(a - b) < eps
+
+test('named vectors: schemas', () => {
+  const nv = named()
+  assert.deepEqual(nv.schema.vectors, { 'title vec': { dimensions: 2, metric: 'dot' }, image: { dimensions: 2, metric: 'euclidean' } })
+  assert.deepEqual(Object.keys(nv.schema.vectors), ['title vec', 'image'], 'in the order declared')
+  assert.deepEqual([nv.schema.vector, nv.schema.metric], [3, 'cosine'])
+  assert.ok(!('vectors' in ns.schema), 'only with named fields')
+  nv.close()
+  assert.deepEqual(db.open('named').schema.vectors, NAMED.vectors, 'as saved')
+
+  // Dimensions alone are cosine; named fields without a default vector.
+  const only = db.namespace('only', { vectors: { a: 2, b: { dimensions: 3 } } })
+  assert.deepEqual(only.schema.vectors, { a: { dimensions: 2, metric: 'cosine' }, b: { dimensions: 3, metric: 'cosine' } })
+  assert.deepEqual([only.schema.vector, only.schema.metric], [null, null])
+  only.upsert({ key: 1, vectors: { a: [1, 0] } })
+  only.close()
+  // Fields are added at the end; never moved, changed or taken away.
+  const grown = db.namespace('only', { vectors: { a: 2, b: 3, c: { dimensions: 4, metric: 'dot' } } })
+  assert.deepEqual(Object.keys(grown.schema.vectors), ['a', 'b', 'c'])
+  grown.upsert({ key: 2, vectors: { c: [0, 1, 0, 0] } })
+  assert.deepEqual(keys(grown.query({ vectors: { c: [0, 1, 0, 0] } })), [2])
+  assert.deepEqual(keys(grown.query({ vectors: { a: [1, 0] } })), [1])
+  grown.close()
+  for (const vectors of [{ b: 3, a: 2, c: { dimensions: 4, metric: 'dot' } }, { a: 2, b: 5, c: { dimensions: 4, metric: 'dot' } }, { a: 2, b: 3, c: 4 }, { a: 2, b: 3 }]) {
+    throws(() => db.namespace('only', { vectors }), 'ERR_HINNY_INVALID', /another schema/)
+  }
+  // A namespace of the default vector alone gains named fields after it.
+  const first = db.namespace('late', { vector: 2 })
+  first.upsert({ key: 1, vector: [1, 0] })
+  first.close()
+  const late = db.namespace('late', { vector: 2, vectors: { a: 2 } })
+  late.upsert({ key: 2, vectors: { a: [0, 1] } })
+  assert.deepEqual([keys(late.query({ vector: [1, 0] })), keys(late.query({ vectors: { a: [0, 1] } }))], [[1], [2]])
+
+  // What a schema can't have.
+  throws(() => db.namespace('bad', { vectors: { a: { dims: 3 } } }), 'ERR_HINNY_INVALID', /no option "dims"/)
+  throws(() => db.namespace('bad', { vectors: { a: { metric: 'dot' } } }), 'ERR_HINNY_INVALID', /dimensions/)
+  throws(() => db.namespace('bad', { vectors: { a: { dimensions: 3, metric: 'manhattan' } } }), 'ERR_HINNY_INVALID', /cosine, euclidean or dot/)
+  throws(() => db.namespace('bad', { vectors: { a: 1.5 } }), 'ERR_HINNY_INVALID', /integer/)
+  throws(() => db.namespace('bad', { vectors: { a: 'three' } }), 'ERR_HINNY_INVALID')
+  throws(() => db.namespace('bad', { vectors: ['a'] }), 'ERR_HINNY_INVALID', /vectors/)
+  throws(() => db.namespace('bad', { vectors: { a: 0 } }), 'ERR_HINNY_INVALID', /0 dimensions/)
+  throws(() => db.namespace('bad', { text: 'title', vectors: { title: 3 } }), 'ERR_HINNY_INVALID', /twice/)
+  throws(() => db.namespace('bad', { vectors: { a: 2 }, metric: 'dot' }), 'ERR_HINNY_INVALID', /a metric is for a vector/)
+  assert.ok(!db.namespaces().includes('bad'))
+})
+
+test('default vector added after a named vector', () => {
+  const initial = db.namespace('placed', { vectors: { image: 4 } })
+  initial.upsert({ key: 1, vectors: { image: [1, 0, 0, 0] } })
+  initial.close()
+
+  for (const [vector, metric] of [[3, 'cosine'], [4, 'dot']]) {
+    throws(() => db.namespace('placed', { vector, metric, vectors: { image: 4, '': 4 } }), 'ERR_HINNY_INVALID', /different dimensions or metrics/)
+  }
+
+  const placed = db.namespace('placed', { vectors: { image: 4, '': 4 } })
+  placed.upsert({ key: 2, vector: [1, 0, 0, 0], vectors: { image: [0, 1, 0, 0] } })
+  placed.flush()
+  const schema = placed.schema
+  assert.deepEqual(Object.keys(schema.vectors), ['image', ''])
+  assert.deepEqual(schema.vectors[''], { dimensions: 4, metric: 'cosine' })
+  assert.deepEqual([schema.vector, schema.metric], [4, 'cosine'])
+  placed.close()
+
+  const reopened = db.open('placed')
+  assert.deepEqual(Object.keys(reopened.schema.vectors), ['image', ''])
+  assert.deepEqual(reopened.schema, schema)
+  assert.deepEqual(keys(reopened.query({ vector: [1, 0, 0, 0] })), [2])
+  assert.deepEqual(keys(reopened.query({ vectors: { image: [1, 0, 0, 0] }, limit: 1 })), [1])
+  reopened.close()
+  const roundtrip = db.namespace('placed', schema)
+  assert.deepEqual(Object.keys(roundtrip.schema.vectors), ['image', ''])
+  assert.deepEqual(roundtrip.schema, schema)
+})
+
+test('named vectors: documents and patches', () => {
+  const nv = named()
+  let doc = nv.document(2)
+  assert.deepEqual(Object.keys(doc.vectors), ['title vec', 'image'], "in the schema's order")
+  assert.ok(doc.vectors.image instanceof Float32Array)
+  // Kept as the metric keeps them: as given for dot and Euclidean (in half precision).
+  assert.ok(near(doc.vectors['title vec'][0], 0.7) && near(doc.vectors['title vec'][1], 1))
+  assert.ok(near(doc.vectors.image[0], 2) && near(doc.vectors.image[1], 2))
+  assert.equal(doc.vector.length, 3)
+  assert.deepEqual(Object.keys(nv.document(4).vectors), ['image'])
+  assert.deepEqual(Object.keys(nv.document(1).vectors), ['title vec'])
+  assert.equal(nv.document(5).vector, null)
+  assert.deepEqual(ns.document(1).vectors, {}, 'a schema without named fields')
+
+  // upsert, upsertIf, apply.
+  nv.upsert({ key: 7, text: 'new doc', vectors: { image: [7, 2] } })
+  assert.deepEqual(Object.keys(nv.document(7).vectors), ['image'])
+  assert.equal(nv.document(7).vector, null)
+  assert.equal(nv.upsertIf({ key: 7, vectors: { 'title vec': [9, 1] } }, attr('n').gte(1)), false)
+  assert.equal(nv.upsertIf({ key: 8, text: 'eight', vectors: { 'title vec': [9, 1] } }, attr('n').gte(1)), true)
+  assert.deepEqual(keys(nv.query({ vectors: { 'title vec': [1, 0] }, limit: 1 })), [8])
+  assert.equal(nv.apply({ upsert: [{ key: 9, text: 'nine', vectors: { image: [9, 2] } }], delete: [8] }), 2)
+  assert.equal(nv.document(8), null)
+  assert.ok(near(nv.document(9).vectors.image[0], 9))
+
+  const snap = nv.snapshot()
+  // A patch replaces the vectors it gives and keeps the others; remove takes one away.
+  assert.equal(nv.patch(4, { vectors: { 'title vec': [2, 1] } }), true)
+  doc = nv.document(4)
+  assert.deepEqual(Object.keys(doc.vectors), ['title vec', 'image'])
+  assert.notEqual(doc.vector, null)
+  assert.deepEqual(keys(nv.query({ vectors: { 'title vec': [1, 0] }, limit: 1 })), [4])
+  assert.equal(nv.patch(2, { remove: ['image'] }), true)
+  assert.deepEqual(Object.keys(nv.document(2).vectors), ['title vec'])
+  assert.ok(!keys(nv.query({ vectors: { image: [2, 2] } })).includes(2))
+  assert.deepEqual(Object.keys(snap.document(2).vectors), ['title vec', 'image'], 'a snapshot from before')
+  // clearVector takes the default vector alone.
+  assert.equal(nv.patch(6, { clearVector: true }), true)
+  doc = nv.document(6)
+  assert.equal(doc.vector, null)
+  assert.deepEqual(Object.keys(doc.vectors), ['title vec', 'image'])
+  assert.equal(nv.patchWhere(attr('n').gte(5), { vectors: { image: new Float64Array([100, 2]) } }), 2)
+  assert.ok(near(nv.document(5).vectors.image[0], 100, 0.1))
+  assert.deepEqual(keys(nv.query({ vectors: { image: [100, 2] }, limit: 2 })), [5, 6])
+
+  // What a document can't have.
+  for (const bad of [{ '': [1, 0, 0] }, { nope: [1, 2] }, { image: [1, 2, 3] }, { image: 'far' }]) {
+    throws(() => nv.upsert({ key: 99, vectors: bad }), 'ERR_HINNY_INVALID')
+    throws(() => nv.patch(1, { vectors: bad }), 'ERR_HINNY_INVALID')
+  }
+  throws(() => nv.upsertMany([{ key: 99, vectors: { '': [1, 0, 0] } }]), 'ERR_HINNY_INVALID', /as vector/)
+  throws(() => nv.patchWhere(attr('n').gte(0), { vectors: { '': [1, 0, 0] } }), 'ERR_HINNY_INVALID', /as vector/)
+  throws(() => nv.upsert({ key: 99, vectors: [1, 2] }), 'ERR_HINNY_INVALID', /vectors/)
+  throws(() => nv.upsert({ key: 99, vectors: { image: [1, 'x'] } }), 'ERR_HINNY_INVALID', /vectors.image/)
+  throws(() => nv.patch(1, { vectors: { 'title vec': [1, 1] }, remove: ['title vec'] }), 'ERR_HINNY_INVALID')
+  assert.equal(nv.document(99), null)
+})
+
+test('named vectors: queries, weights and explain', () => {
+  const nv = named()
+  // One named field alone: ranked by its metric, its score the hit's vector score.
+  const title = nv.query({ vectors: { 'title vec': [1, 0] } })
+  assert.deepEqual(keys(title), [6, 5, 3, 2, 1])
+  title.forEach((h, i) => {
+    assert.ok(near(h.score, [1.1, 1.0, 0.8, 0.7, 0.6][i]), `${h.key}: ${h.score}`)
+    assert.equal(h.vectorScore, h.vectorScores['title vec'])
+    assert.deepEqual(Object.keys(h.vectorScores), ['title vec'])
+  })
+  const image = nv.query({ vectors: { image: [2, 2] } })
+  assert.deepEqual(keys(image), [2, 4, 6])
+  assert.deepEqual(image.map((h) => Math.round(h.score) + 0), [0, -4, -16])
+  assert.deepEqual(Object.keys(nv.query({ vector: [1, 0, 0.3], limit: 1 })[0].vectorScores), [''])
+  assert.deepEqual(nv.query({ text: 'even' })[0].vectorScores, {})
+
+  // Two fields, fused: each scaled to 0-1 and weighted equally.
+  const both = { 'title vec': [1, 0], image: new Float32Array([2, 2]) }
+  const hits = nv.query({ vectors: both })
+  assert.deepEqual(keys(hits), [2, 6, 5, 4, 3, 1])
+  hits.forEach((h, i) => assert.ok(near(h.score, [0.6, 0.5, 0.4, 0.375, 0.2, 0][i]), `${h.key}: ${h.score}`))
+  assert.deepEqual(Object.keys(hits[0].vectorScores), ['title vec', 'image'], "in the schema's order")
+  assert.ok(near(hits[0].vectorScores.image, 0, 1e-3))
+  assert.deepEqual(Object.keys(hits[3].vectorScores), ['image'], '4 has no title vector')
+  assert.equal(hits[0].vectorScore, null, 'no default vector, and more than one field')
+  // Weights share the fusion among them: an image of weight 0 counts for nothing.
+  assert.deepEqual(keys(nv.query({ vectors: both, vectorWeights: { image: 0 } })), [6, 5, 3, 2, 1, 4])
+  assert.deepEqual(keys(nv.query({ vectors: both, vectorWeights: { 'title vec': 0 } })).slice(0, 2), [2, 4])
+  assert.deepEqual(keys(nv.query({ vectors: { 'title vec': [1, 0] }, vectorWeights: { image: 5 } })), keys(title), 'a field not searched is passed over')
+  assert.deepEqual(keys(nv.snapshot().query({ vectors: both })), keys(hits))
+
+  // With the default vector: "" names it among the weights and scores.
+  const two = nv.query({ vector: [1, 0, 0.3], vectors: { image: [2, 2] } }).find((h) => h.key === 2n)
+  assert.deepEqual(Object.keys(two.vectorScores), ['', 'image'])
+  assert.equal(two.vectorScore, two.vectorScores[''])
+  const defaultOnly = nv.query({ vector: [1, 0, 0.3], vectors: { image: [2, 2] }, vectorWeights: { image: 0, '': 1 } })
+  assert.deepEqual(keys(defaultOnly).slice(0, 5), keys(nv.query({ vector: [1, 0, 0.3], limit: 5 })))
+  assert.deepEqual(keys(nv.query({ vector: [1, 0, 0.3], vectors: { image: [2, 2] }, vectorWeights: { '': 0 } })).slice(0, 2), [2, 4])
+
+  // explain: each vector field's retriever, in the schema's order.
+  const r = nv.explain({ vectors: both })
+  assert.deepEqual(keys(r.hits), keys(hits))
+  const f = r.fusion
+  assert.deepEqual(Object.keys(f.vectors), ['title vec', 'image'])
+  assert.deepEqual([f.vectors['title vec'].found, f.vectors.image.found], [5, 3])
+  const [lo, hi] = f.vectors.image.scores
+  assert.ok(near(lo, -16, 0.1) && near(hi, 0))
+  assert.deepEqual([f.lexical.depth, f.lexical.found], [0, 0])
+  assert.deepEqual([f.both, f.fused], [2, 6])
+  assert.deepEqual(f.vector, f.vectors['title vec'], 'the first field searched, without the default vector')
+  assert.deepEqual(Object.keys(nv.snapshot().explain({ vector: [1, 0, 0.3], vectors: both }).fusion.vectors), ['', 'title vec', 'image'])
+  assert.equal(nv.explain({ vectors: { image: [2, 2] } }).fusion, null, "one field alone isn't fused")
+  const hybrid = nv.explain({ text: 'even', vectors: { 'title vec': [1, 0] }, vectorCandidates: 4, limit: 3 })
+  assert.equal(hybrid.fusion.lexical.found, 3)
+  assert.equal(hybrid.fusion.vectors['title vec'].depth, 4)
+  const six = hybrid.hits.find((h) => h.key === 6n)
+  assert.equal(typeof six.textScore, 'number')
+  assert.deepEqual(Object.keys(six.vectorScores), ['title vec'])
+  assert.deepEqual(keys(nv.query({ text: 'even', vectors: { 'title vec': [1, 0] }, filter: attr('n').lte(3) })), [2, 3, 1])
+
+  // What a query can't have.
+  throws(() => nv.query({ vectors: { '': [1, 0, 0.3] } }), 'ERR_HINNY_INVALID', /as vector/)
+  throws(() => nv.query({ vectors: { nope: [1, 0] } }), 'ERR_HINNY_INVALID')
+  throws(() => nv.query({ vectors: { image: [1, 0, 0] } }), 'ERR_HINNY_INVALID')
+  throws(() => nv.query({ vectors: both, vectorWeights: { image: -1 } }), 'ERR_HINNY_INVALID')
+  throws(() => nv.query({ vectors: both, vectorWeights: { nope: 1 } }), 'ERR_HINNY_INVALID', /nope/)
+  throws(() => nv.query({ vectors: both, vectorWeights: { image: 'heavy' } }), 'ERR_HINNY_INVALID', /vectorWeights/)
+  throws(() => nv.query({ vectors: both, vectorWeights: [['image', 1]] }), 'ERR_HINNY_INVALID', /vectorWeights/)
+  throws(() => nv.snapshot().explain({ vectors: [[1, 0]] }), 'ERR_HINNY_INVALID', /vectors/)
+})
+
+test('named vectors: stats', () => {
+  const nv = named()
+  const fields = nv.stats().vectorFields
+  assert.deepEqual(fields.map((f) => [f.name, f.dims, f.metric]), [['', 3, 'cosine'], ['title vec', 2, 'dot'], ['image', 2, 'euclidean']])
+  for (const f of fields) assert.ok(Number.isInteger(f.generations) && Number.isInteger(f.clusters))
+  assert.deepEqual(db.namespace('plain', { text: 'body' }).stats().vectorFields, [])
 })

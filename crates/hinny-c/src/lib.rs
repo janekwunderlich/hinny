@@ -83,6 +83,19 @@ fn io(e: std::io::Error) -> String {
     e.to_string()
 }
 
+/// Drops a handle at a C boundary with no error return.
+unsafe fn close<T>(pointer: *mut T) {
+    if !pointer.is_null()
+        && let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: the caller transfers ownership of a box from this library.
+            drop(unsafe { Box::from_raw(pointer) });
+        }))
+    {
+        // A panic payload may itself panic on drop.
+        std::mem::forget(payload);
+    }
+}
+
 // MARK: The interface
 
 /// The library's version. Not to be freed.
@@ -110,13 +123,21 @@ pub unsafe extern "C" fn hinny_free_string(string: *mut c_char) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hinny_key(id: *const c_char) -> u64 {
     // SAFETY: as documented.
-    let bytes = if id.is_null() { &[][..] } else { unsafe { CStr::from_ptr(id) }.to_bytes() };
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
+    if id.is_null() {
+        return hinny::key("");
     }
-    h & (u64::MAX >> 1)
+    let bytes = unsafe { CStr::from_ptr(id) }.to_bytes();
+    match std::str::from_utf8(bytes) {
+        Ok(s) => hinny::key(s),
+        Err(_) => {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h & (u64::MAX >> 1)
+        }
+    }
 }
 
 /// Opens the database in a directory.
@@ -140,10 +161,8 @@ pub unsafe extern "C" fn hinny_open(directory: *const c_char, error: *mut *mut c
 /// `db` is NULL or a handle from `hinny_open` that isn't used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hinny_close(db: *mut HinnyDb) {
-    if !db.is_null() {
-        // SAFETY: it came from `Box::into_raw` in `hinny_open`.
-        drop(unsafe { Box::from_raw(db) });
-    }
+    // SAFETY: it came from `Box::into_raw` in `hinny_open` or is NULL.
+    unsafe { close(db) };
 }
 
 /// The database's namespaces, a JSON array of names.
@@ -173,6 +192,53 @@ pub unsafe extern "C" fn hinny_namespace_open(db: *mut HinnyDb, name: *const c_c
                 false => db.0.namespace(name, schema(text(schema_json, "the schema")?)?),
             };
             Ok(Box::into_raw(Box::new(HinnyNamespace(ns.map_err(io)?))))
+        })
+    }
+}
+
+/// Opens an existing namespace for reading only (no lock taken; writes fail with an error).
+///
+/// # Safety
+/// `db` is a handle from `hinny_open`; `name` is a NUL-terminated string; `error` is NULL or a
+/// place for a pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hinny_namespace_open_read_only(db: *mut HinnyDb, name: *const c_char, error: *mut *mut c_char) -> *mut HinnyNamespace {
+    // SAFETY: as documented.
+    unsafe {
+        guard(error, std::ptr::null_mut(), || {
+            let (db, name) = (handle(db, "the database")?, text(name, "the namespace's name")?);
+            let ns = db.0.open_read_only(name).map_err(io)?;
+            Ok(Box::into_raw(Box::new(HinnyNamespace(ns))))
+        })
+    }
+}
+
+/// Refreshes a read-only namespace handle if files on disk have changed: 1 if changed, 0 if not,
+/// -1 on an error.
+///
+/// # Safety
+/// `ns` is a handle from `hinny_namespace_open` or `hinny_namespace_open_read_only`; `error` is
+/// NULL or a place for a pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hinny_namespace_refresh(ns: *mut HinnyNamespace, error: *mut *mut c_char) -> c_int {
+    // SAFETY: as documented.
+    unsafe {
+        guard(error, -1, || {
+            Ok(handle(ns, "the namespace")?.0.refresh().map_err(io)? as c_int)
+        })
+    }
+}
+
+/// A namespace's schema, as JSON.
+///
+/// # Safety
+/// `ns` is a namespace handle; `error` is NULL or a place for a pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hinny_namespace_schema(ns: *mut HinnyNamespace, error: *mut *mut c_char) -> *mut c_char {
+    // SAFETY: as documented.
+    unsafe {
+        guard(error, std::ptr::null_mut(), || {
+            Ok(give(hinny_json::schema_json(handle(ns, "the namespace")?.0.schema()).to_string()))
         })
     }
 }
@@ -216,10 +282,8 @@ pub unsafe extern "C" fn hinny_namespace_delete(db: *mut HinnyDb, name: *const c
 /// `ns` is NULL or a handle from `hinny_namespace_open` that isn't used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hinny_namespace_close(ns: *mut HinnyNamespace) {
-    if !ns.is_null() {
-        // SAFETY: it came from `Box::into_raw` in `hinny_namespace_open`.
-        drop(unsafe { Box::from_raw(ns) });
-    }
+    // SAFETY: it came from `Box::into_raw` when opening the namespace or is NULL.
+    unsafe { close(ns) };
 }
 
 /// Adds or replaces a document (see hinny.h).
@@ -369,6 +433,22 @@ pub unsafe extern "C" fn hinny_get(ns: *mut HinnyNamespace, key: u64, error: *mu
     }
 }
 
+/// A document whole (key, version, attributes, text, its default vector and its named ones), or
+/// NULL (and no error) if there is none.
+///
+/// # Safety
+/// `ns` is a namespace handle; `error` is NULL or a place for a pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hinny_document(ns: *mut HinnyNamespace, key: u64, error: *mut *mut c_char) -> *mut c_char {
+    // SAFETY: as documented.
+    unsafe {
+        guard(error, std::ptr::null_mut(), || {
+            let Some(doc) = handle(ns, "the namespace")?.0.document(key) else { return Ok(std::ptr::null_mut()) };
+            Ok(give(hinny_json::stored_document(&doc).to_string()))
+        })
+    }
+}
+
 /// Deletes the documents that pass a filter; how many, or -1 on an error.
 ///
 /// # Safety
@@ -432,9 +512,58 @@ pub unsafe extern "C" fn hinny_query(ns: *mut HinnyNamespace, query_json: *const
     unsafe {
         guard(error, std::ptr::null_mut(), || {
             let value = parse(text(query_json, "the query")?, "the query")?;
-            let q = hinny_json::query(&handle(ns, "the namespace")?.0, &value, floats(vector, dimensions))?;
+            let (q, include_vector_scores) = hinny_json::query_with_scores(&handle(ns, "the namespace")?.0, &value, floats(vector, dimensions))?;
             let hits = q.run().map_err(io)?;
-            Ok(give(hinny_json::hits(&hits).to_string()))
+            Ok(give(hinny_json::hits_with_scores(&hits, include_vector_scores).to_string()))
+        })
+    }
+}
+
+/// Searches and explains hybrid fusion (see hinny.h): `{"hits": [...], "fusion": ...}`.
+///
+/// # Safety
+/// `ns` is a namespace handle; `query_json` is a NUL-terminated string; `vector` is NULL or
+/// points to `dimensions` floats; `error` is NULL or a place for a pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hinny_explain(ns: *mut HinnyNamespace, query_json: *const c_char, vector: *const f32, dimensions: usize, error: *mut *mut c_char) -> *mut c_char {
+    // SAFETY: as documented.
+    unsafe {
+        guard(error, std::ptr::null_mut(), || {
+            let value = parse(text(query_json, "the query")?, "the query")?;
+            let (q, include_vector_scores) = hinny_json::query_with_scores(&handle(ns, "the namespace")?.0, &value, floats(vector, dimensions))?;
+            let (hits, stats) = q.explain().map_err(io)?;
+            Ok(give(hinny_json::explained_with_scores(&hits, stats, include_vector_scores).to_string()))
+        })
+    }
+}
+
+/// Every document's version as JSON: `{"<key>": version, ...}`.
+///
+/// # Safety
+/// `ns` is a namespace handle; `error` is NULL or a place for a pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hinny_versions(ns: *mut HinnyNamespace, error: *mut *mut c_char) -> *mut c_char {
+    // SAFETY: as documented.
+    unsafe {
+        guard(error, std::ptr::null_mut(), || {
+            let v = handle(ns, "the namespace")?.0.versions();
+            Ok(give(hinny_json::versions(&v).to_string()))
+        })
+    }
+}
+
+/// Sets the writer's limits (`max_batch_bytes`, `flush_bytes`); pass 0 to leave a limit unchanged.
+///
+/// # Safety
+/// `ns` is a namespace handle; `error` is NULL or a place for a pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hinny_set_limits(ns: *mut HinnyNamespace, max_batch_bytes: usize, flush_bytes: usize, error: *mut *mut c_char) -> c_int {
+    // SAFETY: as documented.
+    unsafe {
+        guard(error, -1, || {
+            let ns = &handle(ns, "the namespace")?.0;
+            ns.update_limits((max_batch_bytes != 0).then_some(max_batch_bytes), (flush_bytes != 0).then_some(flush_bytes));
+            Ok(0)
         })
     }
 }
@@ -506,5 +635,64 @@ pub unsafe extern "C" fn hinny_verify(ns: *mut HinnyNamespace, error: *mut *mut 
             let v = handle(ns, "the namespace")?.0.verify().map_err(io)?;
             Ok(give(hinny_json::verified(&v).to_string()))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_contains_a_panicking_destructor() {
+        struct PanicsOnDrop;
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("destructor panic");
+            }
+        }
+
+        // SAFETY: close takes ownership of this box.
+        unsafe { close(Box::into_raw(Box::new(PanicsOnDrop))) };
+    }
+
+    #[test]
+    fn partial_limit_updates_keep_both_values() {
+        let dir = std::env::temp_dir().join(format!("hinny-c-limit-updates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Database::open(&dir).unwrap();
+        let ns = HinnyNamespace(db.namespace("docs", hinny::Schema::new()).unwrap());
+        let start = std::sync::Barrier::new(3);
+        let done = std::sync::Barrier::new(3);
+        let mismatch = std::thread::scope(|threads| {
+            let ns = &ns;
+            for update_batch in [true, false] {
+                let (start, done) = (&start, &done);
+                threads.spawn(move || {
+                    for n in 1..=128 {
+                        let (batch, flush) = if update_batch { (n, 0) } else { (0, n * 2) };
+                        start.wait();
+                        // SAFETY: ns stays live until both threads finish, and this function
+                        // uses the namespace through a shared reference.
+                        let pointer = std::ptr::from_ref(ns).cast_mut();
+                        assert_eq!(unsafe { hinny_set_limits(pointer, batch, flush, std::ptr::null_mut()) }, 0);
+                        done.wait();
+                    }
+                });
+            }
+            let mut mismatch = None;
+            for n in 1..=128 {
+                start.wait();
+                done.wait();
+                let actual = ns.0.limits();
+                let expected = (n, n * 2);
+                if actual != expected {
+                    mismatch = Some((expected, actual));
+                }
+            }
+            mismatch
+        });
+        assert!(mismatch.is_none(), "lost a partial limit update (expected, actual): {mismatch:?}");
+        drop(ns);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

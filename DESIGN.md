@@ -100,11 +100,11 @@ Every file begins with a type tag and format version. (Tags retain the project's
 
 | File | Naming | Header / Current Version | Integrity Check | When Verified |
 | :--- | :--- | :--- | :--- | :--- |
-| **Manifest** | `manifest` | `fugudb-index` v7 (v8 for Euclidean/dot) | Whole-file CRC32 | On open |
-| **Schema** | `schema` | `fugudb schema` v2–v5 | Format & version validation | On open |
-| **Write-Ahead Log** | `wal-*.log` | `fugu-log` v7 | CRC32 per batch record | On replay (torn tail ignored) |
+| **Manifest** | `manifest` | `fugudb-index` v7 (v8 for Euclidean/dot, v9 for several vector fields) | Whole-file CRC32 | On open |
+| **Schema** | `schema` | `fugudb schema` v2–v6 | Format & version validation | On open |
+| **Write-Ahead Log** | `wal-*.log` | `fugu-log` v7 (v9 for several vector fields) | CRC32 per batch record | On replay (torn tail ignored) |
 | **Deletion Bitmap** | `seg-N.K.del` | `fugu-del` v1 | Header + CRC32 | On open |
-| **Segment** | `seg-N.seg` | v8 (v9 for Euclidean/dot) | Header CRC32 + CRC32 per 1 MiB body | Header on open; full body via `verify()` |
+| **Segment** | `seg-N.seg` | v8 (v9 for Euclidean/dot, v10 for several vector fields) | Header CRC32 + CRC32 per 1 MiB body | Header on open; full body via `verify()` |
 | **Stored Text** | `blobs-*.blob` | v1 | zstd block checksum | On every block decompression |
 
 **Compatibility policy (pre-1.0):** Each release reads the previous release's formats and writes its own; older segments upgrade automatically on merge. Files from a *newer* format are refused with an error naming both versions. `verify()` scans every file against its checksums and reports the first damaged file (pre-v8 segments without checksums are counted as unchecked).
@@ -119,6 +119,7 @@ Every file begins with a type tag and format version. (Tags retain the project's
 * **Format 6:** Multi-string `tags` attribute columns and inverted tag lists.
 * **Format 7:** Numbered, manifest-named immutable deletion files (`seg-N.K.del`).
 * **Format 8 (Segment v9 / Schema v5):** Non-cosine vector metrics (`euclidean`, `dot`). Cosine namespaces continue writing Format 7 / Segment v8 byte-for-byte for backward compatibility.
+* **Format 9 (Segment v10 / Schema v6 / Log v9):** Named vector fields. The schema adds `vectorfield DIMS METRIC NAME` lines; the manifest names every field's metric in field order (`vectors cosine dot …`); log records with vectors of more than one field use tag 2 (a count, then each vector's field number, length and values) under log header 9. A v10 segment keeps the first field's vectors where v8/v9 do and the others' in sections of their own, reached through an extension directory (`EXTS`, offset at header byte 192) whose `VECS` entry lists each field's number and section offset; entries carry a *required* flag, so a reader refuses an unknown required extension and skips an optional one. Only a namespace with more than one vector field writes these versions: single-vector namespaces stay Format 7/8 and Segment v8/v9 byte-for-byte, and older builds refuse the new files by number.
 
 **Verification tests (`crates/hinny/tests/`):**
 * `faults.rs` (`--features failpoints`): Fails every named I/O call (log append, torn append, flush, sync, bitmap/manifest/schema writes, renames, dir syncs, merges, unlinks) across **344 fault points**, verifying recovery to an exact batch prefix including all pre-sync acknowledgments.
@@ -304,6 +305,13 @@ Hinny's vector index is built around **1-bit RaBitQ quantization**, **FastScan S
 5. **Self-Calibrating Probe Budgets:** Because optimal probe counts vary wildly by data distribution (16 probes gives 0.999 on synthetic clusters vs 0.913 on FiQA), each generation samples 256 vectors at build time (~30 ms for 57k vectors), measures exact vs. approximate recall across depth curves (`vector::Budgets`, up to `k = 40,960`), and stores the minimum budget reaching **0.997 recall@10** (stopping early if additional probes plateau below +0.05 points).
 6. **Filtered Probing:** For a filter passing share `s`, Hinny sets effective depth to the 99.7% tail (`mean + 2.75σ`, e.g. `2,240` for top-10 at `s = 1%`) and dynamically deepens the budget if observed local pass rate falls below `s` (fixing anti-correlated filters: recall `0.79 → 0.998`). When a 256-doc sample shows `s < 1/16`, Hinny builds the filter bitmap first: if exact comparison over passing docs costs less than probing (~1 `f16` row per 32 masked codes), it runs an exact scan; otherwise it skips empty 32-code blocks (72% skipped at `s = 1%`).
 
+### Named Vector Fields
+
+A document can carry several embeddings (a title's and a body's, an image's and its caption's): named vector fields declared beside the default vector or without it (`Schema::vector_named`, `"vectors"` in JSON), each with its own dimensions and metric, and up to 255 per namespace. Fields are numbered in declaration order (the default vector included), so a schema grows only by fields appended at the end; reordering or changing one is refused as another schema.
+
+* **Independent indexes:** Every field has its own centroid generations, calibrated budgets, and per-segment vector section, so a 512-d Euclidean image field and a 384-d dot-product title field never share clusters. A document may hold any subset of the fields; one without a field is simply absent from its lists. `Patch::remove` drops a named vector, `clear_vector` the default one.
+* **One query, several fields:** Each field searched retrieves its own candidates under the shared filter. One field alone ranks by its own scores; several are fused like any other retrievers (convex min–max or RRF), sharing the vector part of the blend (`1 − text_weight` when text is present) by `vector_weight` (1 each by default). Hits carry each field's raw score (`vector_scores`) and `explain()` reports each field's retriever.
+
 ### Vector Metrics
 
 Namespaces select a metric once at creation (`cosine` default, `euclidean`, or `dot`). Scores are always oriented higher-is-better for fusion (`cosine`, `-d²`, `dot`):
@@ -402,7 +410,7 @@ Candidate depth affects min–max normalization asymmetrically: deeper text list
 ## 12. Not Yet
 
 ### Missing Schema & Query Features
-* **Multiple vectors per document** (namespaces currently store one vector field).
+* **Multi-vector late interaction** (ColBERT-style token vectors scored by MaxSim): named fields hold one vector each per document.
 * **Phrase matching** (requires positional posting lists).
 * **Regex attribute filters** (`glob`/`iglob` cover wildcard matching today).
 * **Native boolean, datetime, and number-array attribute types** (currently modeled as integers or tags).

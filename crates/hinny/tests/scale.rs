@@ -73,7 +73,7 @@ fn a_search_does_not_grow_with_the_collection() {
     ix.auto_merge = false;
     let t = Instant::now();
     for i in 0..n {
-        ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![], attrs: vec![], vector: Some(row(i).to_vec()) }).unwrap();
+        ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, row(i).to_vec())] }).unwrap();
     }
     ix.checkpoint().unwrap();
     if ix.stats().segments > 1 {
@@ -115,7 +115,7 @@ fn a_search_does_not_grow_with_the_collection() {
     // over the collection (the merge policy and the view it publishes both ask how much is deleted).
     let t = Instant::now();
     for i in 0..1000 {
-        ix.upsert(&Doc { key: (n + i) as u64, version: 1, passages: vec![], attrs: vec![], vector: Some(row(n + i % queries).to_vec()) }).unwrap();
+        ix.upsert(&Doc { key: (n + i) as u64, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, row(n + i % queries).to_vec())] }).unwrap();
     }
     let per_write = t.elapsed().as_secs_f64() * 1e6 / 1000.0;
     println!("a write into the full index: {per_write:.1} µs");

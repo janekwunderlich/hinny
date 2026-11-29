@@ -160,44 +160,57 @@ fn a_fork_into_another_database_and_of_an_empty_namespace() {
     assert_eq!(db.namespaces().unwrap(), ["empty", "main"]);
     let again = ns.fork("again").unwrap();
     assert_eq!(state(&again), state(&ns));
-    assert!(!dir.join(".fork-again").exists());
+    assert_eq!(std::fs::read_to_string(dir.join(".fork-again/schema")).unwrap(), "left behind");
     drop((ns, empty, there, again));
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(other_dir).unwrap();
 }
 
-/// Every I/O failure a fork can meet, one at a time: the fork fails, leaves no namespace and
-/// nothing half made, and the original holds what it held and takes writes.
+/// Inject each failure on a fresh source. After publication the complete fork survives.
 #[cfg(feature = "failpoints")]
 #[test]
-fn a_fork_that_fails_leaves_nothing_and_harms_nothing() {
+fn fork_failures_preserve_the_source_and_any_published_destination() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     use hinny::faults;
-    let (db, dir) = db("faults");
-    let ns = db.namespace("main", schema()).unwrap();
-    ns.upsert_many((0..200).map(|k| doc(k, "first"))).unwrap();
-    ns.flush().unwrap();
-    ns.upsert_many((200..260).map(|k| doc(k, "second"))).unwrap();
-    ns.delete(5).unwrap();
-    ns.flush().unwrap();
+    let source = || {
+        let (db, dir) = db("faults");
+        let ns = db.namespace("main", schema()).unwrap();
+        ns.upsert_many((0..200).map(|k| doc(k, "first"))).unwrap();
+        ns.flush().unwrap();
+        ns.upsert_many((200..260).map(|k| doc(k, "second"))).unwrap();
+        ns.delete(5).unwrap();
+        ns.flush().unwrap();
+        (db, dir, ns)
+    };
+    let (_, dir, ns) = source();
     let before = state(&ns);
     // The points a fork reaches (one that succeeds says which, and how often).
     faults::reset();
     drop(ns.fork("probe").unwrap());
     let reached = faults::reset();
-    std::fs::remove_dir_all(dir.join("probe")).unwrap();
+    drop(ns);
+    std::fs::remove_dir_all(dir).unwrap();
     assert!(reached.contains_key("fork link") && reached.contains_key("write manifest"), "{reached:?}");
     let mut failed = 0;
+    let mut published_sync_failed = false;
     for (point, times) in &reached {
         for nth in 1..=*times {
+            let (db, dir, ns) = source();
             faults::fail_at(point, nth);
             let result = ns.fork("sandbox");
             faults::reset();
             match result {
                 Err(_) => {
                     failed += 1;
+                    if dir.join("sandbox").exists() {
+                        published_sync_failed |= point == "dir sync";
+                        // Publication completed before this failure. A reader can already own it.
+                        assert_eq!(state(&db.open_namespace("sandbox").unwrap()), before, "{point} {nth}");
+                        std::fs::remove_dir_all(dir.join("sandbox")).unwrap();
+                    }
                     assert_eq!(db.namespaces().unwrap(), ["main"], "{point} {nth}");
-                    assert!(!dir.join("sandbox").exists() && !dir.join(".fork-sandbox").exists(), "{point} {nth}");
+                    let leftover = std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".fork-"));
+                    assert!(!dir.join("sandbox").exists() && !leftover, "{point} {nth}");
                 }
                 // (A failure after the fork was whole: opening it, say.)
                 Ok(fork) => {
@@ -211,12 +224,13 @@ fn a_fork_that_fails_leaves_nothing_and_harms_nothing() {
                 ns.delete(9_999).unwrap();
                 assert_eq!(state(&ns), before, "{point} {nth}");
             }
+            drop(ns);
+            assert_eq!(state(&db.open_namespace("main").unwrap()), before, "{point} {nth}");
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
+    assert!(published_sync_failed, "a published fork survives parent sync failure");
     assert!(failed > 5, "{failed} of {reached:?}");
-    drop(ns);
-    assert_eq!(state(&db.open_namespace("main").unwrap()), before);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A copy made file by file from what `files` lists is the namespace as it was, read-only, and
@@ -280,4 +294,36 @@ fn a_copy_of_the_listed_files_is_a_replica() {
     drop(ns);
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(there_dir).unwrap();
+}
+
+#[test]
+fn concurrent_forks_to_the_same_target_do_not_clobber_each_other() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let (db, dir) = db("concurrent");
+    let ns = db.namespace("main", schema()).unwrap();
+    ns.upsert_many((0..100).map(|k| doc(k, "first"))).unwrap();
+    ns.flush().unwrap();
+    let expected = state(&ns);
+    let results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let ns = ns.clone();
+                s.spawn(move || ns.fork("race"))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut ok = Vec::new();
+    for r in results {
+        match r {
+            Ok(f) => ok.push(f),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}"),
+        }
+    }
+    assert_eq!(ok.len(), 1);
+    assert_eq!(state(&ok[0]), expected);
+    assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".fork-")));
+    drop(ok);
+    drop(ns);
+    std::fs::remove_dir_all(dir).unwrap();
 }

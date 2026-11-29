@@ -18,7 +18,7 @@ const CHILD: &str = "HINNY_KILL_CHILD";
 const KILLS: u64 = 40;
 
 fn doc(key: u64, version: u64) -> Doc {
-    Doc { key, version, passages: vec![vec![format!("batch {version} key {key} with some words to index")]], attrs: Vec::new(), vector: None }
+    Doc { key, version, passages: vec![vec![format!("batch {version} key {key} with some words to index")]], attrs: Vec::new(), vectors: Vec::new() }
 }
 
 /// Batch `b`: key 0 at version `b`, eight new keys, and the first key of batch `b - 2` deleted.

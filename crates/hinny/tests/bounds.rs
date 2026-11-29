@@ -56,7 +56,7 @@ fn a_limit_of_zero_returns_nothing() {
         ns.flush().unwrap();
     }
     let mut ix = Index::open(&path.join("raw"), 1).unwrap();
-    let doc = Doc { key: 1, version: 1, passages: vec![vec!["x".into()]], attrs: Vec::new(), vector: Some(vec![1.0, 2.0]) };
+    let doc = Doc { key: 1, version: 1, passages: vec![vec!["x".into()]], attrs: Vec::new(), vectors: vec![(0, vec![1.0, 2.0])] };
     ix.write(&[Op::Put(&doc)]).unwrap();
     for _ in 0..2 {
         assert!(ix.nearest_exact(&[1.0, 1.0], 0, None).is_empty());
@@ -71,7 +71,7 @@ fn a_limit_of_zero_returns_nothing() {
 fn a_first_batch_with_vectors_of_different_lengths_is_refused_whole() {
     let path = dir("dims");
     let mut ix = Index::open(&path, 1).unwrap();
-    let doc = |key, v: Vec<f32>| Doc { key, version: 1, passages: vec![vec!["x".into()]], attrs: Vec::new(), vector: Some(v) };
+    let doc = |key, v: Vec<f32>| Doc { key, version: 1, passages: vec![vec!["x".into()]], attrs: Vec::new(), vectors: vec![(0, v)] };
     let (a, b) = (doc(1, vec![1.0, 0.0]), doc(2, vec![1.0, 0.0, 0.0]));
     assert_eq!(ix.write(&[Op::Put(&a), Op::Put(&b)]).unwrap_err().kind(), ErrorKind::InvalidInput);
     assert_eq!(ix.versions().len(), 0, "nothing of it applied");
@@ -119,13 +119,13 @@ fn high_dimensional_vectors_find_the_same_as_exact_search() {
         s ^= s << 17;
         (s % 2000) as f32 / 1000.0 - 1.0
     };
-    let docs: Vec<Doc> = (0..300u64).map(|key| Doc { key, version: 1, passages: vec![vec!["x".into()]], attrs: Vec::new(), vector: Some((0..dims).map(|_| rnd()).collect()) }).collect();
+    let docs: Vec<Doc> = (0..300u64).map(|key| Doc { key, version: 1, passages: vec![vec!["x".into()]], attrs: Vec::new(), vectors: vec![(0, (0..dims).map(|_| rnd()).collect())] }).collect();
     let ops: Vec<Op> = docs.iter().map(Op::Put).collect();
     ix.write(&ops).unwrap();
     ix.checkpoint().unwrap();
     for q in 0..5 {
         // Near a stored vector, so the nearest are clear.
-        let mut v = docs[q * 60].vector.clone().unwrap();
+        let mut v = docs[q * 60].vectors[0].1.clone();
         v.iter_mut().for_each(|x| *x += 0.1 * rnd());
         let exact: Vec<u64> = ix.nearest_exact(&v, 10, None).iter().map(|f| f.key).collect();
         let ann: Vec<u64> = ix.nearest(&v, 10, None, 0).iter().map(|f| f.key).collect();

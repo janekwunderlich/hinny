@@ -53,34 +53,34 @@ Across five BEIR datasets with identical embeddings, Hinny's hybrid search (`lan
 
 ### Databases, namespaces, and schemas
 
-- `Database(path)` manages namespaces in a directory. `db.namespace(name, text=…, ints=…, floats=…, strings=…, tags=…, sparse=…, vector=dims, metric="cosine", language=…, stopwords=…)` opens or creates a namespace. Schemas can grow over time by adding fields or attributes.
-- `db.open(name)` opens an existing namespace with its stored schema; `db.namespaces()` lists namespace names; `db.delete(name)` deletes a closed namespace (`del` any `Namespace` and `Snapshot` handles first, or it raises `OSError`).
-- `language="english"` (or any of 18 Snowball languages) stems text fields and drops stopwords by default for English and German (`stopwords=False` keeps them). Analyzers are fixed once the namespace holds data.
-- `metric` selects `"cosine"` (default), `"euclidean"`, or `"dot"`, fixed once set (`ns.schema["metric"]` reports it; reopening with a different metric raises `ValueError`). Higher scores always mean closer matches: cosine similarity, negated squared distance (`0` for an exact match), or dot product. Under `"euclidean"` and `"dot"`, vectors are stored as given without normalization.
+- `Database(path)` manages namespaces in a directory. `db.namespace(name, text=…, ints=…, floats=…, strings=…, tags=…, sparse=…, vector=dims, metric="cosine", vectors={…}, language=…, stopwords=…)` opens or creates a namespace. Schemas can grow over time by adding fields, named vector fields, or attributes.
+- `db.open(name)` opens an existing namespace with its stored schema; `db.open_read_only(name)` opens a read-only handle (`ns.read_only`, `ns.refresh()`); `db.namespaces()` lists namespace names; `db.delete(name)` deletes a closed namespace (`del` any `Namespace` and `Snapshot` handles first, or it raises `OSError`).
+- `language="english"` (or any of 18 Snowball languages) stems text fields and drops stopwords by default for English and German (`stopwords=False` keeps them). Analyzers can also be set per text field and are fixed once a field holds data.
+- `metric` selects `"cosine"` (default), `"euclidean"`, or `"dot"`, fixed once set (`ns.schema["metric"]` reports it; reopening with a different metric raises `ValueError`). Pass `vectors={"image": 512, "title": {"dimensions": 384, "metric": "dot"}}` to store multiple named vector fields with independent dimensions and metrics. Higher scores always mean closer matches: cosine similarity, negated squared distance (`0` for an exact match), or dot product. Under `"euclidean"` and `"dot"`, vectors are stored as given without normalization.
 - Attributes support integers (`ints`), floats (`floats`), strings (`strings`), and multi-string tags (`tags`, passed as a list/tuple/set and returned as a sorted list). Integers passed to float attributes are converted automatically.
 
 ### Writes, mutations, and durability
 
-- `ns.upsert(key, text=…, attrs=…, vector=…, sparse=…, version=…)`: `text` is a string (single text field) or `dict[field, str]`; `vector` is a NumPy array (`float32` is read in place) or sequence of numbers. Writes are immediately searchable and survive a process crash on return; the WAL is OS-buffered until `ns.sync()`.
+- `ns.upsert(key, text=…, attrs=…, vector=…, vectors=…, sparse=…, version=…)`: `text` is a string (single text field) or `dict[field, str]`; `vector` and `vectors` values are NumPy arrays (`float32` is read in place) or sequences of numbers. Writes are immediately searchable and survive a process crash on return; the WAL is OS-buffered until `ns.sync()`.
 - `ns.upsert_many(docs)`: commits an iterable of document dicts as one atomic batch.
 - `ns.apply(upsert=[...], delete=[keys])`: executes upserts and deletes together as one atomic batch (`ns.delete(key)` and `ns.delete_many(keys)` for deletes alone).
 - `ns.delete_where(filter)`: deletes all documents matching a filter in one atomic batch and returns the deleted count.
-- `ns.patch(key, text=…, attrs=…, vector=…, sparse=…, version=…, remove=[...], condition=…)`: replaces specified fields/attributes and drops names in `remove` while keeping the rest. Because sparse term maps are not stored raw, patching a namespace with sparse fields must supply `sparse=` or list the field in `remove` (otherwise raises `ValueError`). Returns `False` if the document does not exist or `condition` fails. `ns.patch_where(filter, ...)` patches all matching documents and returns how many were updated. Patching reads and rewrites the document (requiring stored text).
+- `ns.patch(key, text=…, attrs=…, vector=…, vectors=…, clear_vector=False, sparse=…, version=…, remove=[...], condition=…)`: replaces specified fields/attributes and drops names (including named vector fields) in `remove` while keeping the rest; `clear_vector=True` drops the default vector. Because sparse term maps are not stored raw, patching a namespace with sparse fields must supply `sparse=` or list the field in `remove` (otherwise raises `ValueError`). Returns `False` if the document does not exist or `condition` fails. `ns.patch_where(filter, ...)` patches all matching documents and returns how many were updated. Patching reads and rewrites the document (requiring stored text).
 - Conditional writes: `ns.upsert_if(key, condition, ...)` writes if the key does not exist or the existing document passes `condition`; `ns.delete_if(key, condition)` deletes only if it passes. The check and write execute atomically under the writer lock and return whether the write occurred.
 - `ns.sync()` flushes all prior WAL writes to storage without building segments; `ns.flush()` also materializes memtables into segments. Check I/O errors explicitly—cleanup on drop is best-effort. Writes after the last successful sync may be lost on OS crash or power loss. File and Unix directory syncs depend on filesystem/device support; non-Unix directory entries are not synced.
-- `ns.fork("sandbox")`: creates an independent copy-on-write namespace using hard links—takes milliseconds regardless of size and uses no extra disk until the two diverge.
+- `ns.fork("sandbox")` and `ns.fork_into(other_db, "sandbox")`: create an independent copy-on-write namespace using hard links—takes milliseconds regardless of size and uses no extra disk until the two diverge.
 
 ### Queries, filters, and aggregations
 
-- `ns.query(text=…, vector=…, sparse=…, filter=…, limit=10, order_by="-year")`: runs text, vector, sparse, or any hybrid combination. With only a filter, returns matching documents ordered by `order_by`.
+- `ns.query(text=…, vector=…, vectors=…, vector_weights=…, sparse=…, filter=…, limit=10, offset=0, order_by="-year")`: runs text, vector, multi-vector, sparse, or any hybrid combination (`h.vector_scores` holds per-field scores). With only a filter, returns matching documents ordered by `order_by`.
 - Search-as-you-type: `ns.query(text="tax ret", typing=32)` expands the last word as a prefix across the 32 most frequent matching terms.
-- Hybrid fusion: scores from each retriever are min-max scaled to `0–1` and blended with `text_weight=0.5` by default (lower for strong domain embeddings, higher when exact words matter). Pass `fusion="rrf"` for Reciprocal Rank Fusion.
-- Candidate budgets & diagnostics: `text_candidates=200`, `vector_candidates=100`, `sparse_candidates=200` control how many candidates each retriever gathers before fusion (automatically raised if `limit` exceeds them). `ns.explain(...)` returns `{"hits": [...], "fusion": {...}}` with per-retriever depths, counts, score ranges, and overlap.
+- Hybrid fusion: scores from each retriever are min-max scaled to `0–1` and blended with `text_weight=0.5` by default (splitting the remainder across queried vector fields, weighted by `vector_weights`). Pass `fusion="rrf"` for Reciprocal Rank Fusion.
+- Candidate budgets & diagnostics: `text_candidates=200`, `vector_candidates=100`, `sparse_candidates=200` control how many candidates each retriever gathers before fusion (automatically raised if `limit + offset` exceeds them). `ns.explain(...)` returns `{"hits": [...], "fusion": {...}}` with per-retriever depths, counts, score ranges, and overlap.
 - `nprobe`: overrides how many vector clusters each segment probes (`0`, the default, uses each segment's self-calibrated budget for 0.997 recall@10).
 - Learned sparse fields: declare `sparse=["terms"]`, pass `sparse={"terms": {"lease": 1.4, "rent": 0.6}}` at upsert, and query with `sparse={"terms": {...}}`. Scored by dot product on the same block-max posting lists as BM25; weights are stored to hundredths.
 - Filters: `attr("kind") == "pdf"`, `!=`, `>=`, `>`, `<=`, `<`, `.between(a, b)`, `.one_of([...])`, `.prefix("…")`, `.contains("…")`, `.glob("/home/*/taxes/*.pdf")`, `.iglob("…")`, `.exists()`, combined with `&`, `|`, `~`. Globs match full strings (`*` any chars, `?` one char, `\` escape; `iglob` is case-insensitive). Tag filters add `.has("tax")`, `.has_any([...])`, and `.has_all([...])`.
 - Aggregations: `ns.count(filter)` counts matching documents from attribute columns; `ns.count_by("kind", filter, limit)` returns `[(value, count), ...]` sorted by frequency descending (documents with tags count once per tag).
-- Snapshots & utilities: `ns.snapshot()` pins a point-in-time read view (`snap.seq`, `query`, `get`, `text`, `versions`); `ns.get(key)`, `ns.text(key)`, `ns.versions()`, `len(ns)`, `ns.optimize()`, `ns.stats()`, `ns.verify()`, and `hinny.key("any string")` for stable 64-bit integer keys.
+- Snapshots & utilities: `ns.snapshot()` pins a point-in-time read view (`snap.seq`, `query`, `explain`, `get`, `text`, `document`, `versions`); `ns.get(key)`, `ns.text(key)`, `ns.document(key)` (attributes, text, version, default & named vectors), `ns.versions()`, `len(ns)`, `ns.optimize()`, `ns.stats()`, `ns.verify()`, and `hinny.key("any string")` for stable 64-bit integer keys.
 - Resource bounds: pass `timeout=` (seconds) on `query`/`explain` to raise `TimeoutError` instead of returning partial results. `ns.set_limits(max_batch_bytes=…, flush_bytes=…)` configures batch limits (default 1 GiB) and memtable flush thresholds (default 256 MiB).
 
 ### Threading, keys, and stored text
@@ -109,13 +109,19 @@ Includes snippet extraction from zstd-compressed blob files. Vector recall@10 ag
 
 ## Install
 
-The `hinny` package on PyPI is currently an empty `0.0.1` placeholder. Build from source (requires **Python 3.11+** and **Rust 1.89+**):
+Requires **Python 3.11+** (prebuilt `cp311-abi3` wheels for macOS arm64/x86_64 and Linux x86_64/aarch64):
+
+```bash
+pip install hinny
+```
+
+Or build from source (requires **Rust 1.89+**):
 
 ```bash
 pip install ./bindings/python
 ```
 
-Or build a reusable wheel with [maturin](https://www.maturin.rs):
+To build a reusable wheel with [maturin](https://www.maturin.rs):
 
 ```bash
 cd bindings/python && maturin build --out dist && pip install dist/hinny-*.whl

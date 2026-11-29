@@ -63,7 +63,7 @@ fn a_namespace_from_open_to_close() {
         assert_eq!(keys.len(), 2);
         assert!(keys.contains(&1) && keys.contains(&3));
         assert!(hits[0]["snippet"]["text"].as_str().unwrap().to_lowercase().contains("lease"));
-        assert_eq!(hits[0]["attributes"]["kind"].as_str().is_some(), true);
+        assert!(hits[0]["attributes"]["kind"].as_str().is_some());
 
         // Hybrid with a filter: one ranking, only what the filter keeps.
         let q = c(r#"{"text": "lease", "filter": {"and": [{"eq": ["kind", "pdf"]}, {"range": ["year", 2025, null]}]}, "limit": 5}"#);
@@ -425,7 +425,7 @@ fn vectors_are_compared_by_the_schemas_metric() {
         };
         let close = |got: &[(u64, f64)], want: &[(u64, f64)]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() < 1e-4);
         for (metric, want, other) in [
-            ("cosine", [(1, 1.0), (2, 0.948683), (3, 0.707107)], "dot"),
+            ("cosine", [(1, 1.0), (2, 0.948683), (3, std::f64::consts::FRAC_1_SQRT_2)], "dot"),
             ("euclidean", [(1, -0.25), (3, -1.0), (2, -5.0)], "dot"),
             ("dot", [(2, 3.0), (3, 1.0), (1, 0.5)], "euclidean"),
         ] {
@@ -489,6 +489,203 @@ fn patches_in_a_namespace_with_sparse_fields_give_the_terms_again() {
         assert_eq!(take(hinny_get(ns, 1, &mut error))["attributes"]["year"], 2028);
         assert_eq!(found(), Vec::<u64>::new());
         hinny_namespace_close(ns);
+        hinny_close(db);
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn read_only_refresh_schema_explain_versions_and_limits() {
+    let d = dir("c-parity");
+    let mut error: *mut c_char = std::ptr::null_mut();
+    unsafe {
+        let db = hinny_open(c(d.to_str().unwrap()).as_ptr(), &mut error);
+        let ns = hinny_namespace_open(db, c("docs").as_ptr(), c(r#"{"text": [{"name": "body", "language": "english", "stopwords": false}], "ints": ["year"], "vector": 2}"#).as_ptr(), &mut error);
+        assert!(!ns.is_null() && error.is_null());
+        assert_eq!(hinny_key(c("doc-1").as_ptr()), hinny::key("doc-1"));
+        assert_eq!(hinny_set_limits(ns, 0, 1 << 20, &mut error), 0);
+        let v1 = [1.0f32, 0.0];
+        assert_eq!(hinny_upsert(ns, c(r#"{"key": 1, "version": 7, "text": {"body": "the apartment lease"}, "ints": {"year": 2025}}"#).as_ptr(), v1.as_ptr(), 2, &mut error), 0);
+        assert_eq!(hinny_sync(ns, &mut error), 0);
+
+        let schema = take(hinny_namespace_schema(ns, &mut error));
+        assert_eq!(schema["text"][0]["stopwords"], serde_json::json!(false));
+        assert_eq!(take(hinny_versions(ns, &mut error)), serde_json::json!({"1": 7}));
+        let exp = take(hinny_explain(ns, c(r#"{"text": "the lease"}"#).as_ptr(), v1.as_ptr(), 2, &mut error));
+        assert!(exp["fusion"].is_object() && exp["hits"].as_array().unwrap().len() == 1);
+
+        // Read-only handle beside the open writer.
+        let ro = hinny_namespace_open_read_only(db, c("docs").as_ptr(), &mut error);
+        assert!(!ro.is_null() && error.is_null());
+        assert_eq!(hinny_count(ro, std::ptr::null(), &mut error), 1);
+        assert_eq!(hinny_upsert(ro, c(r#"{"key": 9}"#).as_ptr(), std::ptr::null(), 0, &mut error), -1);
+        assert!(!message(&mut error).is_empty());
+        assert_eq!(hinny_namespace_refresh(ro, &mut error), 0);
+
+        assert_eq!(hinny_upsert(ns, c(r#"{"key": 2, "version": 8, "text": {"body": "invoice"}}"#).as_ptr(), v1.as_ptr(), 2, &mut error), 0);
+        assert_eq!(hinny_flush(ns, &mut error), 0);
+        assert_eq!(hinny_namespace_refresh(ro, &mut error), 1);
+        assert_eq!(hinny_count(ro, std::ptr::null(), &mut error), 2);
+        assert_eq!(take(hinny_versions(ro, &mut error)), serde_json::json!({"1": 7, "2": 8}));
+
+        hinny_namespace_close(ro);
+        hinny_namespace_close(ns);
+        hinny_close(db);
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn pages_documents_whole_and_cleared_vectors() {
+    let d = dir("pages");
+    let mut error: *mut c_char = std::ptr::null_mut();
+    unsafe {
+        let db = hinny_open(c(d.to_str().unwrap()).as_ptr(), &mut error);
+        let ns = hinny_namespace_open(db, c("docs").as_ptr(), c(r#"{"text": ["body"], "ints": ["year"], "vector": 2}"#).as_ptr(), &mut error);
+        assert!(!ns.is_null() && error.is_null());
+        for key in 1..=6 {
+            let doc = c(&format!(r#"{{"key": {key}, "version": {}, "text": {{"body": "the lease"}}, "ints": {{"year": {}}}, "vector": [1.0, 0.0]}}"#, key * 10, 2020 + key));
+            assert_eq!(hinny_upsert(ns, doc.as_ptr(), std::ptr::null(), 0, &mut error), 0);
+        }
+        let keys = |q: &str| -> Vec<u64> {
+            let mut error: *mut c_char = std::ptr::null_mut();
+            let hits = take(hinny_query(ns, c(q).as_ptr(), std::ptr::null(), 0, &mut error));
+            assert!(error.is_null());
+            hits.as_array().unwrap().iter().map(|h| h["key"].as_u64().unwrap()).collect()
+        };
+        assert_eq!(keys(r#"{"order_by": {"attribute": "year", "descending": true}, "offset": 1, "limit": 2}"#), [5, 4]);
+        assert_eq!(keys(r#"{"text": "lease", "offset": 3}"#), keys(r#"{"text": "lease"}"#)[3..]);
+        assert!(hinny_query(ns, c(r#"{"offset": -2}"#).as_ptr(), std::ptr::null(), 0, &mut error).is_null());
+        assert!(message(&mut error).contains("offset"));
+
+        // A document whole, with its vector; NULL without an error when there is none.
+        let whole = take(hinny_document(ns, 2, &mut error));
+        assert_eq!((&whole["key"], &whole["version"], &whole["attributes"]["year"], &whole["text"]["body"]), (&serde_json::json!(2), &serde_json::json!(20), &serde_json::json!(2022), &serde_json::json!("the lease")));
+        assert_eq!(whole["vector"], serde_json::json!([1.0, 0.0]));
+        assert!(hinny_document(ns, 99, &mut error).is_null() && error.is_null());
+        assert!(hinny_document(std::ptr::null_mut(), 2, &mut error).is_null());
+        assert!(message(&mut error).contains("NULL"));
+
+        // clear_vector takes it away; given with a vector, it is refused.
+        assert_eq!(hinny_patch(ns, 2, c(r#"{"clear_vector": true}"#).as_ptr(), std::ptr::null(), &mut error), 1);
+        let whole = take(hinny_document(ns, 2, &mut error));
+        assert!(whole.get("vector").is_none() && whole["attributes"]["year"] == 2022, "{whole}");
+        let near = take(hinny_query(ns, c(r#"{"limit": 10}"#).as_ptr(), [1.0f32, 0.0].as_ptr(), 2, &mut error));
+        assert!(!near.as_array().unwrap().iter().any(|h| h["key"] == 2));
+        assert_eq!(hinny_patch(ns, 3, c(r#"{"clear_vector": true, "vector": [1.0, 0.0]}"#).as_ptr(), std::ptr::null(), &mut error), -1);
+        assert!(message(&mut error).contains("clear"));
+        assert_eq!(hinny_patch_where(ns, c(r#"{"range": ["year", 2025, null]}"#).as_ptr(), c(r#"{"clear_vector": true}"#).as_ptr(), &mut error), 2);
+        assert!(take(hinny_document(ns, 6, &mut error)).get("vector").is_none());
+        // hinny_get is as it was: attributes and text.
+        assert_eq!(take(hinny_get(ns, 2, &mut error)), serde_json::json!({"attributes": {"year": 2022}, "text": {"body": "the lease"}}));
+        hinny_namespace_close(ns);
+        hinny_close(db);
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Little-endian floats as base64, as "vectors_b64" takes them.
+fn b64(v: &[f32]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    while !out.len().is_multiple_of(4) {
+        out.push('=');
+    }
+    out
+}
+
+#[test]
+fn named_vector_fields_through_json() {
+    let d = dir("named");
+    let mut error: *mut c_char = std::ptr::null_mut();
+    unsafe {
+        let db = hinny_open(c(d.to_str().unwrap()).as_ptr(), &mut error);
+        let schema = c(r#"{"text": ["body"], "ints": ["year"], "vector": 2, "vectors": [{"name": "title", "dimensions": 2, "metric": "dot"}, {"name": "image", "dimensions": 3}]}"#);
+        let ns = hinny_namespace_open(db, c("docs").as_ptr(), schema.as_ptr(), &mut error);
+        assert!(!ns.is_null() && error.is_null());
+        let described = take(hinny_namespace_schema(ns, &mut error));
+        assert_eq!(described["vector"], serde_json::json!(2));
+        assert_eq!(described["vectors"], serde_json::json!([{"name": "title", "dimensions": 2, "metric": "dot"}, {"name": "image", "dimensions": 3}]));
+
+        // The default vector beside, named ones inside; a batch with them as numbers and base64.
+        let doc = c(r#"{"key": 1, "text": {"body": "the lease"}, "ints": {"year": 2025}, "vectors": {"title": [2.0, 0.0]}}"#);
+        assert_eq!(hinny_upsert(ns, doc.as_ptr(), [1.0f32, 0.0].as_ptr(), 2, &mut error), 0, "{:?}", (!error.is_null()).then(|| message(&mut error)));
+        let batch = c(&format!(
+            r#"[{{"key": 2, "text": {{"body": "the deed"}}, "ints": {{"year": 2024}}, "vector": [0.0, 1.0], "vectors": {{"title": [1.0, 0.0]}}, "vectors_b64": {{"image": "{}"}}}},
+                {{"key": 3, "text": {{"body": "a lease"}}, "ints": {{"year": 2023}}, "vectors_b64": {{"title": "{}", "image": "{}"}}}}]"#,
+            b64(&[1.0, 0.0, 0.0]),
+            b64(&[0.0, 1.0]),
+            b64(&[0.0, 1.0, 0.0])
+        ));
+        assert_eq!(hinny_apply(ns, batch.as_ptr(), &mut error), 0);
+        let whole = take(hinny_document(ns, 2, &mut error));
+        assert_eq!(whole["vector"], serde_json::json!([0.0, 1.0]));
+        assert_eq!(whole["vectors"], serde_json::json!({"title": [1.0, 0.0], "image": [1.0, 0.0, 0.0]}));
+        let whole = take(hinny_document(ns, 3, &mut error));
+        assert!(whole.get("vector").is_none(), "{whole}");
+        assert_eq!(whole["vectors"]["title"], serde_json::json!([0.0, 1.0]));
+
+        // One named field alone, by its metric (dot): its scores by name.
+        let hits = take(hinny_query(ns, c(r#"{"vectors": {"title": [1.0, 0.0]}}"#).as_ptr(), std::ptr::null(), 0, &mut error));
+        let got: Vec<(u64, f64)> = hits.as_array().unwrap().iter().map(|h| (h["key"].as_u64().unwrap(), h["vector_scores"]["title"].as_f64().unwrap())).collect();
+        assert_eq!(got, [(1, 2.0), (2, 1.0), (3, 0.0)]);
+        assert_eq!(hits[0]["vector_score"], serde_json::json!(2.0));
+        // The default vector alone: as it always was, no "vector_scores".
+        let hits = take(hinny_query(ns, c("{}").as_ptr(), [0.0f32, 1.0].as_ptr(), 2, &mut error));
+        assert_eq!(hits[0]["key"], 2);
+        assert!(hits[0].get("vector_scores").is_none(), "{}", hits[0]);
+
+        // The default (argument) and named fields, weighted, explained: each retriever by name.
+        let q = c(&format!(r#"{{"vectors_b64": {{"image": "{}"}}, "vector_weights": {{"image": 4, "": 1}}, "limit": 3}}"#, b64(&[0.0, 1.0, 0.0])));
+        let exp = take(hinny_explain(ns, q.as_ptr(), [1.0f32, 0.0].as_ptr(), 2, &mut error));
+        assert!(error.is_null());
+        assert_eq!(exp["hits"][0]["key"], 3, "image weighs four times the default: {exp}");
+        assert_eq!(exp["fusion"]["vectors"].as_object().unwrap().keys().collect::<Vec<_>>(), ["", "image"]);
+        assert_eq!(exp["fusion"]["vectors"]["image"]["found"], 2);
+        let q = c(r#"{"vectors": {"image": [0.0, 1.0, 0.0]}, "filter": {"eq": ["year", 2025]}}"#);
+        let hits = take(hinny_query(ns, q.as_ptr(), [1.0f32, 0.0].as_ptr(), 2, &mut error));
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["vector_scores"], serde_json::json!({"": 1.0}));
+        // Hybrid with a filter.
+        let hits = take(hinny_query(ns, c(r#"{"text": "lease", "vectors": {"title": [0.0, 1.0]}, "filter": {"range": ["year", null, 2024]}}"#).as_ptr(), std::ptr::null(), 0, &mut error));
+        assert_eq!(hits.as_array().unwrap().iter().map(|h| h["key"].as_u64().unwrap()).collect::<Vec<_>>(), [3, 2]);
+        assert!(hits[0]["text_score"].is_number() && hits[0]["vector_scores"]["title"].is_number());
+
+        // Patched: a named vector replaced, another removed; the default stays.
+        assert_eq!(hinny_patch(ns, 2, c(r#"{"vectors": {"title": [0.0, 9.0]}, "remove": ["image"]}"#).as_ptr(), std::ptr::null(), &mut error), 1);
+        let whole = take(hinny_document(ns, 2, &mut error));
+        assert_eq!((&whole["vector"], &whole["vectors"]), (&serde_json::json!([0.0, 1.0]), &serde_json::json!({"title": [0.0, 9.0]})), "{whole}");
+        assert_eq!(hinny_patch_where(ns, c(r#"{"range": ["year", 2025, null]}"#).as_ptr(), c(r#"{"remove": ["title"]}"#).as_ptr(), &mut error), 1);
+        assert!(take(hinny_document(ns, 1, &mut error)).get("vectors").is_none());
+        let hits = take(hinny_query(ns, c(r#"{"vectors": {"title": [0.0, 1.0]}, "limit": 1}"#).as_ptr(), std::ptr::null(), 0, &mut error));
+        assert_eq!((&hits[0]["key"], &hits[0]["vector_score"]), (&serde_json::json!(2), &serde_json::json!(9.0)));
+        let stats = take(hinny_stats(ns, &mut error));
+        assert_eq!(stats["vector_fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(), ["", "title", "image"]);
+
+        // Mistakes: "" in vectors, a field in both forms, a field the schema hasn't.
+        assert_eq!(hinny_upsert(ns, c(r#"{"key": 5, "vectors": {"": [1.0, 0.0]}}"#).as_ptr(), std::ptr::null(), 0, &mut error), -1);
+        assert!(message(&mut error).contains("the default vector is vector"));
+        assert_eq!(hinny_patch(ns, 1, c(r#"{"vectors": {"title": [1.0, 0.0]}, "vectors_b64": {"title": "AAAAAA=="}}"#).as_ptr(), std::ptr::null(), &mut error), -1);
+        assert!(message(&mut error).contains("in both"));
+        assert!(hinny_query(ns, c(r#"{"vectors": {"caption": [1.0, 0.0]}}"#).as_ptr(), std::ptr::null(), 0, &mut error).is_null());
+        assert!(message(&mut error).contains("caption"));
+
+        // Evolved: a field added at the end; one moved is refused.
+        hinny_namespace_close(ns);
+        let grown = c(r#"{"text": ["body"], "ints": ["year"], "vector": 2, "vectors": [{"name": "title", "dimensions": 2, "metric": "dot"}, {"name": "image", "dimensions": 3}, {"name": "caption", "dimensions": 2}]}"#);
+        let ns = hinny_namespace_open(db, c("docs").as_ptr(), grown.as_ptr(), &mut error);
+        assert!(!ns.is_null() && error.is_null());
+        hinny_namespace_close(ns);
+        let moved = c(r#"{"text": ["body"], "ints": ["year"], "vector": 2, "vectors": [{"name": "image", "dimensions": 3}, {"name": "title", "dimensions": 2, "metric": "dot"}]}"#);
+        assert!(hinny_namespace_open(db, c("docs").as_ptr(), moved.as_ptr(), &mut error).is_null());
+        assert!(message(&mut error).contains("another schema"));
         hinny_close(db);
     }
     std::fs::remove_dir_all(&d).unwrap();

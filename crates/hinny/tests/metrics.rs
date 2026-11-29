@@ -121,7 +121,7 @@ fn recall(got: &[Found], want: &[Found]) -> f64 {
 }
 
 fn doc(key: u64, v: &[f32]) -> Doc {
-    Doc { key, version: 1, passages: vec![vec![format!("doc {key}")]], attrs: vec![("group".into(), Value::Int((key % 50) as i64)), ("half".into(), Value::Int((key % 2) as i64)), ("rare".into(), Value::Int((key % 500) as i64))], vector: Some(v.to_vec()) }
+    Doc { key, version: 1, passages: vec![vec![format!("doc {key}")]], attrs: vec![("group".into(), Value::Int((key % 50) as i64)), ("half".into(), Value::Int((key % 2) as i64)), ("rare".into(), Value::Int((key % 500) as i64))], vectors: vec![(0, v.to_vec())] }
 }
 
 fn open(d: &Path, metric: Metric) -> Index {
@@ -196,7 +196,7 @@ fn calibrated(metric: Metric, name: &str, vectors: &[Vec<f32>], queries: &[Vec<f
     let mut ix = open(&d, metric);
     let mut truth = Truth::new(metric);
     for (i, v) in vectors.iter().enumerate() {
-        ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![], attrs: vec![], vector: Some(v.clone()) }).unwrap();
+        ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, v.clone())] }).unwrap();
         truth.add(i as u64, v);
     }
     ix.checkpoint().unwrap();
@@ -298,7 +298,7 @@ fn filters_of_every_share() {
         let mut ix = open(&d, metric);
         for (i, v) in vectors.iter().enumerate() {
             let attrs = vec![("half".into(), Value::Int((i % 2) as i64)), ("twentieth".into(), Value::Int((i % 20) as i64)), ("rare".into(), Value::Int((i % 500) as i64))];
-            ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![], attrs, vector: Some(v.clone()) }).unwrap();
+            ix.upsert(&Doc { key: i as u64, version: 1, passages: vec![], attrs, vectors: vec![(0, v.clone())] }).unwrap();
         }
         ix.checkpoint().unwrap();
         assert_eq!(ix.stats().vector_generations, 1);
@@ -423,7 +423,7 @@ fn segments_memory_deletes_a_crash_a_merge_and_a_reopening() {
         ix.flush_passages = 10_000_000;
         assert_eq!(ix.stats().memory, 3000);
         check(&ix, "after replay");
-        assert_eq!(ix.view().document(29_999).unwrap().vector.unwrap(), kept(&vectors[29_999]), "{}: a replayed vector is the one written", metric.name());
+        assert_eq!(ix.view().document(29_999).unwrap().vectors[0].clone().unwrap(), kept(&vectors[29_999]), "{}: a replayed vector is the one written", metric.name());
 
         ix.checkpoint().unwrap();
         assert_eq!((ix.stats().segments, ix.stats().vector_generations), (4, 1));
@@ -667,10 +667,10 @@ fn a_metric_is_set_once() {
     let mut ix = Index::open(&d, 1).unwrap();
     assert_eq!(ix.metric(), Metric::Cosine);
     // Documents without vectors don't fix it.
-    ix.upsert(&Doc { key: 1, version: 1, passages: vec![vec!["text".into()]], attrs: vec![], vector: None }).unwrap();
+    ix.upsert(&Doc { key: 1, version: 1, passages: vec![vec!["text".into()]], attrs: vec![], vectors: Vec::new() }).unwrap();
     ix.set_metric(Metric::Euclidean).unwrap();
     ix.set_metric(Metric::Dot).unwrap();
-    ix.upsert(&Doc { key: 2, version: 1, passages: vec![], attrs: vec![], vector: Some(vec![3.0, 4.0, 0.0]) }).unwrap();
+    ix.upsert(&Doc { key: 2, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, vec![3.0, 4.0, 0.0])] }).unwrap();
     ix.set_metric(Metric::Dot).unwrap();
     for other in [Metric::Cosine, Metric::Euclidean] {
         let e = ix.set_metric(other).err().unwrap();
@@ -683,7 +683,7 @@ fn a_metric_is_set_once() {
     let ix = Index::open(&d, 1).unwrap();
     assert_eq!(ix.metric(), Metric::Dot);
     assert_eq!(ix.nearest(&[1.0, 1.0, 0.0], 1, None, 0)[0].score, 7.0, "replayed as it was written, not normalized");
-    assert_eq!(ix.view().document(2).unwrap().vector.unwrap(), [3.0, 4.0, 0.0]);
+    assert_eq!(ix.view().document(2).unwrap().vectors[0].clone().unwrap(), [3.0, 4.0, 0.0]);
     drop(ix);
     let mut reader = Index::open_read_only(&d, 1).unwrap();
     assert_eq!(reader.metric(), Metric::Dot);
@@ -707,7 +707,7 @@ fn scores_and_what_a_vector_may_be() {
         let d = dir(&format!("scores-{}", metric.name()));
         let mut ix = open(&d, metric);
         for (key, v) in vectors.iter().enumerate() {
-            ix.upsert(&Doc { key: key as u64, version: 1, passages: vec![], attrs: vec![], vector: Some(v.clone()) }).unwrap();
+            ix.upsert(&Doc { key: key as u64, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, v.clone())] }).unwrap();
         }
         for stage in ["in memory", "in a segment"] {
             let got = ix.nearest(&q, 4, None, 0);
@@ -727,11 +727,11 @@ fn scores_and_what_a_vector_may_be() {
         }
         // Kept as they come, in half precision: a component past its end is refused, with the
         // document and the limit named; one that isn't a number, as ever.
-        let e = ix.upsert(&Doc { key: 9, version: 1, passages: vec![], attrs: vec![], vector: Some(vec![70_000.0, 1.0]) }).err().unwrap();
+        let e = ix.upsert(&Doc { key: 9, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, vec![70_000.0, 1.0])] }).err().unwrap();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
         assert!(e.to_string().contains("document 9") && e.to_string().contains("65504"), "{e}");
-        assert!(ix.upsert(&Doc { key: 9, version: 1, passages: vec![], attrs: vec![], vector: Some(vec![f32::NAN, 1.0]) }).is_err());
-        ix.upsert(&Doc { key: 9, version: 1, passages: vec![], attrs: vec![], vector: Some(vec![-65_504.0, 65_504.0]) }).unwrap();
+        assert!(ix.upsert(&Doc { key: 9, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, vec![f32::NAN, 1.0])] }).is_err());
+        ix.upsert(&Doc { key: 9, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, vec![-65_504.0, 65_504.0])] }).unwrap();
         assert!(ix.nearest(&q, 5, None, 0).iter().all(|f| f.score.is_finite()));
         assert!(ix.nearest(&[f32::INFINITY, 0.0], 5, None, 0).is_empty(), "a query that isn't finite finds nothing");
         drop(ix);
@@ -740,8 +740,8 @@ fn scores_and_what_a_vector_may_be() {
     // Cosine takes vectors of any size (it stores them at length 1) and none of no length.
     let d = dir("scores-cosine");
     let mut ix = Index::open(&d, 1).unwrap();
-    ix.upsert(&Doc { key: 1, version: 1, passages: vec![], attrs: vec![], vector: Some(vec![300_000.0, 400_000.0]) }).unwrap();
-    ix.upsert(&Doc { key: 2, version: 1, passages: vec![], attrs: vec![], vector: Some(vec![0.0, 0.0]) }).unwrap();
+    ix.upsert(&Doc { key: 1, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, vec![300_000.0, 400_000.0])] }).unwrap();
+    ix.upsert(&Doc { key: 2, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, vec![0.0, 0.0])] }).unwrap();
     assert_eq!(ix.without_vectors(), [2]);
     let got = ix.nearest(&[3.0, 4.0], 2, None, 0);
     assert_eq!(got.len(), 1);

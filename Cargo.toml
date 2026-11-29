@@ -33,3 +33,9 @@ panic = "unwind"
 [profile.server]
 inherits = "release"
 panic = "unwind"
+
+# The C library: a panic becomes an error message in `*error` (`catch_unwind`) instead of ending
+# the host process.
+[profile.c]
+inherits = "release"
+panic = "unwind"

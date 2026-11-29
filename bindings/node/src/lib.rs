@@ -29,6 +29,8 @@ pub enum Code {
     Timeout,
     /// Another process has the namespace open for writing.
     Locked,
+    /// The namespace was opened read-only and does not accept writes.
+    ReadOnly,
     /// The namespace, snapshot or database was closed.
     Closed,
     /// Reading or writing files failed (the message names the file).
@@ -41,6 +43,7 @@ impl AsRef<str> for Code {
             Code::Invalid => "ERR_HINNY_INVALID",
             Code::Timeout => "ERR_HINNY_TIMEOUT",
             Code::Locked => "ERR_HINNY_LOCKED",
+            Code::ReadOnly => "ERR_HINNY_READ_ONLY",
             Code::Closed => "ERR_HINNY_CLOSED",
             Code::Io => "ERR_HINNY_IO",
         }
@@ -59,6 +62,7 @@ fn code(e: &std::io::Error) -> Code {
         std::io::ErrorKind::InvalidInput | std::io::ErrorKind::AlreadyExists => Code::Invalid,
         std::io::ErrorKind::TimedOut => Code::Timeout,
         std::io::ErrorKind::WouldBlock => Code::Locked,
+        std::io::ErrorKind::PermissionDenied => Code::ReadOnly,
         _ => Code::Io,
     }
 }
@@ -269,6 +273,34 @@ fn vector(v: &Unknown<'_>) -> Result<Vec<f32>> {
     elements(v, "a vector")?.iter().map(|x| number(x, "each element of a vector").map(|x| x as f32)).collect()
 }
 
+/// What "" means as a vector field's name in `vectors`, refused: the default vector is `vector`.
+const UNNAMED: &str = "vectors are by field name; the default vector has none: pass it as vector";
+
+/// Named vector fields' vectors: an object of field name → vector, in its order.
+fn named_vectors(v: &Unknown<'_>) -> Result<Vec<(String, Vec<f32>)>> {
+    entries(&object(v, "vectors (vector field → vector)")?)?
+        .into_iter()
+        .map(|(name, v)| {
+            if name.is_empty() {
+                return Err(invalid(UNNAMED));
+            }
+            let v = vector(&v).map_err(|e| invalid(format!("vectors.{name}: {}", e.reason)))?;
+            Ok((name, v))
+        })
+        .collect()
+}
+
+/// A query's weights among the vector fields it searches: field name ("" for the default
+/// vector) → weight.
+fn vector_weights(v: &Unknown<'_>) -> Result<Vec<(String, f32)>> {
+    entries(&object(v, "vectorWeights (vector field, \"\" for the default vector, → weight)")?)?.into_iter().map(|(name, w)| Ok((name.clone(), number(&w, &format!("vectorWeights[{name:?}]"))? as f32))).collect()
+}
+
+fn metric_of(v: &Unknown<'_>, what: &str) -> Result<hinny::Metric> {
+    let m = string(v, what)?;
+    hinny::Metric::from_name(&m).ok_or_else(|| invalid(format!("no vector metric {m:?}: cosine, euclidean or dot")))
+}
+
 /// Terms with weights: an object of term → weight, or an array of [term, weight].
 fn weighted(v: &Unknown<'_>, what: &str) -> Result<Vec<(String, f32)>> {
     if v.is_array().js()? {
@@ -366,6 +398,11 @@ fn hit<'e>(env: &'e Env, h: hinny::Hit) -> Result<Object<'e>> {
     o.set("score", h.score as f64).js()?;
     o.set("textScore", h.text_score.map(|x| x as f64)).js()?;
     o.set("vectorScore", h.vector_score.map(|x| x as f64)).js()?;
+    let mut scores = Object::new(env).js()?;
+    for (name, x) in &h.vector_scores {
+        scores.set(name, *x as f64).js()?;
+    }
+    o.set("vectorScores", scores).js()?;
     o.set("attrs", attrs_object(env, &h.attributes)?).js()?;
     o.set("text", text_object(env, &h.text)?).js()?;
     match h.snippet {
@@ -391,6 +428,23 @@ fn hit<'e>(env: &'e Env, h: hinny::Hit) -> Result<Object<'e>> {
     Ok(o)
 }
 
+/// A document whole: `{key, version, attrs, text, vector, vectors}` (the vector a Float32Array,
+/// or null; `vectors` its named vector fields' → Float32Array, in the schema's order).
+fn stored_document<'e>(env: &'e Env, d: hinny::StoredDocument) -> Result<Object<'e>> {
+    let mut o = Object::new(env).js()?;
+    o.set("key", BigInt::from(d.key)).js()?;
+    o.set("version", BigInt::from(d.version)).js()?;
+    o.set("attrs", attrs_object(env, &d.attributes)?).js()?;
+    o.set("text", text_object(env, &d.text)?).js()?;
+    o.set("vector", d.vector.map(Float32Array::new)).js()?;
+    let mut vectors = Object::new(env).js()?;
+    for (name, v) in d.vectors {
+        vectors.set(&name, Float32Array::new(v)).js()?;
+    }
+    o.set("vectors", vectors).js()?;
+    Ok(o)
+}
+
 fn hits<'e>(env: &'e Env, hs: Vec<hinny::Hit>) -> Result<Array<'e>> {
     let mut a = env.create_array(hs.len() as u32).js()?;
     for (i, h) in hs.into_iter().enumerate() {
@@ -405,13 +459,14 @@ fn explained<'e>(env: &'e Env, (hs, stats): (Vec<hinny::Hit>, Option<hinny::Fusi
     match stats {
         Some(s) => {
             let mut fusion = Object::new(env).js()?;
-            for (name, r) in [("lexical", s.lexical), ("vector", s.vector)] {
-                let mut d = Object::new(env).js()?;
-                d.set("depth", r.depth as f64).js()?;
-                d.set("found", r.found as f64).js()?;
-                d.set("scores", r.scores.map(|(lo, hi)| (lo as f64, hi as f64))).js()?;
-                fusion.set(name, d).js()?;
+            fusion.set("lexical", retrieved(env, &s.lexical)?).js()?;
+            fusion.set("vector", retrieved(env, &s.vector)?).js()?;
+            // Each vector field's retriever, in the schema's order ("" for the default vector).
+            let mut vectors = Object::new(env).js()?;
+            for (name, r) in &s.vectors {
+                vectors.set(name, retrieved(env, r)?).js()?;
             }
+            fusion.set("vectors", vectors).js()?;
             fusion.set("both", s.both as f64).js()?;
             fusion.set("fused", s.fused as f64).js()?;
             out.set("fusion", fusion).js()?;
@@ -419,6 +474,15 @@ fn explained<'e>(env: &'e Env, (hs, stats): (Vec<hinny::Hit>, Option<hinny::Fusi
         None => out.set("fusion", Null).js()?,
     }
     Ok(out)
+}
+
+/// What one retriever found before fusion: `{depth, found, scores: [lowest, highest] | null}`.
+fn retrieved<'e>(env: &'e Env, r: &hinny::Retrieved) -> Result<Object<'e>> {
+    let mut d = Object::new(env).js()?;
+    d.set("depth", r.depth as f64).js()?;
+    d.set("found", r.found as f64).js()?;
+    d.set("scores", r.scores.map(|(lo, hi)| (lo as f64, hi as f64))).js()?;
+    Ok(d)
 }
 
 fn counts_by(counts: Vec<(Value, u64)>) -> Vec<(JsAttr, f64)> {
@@ -577,13 +641,7 @@ pub fn attr(name: Unknown<'_>) -> Result<Attr> {
 /// `hinny_key`.
 #[napi(catch_unwind)]
 pub fn key(id: Unknown<'_>) -> Result<BigInt> {
-    let id = string(&id, "an id")?;
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in id.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    Ok(BigInt::from(h & (u64::MAX >> 1)))
+    Ok(BigInt::from(hinny::key(&string(&id, "an id")?)))
 }
 
 // MARK: Handles
@@ -640,18 +698,21 @@ pub struct Database {
 const LANGUAGES: &str = "arabic, danish, dutch, english, finnish, french, german, greek, hungarian, italian, norwegian, portuguese, romanian, russian, spanish, swedish, tamil or turkish";
 
 fn schema_of(v: Option<Unknown<'_>>) -> Result<hinny::Schema> {
-    let opts = options(v, "the schema", &["text", "ints", "floats", "strings", "tags", "sparse", "vector", "metric", "storeText", "language", "stopwords"])?;
+    let opts = options(v, "the schema", &["text", "ints", "floats", "strings", "tags", "sparse", "vector", "metric", "vectors", "storeText", "language", "stopwords"])?;
     let get = |name: &str| opts.iter().find(|(k, _)| k == name).map(|(_, v)| v);
     let mut schema = hinny::Schema::new();
     if let Some(v) = get("storeText") {
         schema = schema.store_text(boolean(v, "storeText")?);
     }
+    let parse_lang = |l: &str| -> Result<hinny::Language> {
+        hinny::Language::from_name(l).ok_or_else(|| invalid(format!("no stemmer for {l:?}: {LANGUAGES}")))
+    };
     let stopwords = get("stopwords").map(|v| boolean(v, "stopwords")).transpose()?.unwrap_or(true);
-    if let Some(v) = get("language") {
-        let l = string(v, "language")?;
-        let lang = hinny::Language::from_name(&l).ok_or_else(|| invalid(format!("no stemmer for {l:?}: {LANGUAGES}")))?;
-        schema = schema.analyzer(hinny::Analyzer::language(lang).without_stopwords(stopwords));
-    }
+    let default_analyzer = match get("language") {
+        Some(v) => hinny::Analyzer::language(parse_lang(&string(v, "language")?)?).without_stopwords(stopwords),
+        None => hinny::Analyzer::PLAIN,
+    };
+    schema = schema.analyzer(default_analyzer);
     if let Some(v) = get("text") {
         if type_of(v)? == ValueType::String {
             schema = schema.text(&string(v, "text")?, 1.0);
@@ -660,8 +721,37 @@ fn schema_of(v: Option<Unknown<'_>>) -> Result<hinny::Schema> {
                 schema = schema.text(&f, 1.0);
             }
         } else {
-            for (f, b) in entries(&object(v, "text (a field name, an array of them, or field → boost)")?)? {
-                schema = schema.text(&f, number(&b, &format!("text.{f}'s boost"))? as f32);
+            for (f, b) in entries(&object(v, "text (a field name, an array of them, or field → boost | {boost, language, stopwords})")?)? {
+                if type_of(&b)? == ValueType::Object && !b.is_array().js()? {
+                    let cfg = object(&b, &format!("text.{f}"))?;
+                    for k in Object::keys(&cfg).js()? {
+                        if !["boost", "language", "stopwords"].contains(&k.as_str()) {
+                            return Err(invalid(format!("text.{f} has no option {k:?} (it has boost, language, stopwords)")));
+                        }
+                    }
+                    let boost = match present(cfg.get::<Unknown<'_>>("boost").js()?)? {
+                        Some(bv) => number(&bv, &format!("text.{f}.boost"))? as f32,
+                        None => 1.0,
+                    };
+                    let field_stop = match present(cfg.get::<Unknown<'_>>("stopwords").js()?)? {
+                        Some(sv) => boolean(&sv, &format!("text.{f}.stopwords"))?,
+                        None => stopwords,
+                    };
+                    let inherited = if default_analyzer.language.is_some() {
+                        default_analyzer.without_stopwords(field_stop)
+                    } else {
+                        default_analyzer
+                    };
+                    let analyzer = match cfg.get::<Unknown<'_>>("language").js()? {
+                        None => inherited,
+                        Some(lv) if type_of(&lv)? == ValueType::Undefined => inherited,
+                        Some(lv) if type_of(&lv)? == ValueType::Null => hinny::Analyzer::PLAIN,
+                        Some(lv) => hinny::Analyzer::language(parse_lang(&string(&lv, &format!("text.{f}.language"))?)?).without_stopwords(field_stop),
+                    };
+                    schema = schema.text_with(&f, boost, analyzer);
+                } else {
+                    schema = schema.text(&f, number(&b, &format!("text.{f}'s boost"))? as f32);
+                }
             }
         }
     }
@@ -690,18 +780,45 @@ fn schema_of(v: Option<Unknown<'_>>) -> Result<hinny::Schema> {
             schema = schema.tags(&n);
         }
     }
-    if let Some(v) = get("vector") {
+    let dims = get("vector").map(|v| {
         let d = count(v, "vector (its dimensions)")?;
         if d == 0 {
             return Err(invalid("vector (its dimensions) is 1 or more"));
         }
-        schema = schema.vector(d);
+        Ok(d)
+    }).transpose()?;
+    let metric = get("metric").map(|v| metric_of(v, "metric")).transpose()?;
+    if dims.is_none() && metric.is_some() {
+        return Err(invalid("a metric is for a vector: give its dimensions as vector"));
     }
-    if let Some(v) = get("metric") {
-        let m = string(v, "metric")?;
-        let metric = hinny::Metric::from_name(&m).ok_or_else(|| invalid(format!("no vector metric {m:?}: cosine, euclidean or dot")))?;
-        let Some(d) = schema.vector else { return Err(invalid("a metric is for a vector: give its dimensions as vector")) };
-        schema = schema.vector_with(d, metric);
+    let default = dims.map(|d| (d, metric.unwrap_or(hinny::Metric::Cosine)));
+    let vectors = get("vectors").map(|v| entries(&object(v, "vectors (vector field → dimensions, or {dimensions, metric})")?)).transpose()?.unwrap_or_default();
+    // The default vector goes first unless the object specifies its position with "".
+    if let Some((dims, metric)) = default.filter(|_| !vectors.iter().any(|(name, _)| name.is_empty())) {
+        schema = schema.vector_with(dims, metric);
+    }
+    for (name, f) in vectors {
+        let what = format!("vectors[{name:?}]");
+        let (dims, metric) = if type_of(&f)? == ValueType::Number {
+            (count(&f, &format!("{what} (its dimensions)"))?, hinny::Metric::Cosine)
+        } else {
+            let o = options(Some(f), &what, &["dimensions", "metric"])?;
+            let dims = o.iter().find(|(k, _)| k == "dimensions").ok_or_else(|| invalid(format!("{what} needs its dimensions")))?;
+            let dims = count(&dims.1, &format!("{what}.dimensions"))?;
+            let metric = match o.iter().find(|(k, _)| k == "metric") {
+                Some((_, m)) => metric_of(m, &format!("{what}.metric"))?,
+                None => hinny::Metric::Cosine,
+            };
+            (dims, metric)
+        };
+        schema = if name.is_empty() {
+            if default.is_some_and(|v| v != (dims, metric)) {
+                return Err(invalid("vector and vectors[\"\"] specify different dimensions or metrics for the default vector"));
+            }
+            schema.vector_with(dims, metric)
+        } else {
+            schema.vector_named_with(&name, dims, metric)
+        };
     }
     Ok(schema)
 }
@@ -740,6 +857,18 @@ impl Database {
         }
         let name = string(&name, "the namespace's name")?;
         let ns = self.db.open_namespace(&name).js()?;
+        Ok(self.adopt(name, ns))
+    }
+
+    /// Opens an existing namespace for reading only: takes no lock, writes throw
+    /// ERR_HINNY_READ_ONLY, and sees the state as of opening until `refresh()` reloads disk changes.
+    #[napi(catch_unwind)]
+    pub fn open_read_only(&self, name: Unknown<'_>) -> Result<Namespace> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(napi::Error::new(Code::Closed, "the database is closed"));
+        }
+        let name = string(&name, "the namespace's name")?;
+        let ns = self.db.open_read_only(&name).js()?;
         Ok(self.adopt(name, ns))
     }
 
@@ -799,10 +928,10 @@ fn attributes(a: &Unknown<'_>) -> Result<Vec<(String, Value)>> {
         .collect()
 }
 
-/// A patch from `{text, attrs, vector, version, sparse, remove}`: the parts of a document to
-/// change.
+/// A patch from `{text, attrs, vector, vectors, version, sparse, remove, clearVector}`: the parts
+/// of a document to change.
 fn patch_of(v: &Unknown<'_>) -> Result<hinny::Patch> {
-    let o = options(Some(*v), "a patch", &["text", "attrs", "vector", "version", "sparse", "remove"])?;
+    let o = options(Some(*v), "a patch", &["text", "attrs", "vector", "vectors", "version", "sparse", "remove", "clearVector"])?;
     let get = |name: &str| o.iter().find(|(k, _)| k == name).map(|(_, v)| v);
     let mut p = hinny::Patch::new();
     if let Some(v) = get("version") {
@@ -826,6 +955,11 @@ fn patch_of(v: &Unknown<'_>) -> Result<hinny::Patch> {
     if let Some(v) = get("vector") {
         p = p.vector(vector(v)?);
     }
+    if let Some(v) = get("vectors") {
+        for (name, v) in named_vectors(v)? {
+            p = p.vector_named(&name, v);
+        }
+    }
     if let Some(v) = get("sparse") {
         for (field, terms) in sparse(v)? {
             p = p.sparse(&field, &terms);
@@ -836,12 +970,17 @@ fn patch_of(v: &Unknown<'_>) -> Result<hinny::Patch> {
             p = p.remove(&name);
         }
     }
+    if let Some(c) = get("clearVector")
+        && boolean(c, "clearVector")?
+    {
+        p = p.clear_vector();
+    }
     Ok(p)
 }
 
-/// A document from `{key, text, attrs, vector, version, sparse}`.
+/// A document from `{key, text, attrs, vector, vectors, version, sparse}`.
 fn document(ns: &hinny::Namespace, v: &Unknown<'_>) -> Result<hinny::Document> {
-    let o = options(Some(*v), "a document", &["key", "text", "attrs", "vector", "version", "sparse"])?;
+    let o = options(Some(*v), "a document", &["key", "text", "attrs", "vector", "vectors", "version", "sparse"])?;
     let get = |name: &str| o.iter().find(|(k, _)| k == name).map(|(_, v)| v);
     let key = u64_of(get("key").ok_or_else(|| invalid("a document needs a key"))?, "a key")?;
     let mut d = hinny::Document::new(key);
@@ -881,6 +1020,11 @@ fn document(ns: &hinny::Namespace, v: &Unknown<'_>) -> Result<hinny::Document> {
     if let Some(v) = get("vector") {
         d = d.vector(vector(v)?);
     }
+    if let Some(v) = get("vectors") {
+        for (name, v) in named_vectors(v)? {
+            d = d.vector_named(&name, v);
+        }
+    }
     Ok(d)
 }
 
@@ -896,9 +1040,13 @@ fn keys(v: &Unknown<'_>) -> Result<Vec<u64>> {
 struct Search {
     text: Option<String>,
     vector: Option<Vec<f32>>,
+    /// Named vector fields' query vectors, and weights among the vector fields searched.
+    vectors: Vec<(String, Vec<f32>)>,
+    vector_weights: Vec<(String, f32)>,
     sparse: SparseTerms,
     filter: Option<HFilter>,
     limit: usize,
+    offset: usize,
     order_by: Option<(String, bool)>,
     all_words: bool,
     typing: usize,
@@ -911,18 +1059,21 @@ struct Search {
     timeout: Option<std::time::Duration>,
 }
 
-const QUERY_OPTIONS: &[&str] = &["text", "vector", "sparse", "filter", "limit", "orderBy", "allWords", "typing", "nprobe", "snippet", "withText", "textWeight", "fusion", "textCandidates", "vectorCandidates", "sparseCandidates", "timeout"];
+const QUERY_OPTIONS: &[&str] = &["text", "vector", "vectors", "vectorWeights", "sparse", "filter", "limit", "offset", "orderBy", "allWords", "typing", "nprobe", "snippet", "withText", "textWeight", "fusion", "textCandidates", "vectorCandidates", "sparseCandidates", "timeout"];
 
 impl Search {
     fn from(v: Option<Unknown<'_>>) -> Result<Search> {
-        let mut s = Search { text: None, vector: None, sparse: Vec::new(), filter: None, limit: 10, order_by: None, all_words: false, typing: 0, nprobe: 0, snippet: 240, with_text: true, text_weight: 0.5, rrf: false, candidates: (0, 0, 0), timeout: None };
+        let mut s = Search { text: None, vector: None, vectors: Vec::new(), vector_weights: Vec::new(), sparse: Vec::new(), filter: None, limit: 10, offset: 0, order_by: None, all_words: false, typing: 0, nprobe: 0, snippet: 240, with_text: true, text_weight: 0.5, rrf: false, candidates: (0, 0, 0), timeout: None };
         for (k, v) in options(v, "the query", QUERY_OPTIONS)? {
             match k.as_str() {
                 "text" => s.text = Some(string(&v, "text")?),
                 "vector" => s.vector = Some(vector(&v)?),
+                "vectors" => s.vectors = named_vectors(&v)?,
+                "vectorWeights" => s.vector_weights = vector_weights(&v)?,
                 "sparse" => s.sparse = sparse(&v)?,
                 "filter" => s.filter = Some(filter_of(&v)?),
                 "limit" => s.limit = count(&v, "limit")?,
+                "offset" => s.offset = count(&v, "offset")?,
                 "orderBy" => {
                     let o = string(&v, "orderBy")?;
                     s.order_by = Some(match o.strip_prefix('-') {
@@ -971,12 +1122,18 @@ impl Search {
             q = q.sparse(field, terms.iter().map(|(t, w)| (t.as_str(), *w)));
         }
         let fusion = if self.rrf { hinny::Fusion::Rrf { k: 60.0 } } else { hinny::Fusion::Convex { text_weight: self.text_weight } };
-        q = q.limit(self.limit).nprobe(self.nprobe).snippet(self.snippet).with_text(self.with_text).fusion(fusion).candidates(self.candidates.0, self.candidates.1).sparse_candidates(self.candidates.2);
+        q = q.limit(self.limit).offset(self.offset).nprobe(self.nprobe).snippet(self.snippet).with_text(self.with_text).fusion(fusion).candidates(self.candidates.0, self.candidates.1).sparse_candidates(self.candidates.2);
         if let Some(t) = self.text {
             q = q.text(t);
         }
         if let Some(v) = self.vector {
             q = q.vector(v);
+        }
+        for (name, v) in self.vectors {
+            q = q.vector_named(&name, v);
+        }
+        for (name, w) in &self.vector_weights {
+            q = q.vector_weight(name, *w);
         }
         if let Some(f) = self.filter {
             q = q.filter(f);
@@ -1019,7 +1176,8 @@ impl Namespace {
         self.name.clone()
     }
 
-    /// The schema: `{text, sparse, ints, floats, strings, tags, vector, metric, storeText}`.
+    /// The schema: `{text, sparse, ints, floats, strings, tags, vector, metric, storeText}`, and
+    /// `vectors` when it has named fields, including "" if the default vector follows one.
     #[napi(getter, catch_unwind)]
     pub fn schema<'e>(&self, env: &'e Env) -> Result<Object<'e>> {
         let ns = self.h.get()?;
@@ -1030,6 +1188,12 @@ impl Namespace {
         for ((n, b), a) in s.text.iter().zip(&s.analysis) {
             if a.sparse {
                 sparse.push(n.clone());
+            } else if let Some(language) = a.language {
+                let mut field = Object::new(env).js()?;
+                field.set("boost", *b as f64).js()?;
+                field.set("language", language.name()).js()?;
+                field.set("stopwords", a.stopwords).js()?;
+                text.set(n, field).js()?;
             } else {
                 text.set(n, *b as f64).js()?;
             }
@@ -1044,6 +1208,16 @@ impl Namespace {
         o.set("vector", s.vector.map(|d| d as f64)).js()?;
         o.set("metric", s.vector.map(|_| s.metric.name())).js()?;
         o.set("storeText", s.store_text).js()?;
+        if s.vectors.iter().any(|f| !f.name.is_empty()) {
+            let mut vectors = Object::new(env).js()?;
+            for f in s.vectors.iter().skip_while(|f| f.name.is_empty()) {
+                let mut field = Object::new(env).js()?;
+                field.set("dimensions", f.dims as f64).js()?;
+                field.set("metric", f.metric.name()).js()?;
+                vectors.set(&f.name, field).js()?;
+            }
+            o.set("vectors", vectors).js()?;
+        }
         Ok(o)
     }
 
@@ -1111,6 +1285,13 @@ impl Namespace {
     pub fn text<'e>(&self, env: &'e Env, key: Unknown<'_>) -> Result<Option<Object<'e>>> {
         let ns = self.h.get()?;
         ns.text(u64_of(&key, "a key")?).map(|t| text_object(env, &t)).transpose()
+    }
+
+    /// A document whole, as stored: `{key, version, attrs, text, vector}`, or null.
+    #[napi(catch_unwind)]
+    pub fn document<'e>(&self, env: &'e Env, key: Unknown<'_>) -> Result<Option<Object<'e>>> {
+        let ns = self.h.get()?;
+        ns.document(u64_of(&key, "a key")?).map(|d| stored_document(env, d)).transpose()
     }
 
     #[napi(js_name = "_versions", catch_unwind)]
@@ -1228,6 +1409,29 @@ impl Namespace {
         Ok(adopt(&self.h.opened, name, fork))
     }
 
+    /// As `fork`, into another `Database` (copied across filesystems if hard links aren't possible).
+    #[napi(catch_unwind)]
+    pub fn fork_into(&self, database: &Database, name: Unknown<'_>) -> Result<Namespace> {
+        if database.closed.load(Ordering::Relaxed) {
+            return Err(napi::Error::new(Code::Closed, "the database is closed"));
+        }
+        let name = string(&name, "the fork's name")?;
+        let fork = self.h.get()?.fork_into(&database.db, &name).js()?;
+        Ok(adopt(&database.namespaces, name, fork))
+    }
+
+    /// Whether this handle was opened read-only (`db.openReadOnly`).
+    #[napi(getter, catch_unwind)]
+    pub fn read_only(&self) -> Result<bool> {
+        Ok(self.h.get()?.read_only())
+    }
+
+    /// For a read-only handle: reloads changes from disk; returns whether anything changed.
+    #[napi(catch_unwind)]
+    pub fn refresh(&self) -> Result<bool> {
+        self.h.get()?.refresh().js()
+    }
+
     #[napi(catch_unwind)]
     pub fn flush(&self) -> Result<()> {
         self.h.get()?.flush().js()
@@ -1282,6 +1486,18 @@ impl Namespace {
         }
         o.set("merging", s.merging).js()?;
         o.set("flushing", s.flushing).js()?;
+        // The same by vector field, in the schema's order ("" for the default vector).
+        let mut fields = env.create_array(s.vector_fields.len() as u32).js()?;
+        for (i, f) in s.vector_fields.iter().enumerate() {
+            let mut fo = Object::new(env).js()?;
+            fo.set("name", f.name.as_str()).js()?;
+            fo.set("dims", f.dims as f64).js()?;
+            fo.set("metric", f.metric.name()).js()?;
+            fo.set("generations", f.generations as f64).js()?;
+            fo.set("clusters", f.clusters as f64).js()?;
+            fields.set(i as u32, fo).js()?;
+        }
+        o.set("vectorFields", fields).js()?;
         Ok(o)
     }
 
@@ -1395,6 +1611,12 @@ impl Snapshot {
     pub fn text<'e>(&self, env: &'e Env, key: Unknown<'_>) -> Result<Option<Object<'e>>> {
         let s = self.snap()?;
         s.text(u64_of(&key, "a key")?).map(|t| text_object(env, &t)).transpose()
+    }
+
+    #[napi(catch_unwind)]
+    pub fn document<'e>(&self, env: &'e Env, key: Unknown<'_>) -> Result<Option<Object<'e>>> {
+        let s = self.snap()?;
+        s.document(u64_of(&key, "a key")?).map(|d| stored_document(env, d)).transpose()
     }
 
     #[napi(js_name = "_versions", catch_unwind)]

@@ -51,6 +51,13 @@ use crate::norms;
 use crate::analysis::Analyzer;
 
 const MAGIC: u32 = 0x5854_5753; // "SWTX"
+/// 10: vectors of more than one field (a namespace's named vectors): the first field's where
+/// they always were, every other field's in a section of its own that an extension directory
+/// (`EXTS`, its offset at header byte 192) names under the tag `VECS`. Every vector section of
+/// a version 10 segment names its metric, as version 9's does. Only a segment that holds
+/// vectors of a field past the first is written as 10, so one of a single field is 8 or 9 to
+/// the byte, and a build from before reads it as it always did and refuses the others by
+/// number.
 /// 9: vectors compared by another metric than cosine (`vector::Metric`), which the vector header
 /// then names; for dot product with what its search keeps per vector and per list (`along`,
 /// `longest`). Only such a segment is written as 9: one whose vectors are cosine's, or that
@@ -65,10 +72,22 @@ const MAGIC: u32 = 0x5854_5753; // "SWTX"
 /// How many conditions' matches a segment keeps (`Segment::matching_kept`): a bit a document
 /// each, so at most 4 bytes a document.
 pub const KEPT_FILTERS: usize = 32;
-/// The newest version this build reads, and the one it writes for vectors of another metric
-/// than cosine; every other segment is written as `COSINE_VERSION`.
-const VERSION: u32 = 9;
+/// The newest version this build reads, and the one it writes for vectors of more than one
+/// field; a single field's of another metric than cosine is `METRIC_VERSION`, and every other
+/// segment is written as `COSINE_VERSION`.
+const VERSION: u32 = 10;
+const METRIC_VERSION: u32 = 9;
 const COSINE_VERSION: u32 = 8;
+/// A version 10 segment's extension directory: these 4 bytes, how many entries (u32), then per
+/// entry its tag (4 bytes), flags (u32: bit 0, a reader that doesn't know the tag must refuse
+/// the segment), and where its bytes are and how many (u64 each). A reader skips an optional
+/// extension it doesn't know.
+const EXTS_MAGIC: &[u8; 4] = b"EXTS";
+const EXT_ENTRY: usize = 24;
+const EXT_REQUIRED: u32 = 1;
+/// The extension of the vector fields past the first: how many (u32), then per field its
+/// number (u32), 4 bytes of zeros, and where its vector section starts (u64).
+const VECS: &[u8; 4] = b"VECS";
 /// The bytes before a version 8 segment's centroids: what earlier versions had (32), the
 /// generation, what it was trained on and measured on (16), and a probe budget per depth.
 const VECTOR_HEADER: usize = 48 + 4 * vector::DEPTHS;
@@ -283,13 +302,16 @@ pub struct Segment {
     attrs: Vec<(String, Kind, usize)>,
     /// Each column's codes and dictionary (version 8 on; none: integers and offsets as before).
     layouts: Vec<Option<crate::attrs::Layout>>,
-    /// The vector section, if any documents have vectors.
-    vectors: Option<VectorSection>,
-    /// Its rotation, made on first use.
-    rotation: std::sync::OnceLock<vector::Rotation>,
-    /// Per vector, what estimates need (`vector::Pre`), made when the segment is first searched.
+    /// Each vector field's section, if any of its documents have vectors of that field: the
+    /// first field's from the header (byte 168), the others' from the `VECS` extension.
+    vectors: Vec<Option<VectorSection>>,
+    /// Each field's rotation, made on first use.
+    rotation: Vec<std::sync::OnceLock<vector::Rotation>>,
+    /// Per vector, what estimates need (`vector::Pre`), made when the segment is first searched
+    /// (before version 8, which had one vector field: the first's).
     pre: std::sync::OnceLock<Vec<vector::Pre>>,
-    /// Its codes in FastScan's order (`vector::Blocked`), made when the segment is first searched.
+    /// Its codes in FastScan's order (`vector::Blocked`), made when the segment is first searched
+    /// (before version 8, as `pre`).
     blocked: std::sync::OnceLock<vector::Blocked>,
     /// Some key has more than one passage, found on first use.
     repeats: std::sync::OnceLock<bool>,
@@ -397,11 +419,122 @@ enum Wanted<'a> {
     Matching(&'a str, bool),
 }
 
+/// A file offset or length as a `usize`, if it is one.
+fn offset(v: u64) -> Option<usize> {
+    usize::try_from(v).ok()
+}
+
+// Every array of a vector section starts 16-byte aligned: the section does, its header is a
+// multiple of 16 long, and the writer pads each array to 16.
+const _: () = assert!(VECTOR_HEADER.is_multiple_of(16) && METRIC_HEADER.is_multiple_of(16) && std::mem::align_of::<vector::Pre>() <= 16);
+
+/// A vector section that starts at `vat` of a segment of `version` holding `docs` passages:
+/// where each of its arrays is. Every array is checked to start 16-byte aligned (enough for
+/// any type `Segment::slice` reads it as) and to end at or before `body_end` (the checksums,
+/// in a segment with them; the end of the file before), so that reading it never leaves the
+/// map.
+fn vector_section(map: &[u8], vat: usize, version: u32, docs: usize, body_end: usize, path: &Path) -> std::io::Result<VectorSection> {
+    use std::io::{Error, ErrorKind};
+    let damaged = |what: &str| Error::new(ErrorKind::InvalidData, format!("segment {} is damaged: a vector section {what}", path.display()));
+    debug_assert!(body_end <= map.len());
+    let body = &map[..body_end];
+    if vat < HEADER || !vat.is_multiple_of(16) {
+        return Err(damaged("is not aligned"));
+    }
+    let summed = version >= 8;
+    // Version 8's header is 80 bytes longer: the generation, what it was trained on,
+    // how many vectors its probe budgets were measured on, and the budgets.
+    // Version 9's is longer again, by the metric; without one the vectors are cosine's. (So is
+    // every section of version 10.)
+    let with_metric = version >= 9;
+    let head = if with_metric { VECTOR_HEADER + METRIC_HEADER } else if summed { VECTOR_HEADER } else { 32 };
+    if vat.checked_add(head).is_none_or(|end| end > body_end) {
+        return Err(damaged("is cut short"));
+    }
+    let (dims, padded, clusters, count) = (u32_at(body, vat) as usize, u32_at(body, vat + 4) as usize, u32_at(body, vat + 8) as usize, u32_at(body, vat + 12) as usize);
+    let seed = u64_at(body, vat + 16);
+    let nprobe = u32_at(body, vat + 24) as usize;
+    let half = u32_at(body, vat + 28) == 1;
+    if dims == 0 || dims.checked_next_power_of_two().map(|d| d.max(64)) != Some(padded) || clusters == 0 || count == 0 || count > docs || u32_at(body, vat + 28) > 1 {
+        return Err(damaged("has dimensions it can't have"));
+    }
+    let mut budgets = vector::Budgets::default();
+    let mut metric = vector::Metric::Cosine;
+    let (mut generation, mut trained_on) = (0, 0);
+    if summed {
+        (generation, trained_on) = (u64_at(body, vat + 32), u32_at(body, vat + 40));
+        budgets.measured_on = u32_at(body, vat + 44);
+        for (i, b) in budgets.by_depth.iter_mut().enumerate() {
+            *b = u32_at(body, vat + 48 + i * 4);
+        }
+        if with_metric {
+            metric = vector::Metric::from_code(u32_at(body, vat + VECTOR_HEADER)).ok_or_else(|| Error::new(ErrorKind::InvalidData, format!("segment {} is damaged: its vectors are of a metric this hinny doesn't know", path.display())))?;
+        }
+    }
+    let mut at = vat + head;
+    // An array of `bytes` (none: more than a file can hold): where it starts, once it is known
+    // to be aligned and to end inside the body.
+    let mut take = |bytes: Option<usize>| -> std::io::Result<usize> {
+        let bytes = bytes.ok_or_else(|| damaged("is larger than a file can be"))?;
+        let start = at;
+        if !start.is_multiple_of(16) {
+            return Err(damaged("is not aligned"));
+        }
+        let end = start.checked_add(bytes).filter(|&end| end <= body_end).ok_or_else(|| damaged("is cut short"))?;
+        at = end.checked_next_multiple_of(16).filter(|&aligned| aligned <= body_end).ok_or_else(|| damaged("is cut short"))?;
+        Ok(start)
+    };
+    let mul = |a: usize, b: usize| a.checked_mul(b);
+    let lists = clusters.checked_add(1);
+    let centroids = take(mul(clusters, padded).and_then(|n| mul(n, 4)))?;
+    let radius = take(mul(clusters, 4))?;
+    let offsets = take(lists.and_then(|n| mul(n, 4)))?;
+    let docs_at = take(mul(count, 4))?;
+    let (mut codes, mut norms_at, mut ips, mut starts, mut blocks, mut block_count, mut pre) = (0, 0, 0, 0, 0, 0, 0);
+    if summed {
+        starts = take(lists.and_then(|n| mul(n, 4)))?;
+        // How many blocks there are is the last of their starts (inside the body: `take`).
+        block_count = u32_at(body, starts + clusters * 4) as usize;
+        blocks = take(mul(padded, 4).and_then(|block| mul(block_count, block)))?;
+        pre = take(mul(count, std::mem::size_of::<vector::Pre>()))?;
+    } else {
+        // `padded` is a multiple of 64: the codes are whole u64s.
+        codes = take(mul(count, padded / 64).and_then(|n| mul(n, 8)))?;
+        norms_at = take(mul(count, 4))?;
+        ips = take(mul(count, 4))?;
+    }
+    let (along, longest) = if metric == vector::Metric::Dot { (take(mul(count, 4))?, take(mul(clusters, 4))?) } else { (0, 0) };
+    let rows = take(mul(docs, 4))?;
+    let full = take(mul(count, dims).and_then(|n| mul(n, if half { 2 } else { 4 })))?;
+    if u32_at(body, offsets) != 0 || u32_at(body, offsets + clusters * 4) as usize != count || (summed && u32_at(body, starts) != 0) {
+        return Err(damaged("has invalid list boundaries"));
+    }
+    for c in 0..clusters {
+        let first = u32_at(body, offsets + c * 4);
+        let last = u32_at(body, offsets + (c + 1) * 4);
+        if last < first || (summed && u32_at(body, starts + (c + 1) * 4).checked_sub(u32_at(body, starts + c * 4)) != Some((last - first).div_ceil(32))) {
+            return Err(damaged("has invalid list boundaries"));
+        }
+    }
+    for j in 0..count {
+        let doc = u32_at(body, docs_at + j * 4) as usize;
+        if doc >= docs { return Err(damaged("has an invalid document number")); }
+        let row = u32_at(body, rows + doc * 4) as usize;
+        if row >= count || (summed && row != j) { return Err(damaged("has an invalid vector row")); }
+    }
+    for d in 0..docs {
+        let row = u32_at(body, rows + d * 4);
+        if row != u32::MAX && row as usize >= count { return Err(damaged("has an invalid vector row")); }
+    }
+    Ok(VectorSection { dims, padded, clusters, count, seed, nprobe, centroids, radius, offsets, docs: docs_at, codes, norms: norms_at, ips, starts, blocks, block_count, pre, by_code: summed, generation, trained_on, budgets, metric, along, longest, rows, full, half })
+}
+
 impl Segment {
     pub fn open(path: &Path) -> std::io::Result<Segment> {
         let file = File::open(path)?;
-        let map = unsafe { Mmap::map(&file)? };
         let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "not a text segment");
+        if file.metadata()?.len() < HEADER as u64 { return Err(bad()); }
+        let map = unsafe { Mmap::map(&file)? };
         // Version 4 is version 5 without vectors (its vector slot in the header is always 0).
         if map.len() < HEADER || u32_at(&map, 0) != MAGIC || u32_at(&map, 4) < 4 {
             return Err(bad());
@@ -410,146 +543,163 @@ impl Segment {
             return Err(crate::index::too_new(&format!("segment {}", path.display()), u32_at(&map, 4), VERSION));
         }
         let damaged = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("segment {} is damaged: {what}", path.display()));
-        let summed = u32_at(&map, 4) >= 8;
+        let version = u32_at(&map, 4);
+        let summed = version >= 8;
         if summed && crc32fast::hash(&map[..HEADER - 4]) != u32_at(&map, HEADER - 4) {
             return Err(damaged("its header doesn't match its checksum"));
         }
+        // The checksums: where they start (after everything they cover), how many, and their own.
+        // Everything the header points to is before them, in what they cover: the body.
+        let mut sums = None;
+        let mut body_end = map.len();
+        if summed {
+            let short = || damaged("its checksums are cut short");
+            let at = offset(u64_at(&map, 184)).ok_or_else(short)?;
+            if !at.is_multiple_of(8) || at < HEADER || at.checked_add(16).is_none_or(|end| end > map.len()) || u32_at(&map, at) != SUMS_MAGIC {
+                return Err(short());
+            }
+            let count = u32_at(&map, at + 8) as usize;
+            let end = count.checked_mul(4).and_then(|n| n.checked_add(at + 12)).filter(|end| end.checked_add(4).is_some_and(|e| e <= map.len())).ok_or_else(short)?;
+            if u32_at(&map, at + 4) as usize != SUM_CHUNK || count != (at - HEADER).div_ceil(SUM_CHUNK) {
+                return Err(short());
+            }
+            if crc32fast::hash(&map[at..end]) != u32_at(&map, end) {
+                return Err(damaged("its checksums don't match their own"));
+            }
+            sums = Some((at, count));
+            body_end = at;
+        }
+        // Whether `len` bytes at `at` are in the body.
+        let within = |at: usize, len: usize| at >= HEADER && at.checked_add(len).is_some_and(|end| end <= body_end);
         let docs = u32_at(&map, 8);
         let fields = u32_at(&map, 12) as usize;
-        let at = |i: usize| u64_at(&map, 96 + i * 8) as usize;
+        let mut slots = [0usize; 8];
+        for (i, slot) in slots.iter_mut().enumerate() {
+            *slot = offset(u64_at(&map, 96 + i * 8)).ok_or_else(bad)?;
+        }
         let s = Segment {
             docs,
             fields,
             terms: u32_at(&map, 16) as usize,
             dict_blocks: u32_at(&map, 20) as usize,
             total_tokens: std::array::from_fn(|f| u64_at(&map, 24 + f * 8)),
-            dict_index: at(0),
-            norms: at(2),
-            lengths: at(3),
-            keys: at(4),
-            versions: at(5),
-            passages: at(6),
-            key_order: at(7),
+            dict_index: slots[0],
+            norms: slots[2],
+            lengths: slots[3],
+            keys: slots[4],
+            versions: slots[5],
+            passages: slots[6],
+            key_order: slots[7],
             attrs: Vec::new(),
             layouts: Vec::new(),
-            vectors: None,
-            rotation: std::sync::OnceLock::new(),
+            vectors: Vec::new(),
+            rotation: Vec::new(),
             pre: std::sync::OnceLock::new(),
             blocked: std::sync::OnceLock::new(),
             repeats: std::sync::OnceLock::new(),
             kept: std::sync::Mutex::new(Vec::new()),
-            wide: u32_at(&map, 4) >= 6,
+            wide: version >= 6,
             blobs: Vec::new(),
             refs: 0,
-            sums: None,
+            sums,
             map,
         };
-        if fields > MAX_FIELDS || s.norms + fields * docs as usize > s.map.len() || s.dict_index + s.dict_blocks * 8 > s.map.len() || s.key_order + docs as usize * 4 > s.map.len() {
+        let docs_n = docs as usize;
+        let sized = |at: usize, n: usize, each: usize| n.checked_mul(each).is_some_and(|len| within(at, len));
+        if fields > MAX_FIELDS || !within(slots[1], 0) || !fields.checked_mul(docs_n).is_some_and(|n| sized(s.lengths, n, 2)) || !sized(s.keys, docs_n, 8) || !sized(s.versions, docs_n, 8) || !sized(s.passages, docs_n, 4) || !sized(s.norms, fields, docs_n) || !sized(s.dict_index, s.dict_blocks, 8) || !sized(s.key_order, docs_n, 4) {
             return Err(bad());
         }
         let mut s = s;
-        let mut at = u64_at(&s.map, 160) as usize;
+        // The attribute columns: how many, then per column its name, kind and bytes.
+        let mut at = offset(u64_at(&s.map, 160)).filter(|&at| within(at, 4)).ok_or_else(bad)?;
         let count = u32_at(&s.map, at) as usize;
         at += 4;
         for _ in 0..count {
+            if !within(at, 2) {
+                return Err(bad());
+            }
             let len = u16::from_le_bytes([s.map[at], s.map[at + 1]]) as usize;
+            if !within(at + 2, len + 9) {
+                return Err(bad());
+            }
             let name = String::from_utf8_lossy(&s.map[at + 2..at + 2 + len]).into_owned();
             at += 2 + len;
             let kind = Kind::from_u8(s.map[at]).ok_or_else(bad)?;
-            let bytes = u64_at(&s.map, at + 1) as usize;
+            let bytes = offset(u64_at(&s.map, at + 1)).ok_or_else(bad)?;
             at += 9;
+            if !within(at, bytes) {
+                return Err(bad());
+            }
             s.attrs.push((name, kind, at));
-            let layout = if summed { Some(crate::attrs::Layout::parse(kind, &s.map, at, bytes, docs as usize).ok_or_else(bad)?) } else { None };
+            let layout = if summed { Some(crate::attrs::Layout::parse(kind, &s.map[..body_end], at, bytes, docs_n).ok_or_else(bad)?) } else { None };
             s.layouts.push(layout);
             at += bytes;
         }
-        let vat = u64_at(&s.map, 168) as usize;
+        let vat = offset(u64_at(&s.map, 168)).ok_or_else(bad)?;
         if vat != 0 {
-            let (dims, padded, clusters, count) = (u32_at(&s.map, vat) as usize, u32_at(&s.map, vat + 4) as usize, u32_at(&s.map, vat + 8) as usize, u32_at(&s.map, vat + 12) as usize);
-            let seed = u64_at(&s.map, vat + 16);
-            let nprobe = u32_at(&s.map, vat + 24) as usize;
-            let half = u32_at(&s.map, vat + 28) == 1;
-            // Version 8's header is 80 bytes longer: the generation, what it was trained on,
-            // how many vectors its probe budgets were measured on, and the budgets.
-            let (generation, trained_on) = if summed { (u64_at(&s.map, vat + 32), u32_at(&s.map, vat + 40)) } else { (0, 0) };
-            let mut budgets = vector::Budgets::default();
-            // Version 9's is longer again, by the metric; without one the vectors are cosine's.
-            let with_metric = u32_at(&s.map, 4) >= 9;
-            let mut metric = vector::Metric::Cosine;
-            if summed {
-                if vat + VECTOR_HEADER + if with_metric { METRIC_HEADER } else { 0 } > s.map.len() {
-                    return Err(bad());
+            s.vectors.push(Some(vector_section(&s.map, vat, version, docs_n, body_end, path)?));
+        }
+        // Version 10: the extension directory, and in it the other fields' vector sections, all
+        // in the body (what the checksums cover).
+        let ext = if version >= 10 { offset(u64_at(&s.map, 192)).ok_or_else(|| damaged("its extension directory is not one"))? } else { 0 };
+        if ext != 0 {
+            if !ext.is_multiple_of(8) || ext < HEADER || !within(ext, 8) || &s.map[ext..ext + 4] != EXTS_MAGIC {
+                return Err(damaged("its extension directory is not one"));
+            }
+            let entries = u32_at(&s.map, ext + 4) as usize;
+            if !entries.checked_mul(EXT_ENTRY).is_some_and(|len| within(ext + 8, len)) {
+                return Err(damaged("its extension directory is cut short"));
+            }
+            for e in 0..entries {
+                let at = ext + 8 + e * EXT_ENTRY;
+                let tag: [u8; 4] = s.map[at..at + 4].try_into().unwrap();
+                let flags = u32_at(&s.map, at + 4);
+                let place = offset(u64_at(&s.map, at + 8)).zip(offset(u64_at(&s.map, at + 16))).filter(|&(offset, len)| offset >= HEADER && within(offset, len));
+                let Some((offset, len)) = place else {
+                    return Err(damaged(&format!("its extension {:?} is cut short", String::from_utf8_lossy(&tag))));
+                };
+                if &tag != VECS {
+                    // An extension of a newer hinny: one that changes what the segment means is
+                    // refused, one that only adds to it is left alone.
+                    if flags & EXT_REQUIRED != 0 {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("segment {} needs the extension {:?}, which this hinny doesn't know", path.display(), String::from_utf8_lossy(&tag))));
+                    }
+                    continue;
                 }
-                budgets.measured_on = u32_at(&s.map, vat + 44);
-                for (i, b) in budgets.by_depth.iter_mut().enumerate() {
-                    *b = u32_at(&s.map, vat + 48 + i * 4);
+                let fields = if len >= 4 { u32_at(&s.map, offset) as usize } else { usize::MAX };
+                if !offset.is_multiple_of(8) || !fields.checked_mul(16).and_then(|n| n.checked_add(4)).is_some_and(|n| n <= len) {
+                    return Err(damaged("its vector fields are cut short"));
                 }
-                if with_metric {
-                    metric = vector::Metric::from_code(u32_at(&s.map, vat + VECTOR_HEADER)).ok_or_else(|| damaged("its vectors are of a metric this hinny doesn't know"))?;
+                for i in 0..fields {
+                    let field = u32_at(&s.map, offset + 4 + i * 16) as usize;
+                    let section = self::offset(u64_at(&s.map, offset + 12 + i * 16)).unwrap_or(0);
+                    if field == 0 || field >= crate::index::MAX_VECTOR_FIELDS || section == 0 || s.vectors.get(field).is_some_and(Option::is_some) {
+                        return Err(damaged("its vector fields are not as they should be"));
+                    }
+                    if s.vectors.len() <= field {
+                        s.vectors.resize(field + 1, None);
+                    }
+                    s.vectors[field] = Some(vector_section(&s.map, section, version, docs_n, body_end, path)?);
                 }
             }
-            let mut at = vat + if with_metric { VECTOR_HEADER + METRIC_HEADER } else if summed { VECTOR_HEADER } else { 32 };
-            let mut take = |bytes: usize| {
-                let start = at;
-                at = (at + bytes).next_multiple_of(16);
-                start
-            };
-            let centroids = take(clusters * padded * 4);
-            let radius = take(clusters * 4);
-            let offsets = take((clusters + 1) * 4);
-            let docs_at = take(count * 4);
-            let (mut codes, mut norms_at, mut ips, mut starts, mut blocks, mut block_count, mut pre) = (0, 0, 0, 0, 0, 0, 0);
-            if summed {
-                starts = take((clusters + 1) * 4);
-                // How many blocks there are is the last of their starts.
-                if starts + (clusters + 1) * 4 > s.map.len() {
-                    return Err(bad());
-                }
-                block_count = u32_at(&s.map, starts + clusters * 4) as usize;
-                blocks = take(block_count.checked_mul(padded * 4).ok_or_else(bad)?);
-                pre = take(count * std::mem::size_of::<vector::Pre>());
-            } else {
-                codes = take(count * padded / 8);
-                norms_at = take(count * 4);
-                ips = take(count * 4);
-            }
-            let (along, longest) = if metric == vector::Metric::Dot { (take(count * 4), take(clusters * 4)) } else { (0, 0) };
-            let rows = take(docs as usize * 4);
-            let full = take(count * dims * if half { 2 } else { 4 });
-            if at > s.map.len() + 16 {
+        }
+        s.rotation = (0..s.vectors.len()).map(|_| std::sync::OnceLock::new()).collect();
+        let sat = if s.wide { offset(u64_at(&s.map, 176)).ok_or_else(bad)? } else { 0 };
+        if sat != 0 {
+            if !sat.is_multiple_of(8) || !within(sat, 8) {
                 return Err(bad());
             }
-            s.vectors = Some(VectorSection { dims, padded, clusters, count, seed, nprobe, centroids, radius, offsets, docs: docs_at, codes, norms: norms_at, ips, starts, blocks, block_count, pre, by_code: summed, generation, trained_on, budgets, metric, along, longest, rows, full, half });
-        }
-        let sat = if s.wide { u64_at(&s.map, 176) as usize } else { 0 };
-        if sat != 0 {
             let n = u32_at(&s.map, sat) as usize;
+            let refs = n.checked_mul(8).and_then(|ids| ids.checked_add(sat + 8)).ok_or_else(bad)?;
+            if !docs_n.checked_mul(16).is_some_and(|len| within(refs, len)) {
+                return Err(bad());
+            }
             let dir = path.parent().unwrap_or(Path::new("."));
             for i in 0..n {
                 let id = u64_at(&s.map, sat + 8 + i * 8);
                 s.blobs.push((id, std::sync::Arc::new(Blob::open(&blob::path(dir, id))?)));
             }
-            s.refs = sat + 8 + n * 8;
-            if s.refs + s.docs as usize * 16 > s.map.len() {
-                return Err(bad());
-            }
-        }
-        if summed {
-            // The checksums: where they start (after everything they cover), how many, and their own.
-            let at = u64_at(&s.map, 184) as usize;
-            let short = || damaged("its checksums are cut short");
-            if at < HEADER || at.checked_add(16).is_none_or(|end| end > s.map.len()) || u32_at(&s.map, at) != SUMS_MAGIC {
-                return Err(short());
-            }
-            let count = u32_at(&s.map, at + 8) as usize;
-            let end = at + 12 + count * 4;
-            if u32_at(&s.map, at + 4) as usize != SUM_CHUNK || count != (at - HEADER).div_ceil(SUM_CHUNK) || end + 4 > s.map.len() {
-                return Err(short());
-            }
-            if crc32fast::hash(&s.map[at..end]) != u32_at(&s.map, end) {
-                return Err(damaged("its checksums don't match their own"));
-            }
-            s.sums = Some((at, count));
+            s.refs = refs;
         }
         // Queries jump around the posting lists.
         unsafe { madvise_random(s.map.as_ptr(), s.map.len()) };
@@ -580,55 +730,68 @@ impl Segment {
     }
 
     fn slice<T>(&self, at: usize, len: usize) -> &[T] {
-        // Arrays in the vector section are 16-byte aligned in the file, and the map is page aligned.
-        debug_assert!(at % std::mem::align_of::<T>() == 0);
+        // Arrays in the vector section are 16-byte aligned in the file, and the map is page
+        // aligned; `vector_section` refused a segment where one isn't, or where one doesn't end
+        // inside the map.
+        debug_assert!(at.is_multiple_of(std::mem::align_of::<T>()));
+        debug_assert!(len.checked_mul(std::mem::size_of::<T>()).and_then(|n| n.checked_add(at)).is_some_and(|end| end <= self.map.len()));
         unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(at) as *const T, len) }
     }
 
-    /// The vector dimensions, if this segment has vectors.
-    pub fn vector_dims(&self) -> Option<usize> {
-        self.vectors.map(|v| v.dims)
+    /// A vector field's section, if this segment has vectors of it.
+    fn section(&self, field: usize) -> Option<VectorSection> {
+        self.vectors.get(field).copied().flatten()
     }
 
-    /// This segment's vector index, for searching.
-    /// How many vectors this segment holds.
-    pub fn vector_count(&self) -> usize {
-        self.vectors.map_or(0, |v| v.count)
+    /// How many vector fields this segment has room for: one past the last it holds vectors of
+    /// (0: none).
+    pub fn vector_fields(&self) -> usize {
+        self.vectors.len()
     }
 
-    /// How this segment's vectors are compared, if it has vectors (cosine for every segment
-    /// from before there were other metrics).
-    pub fn vector_metric(&self) -> Option<vector::Metric> {
-        self.vectors.map(|v| v.metric)
+    /// A vector field's dimensions, if this segment has vectors of it.
+    pub fn vector_dims(&self, field: usize) -> Option<usize> {
+        self.section(field).map(|v| v.dims)
     }
 
-    /// Its rotation alone, without the scan caches `vector_view` builds (for a query that may
-    /// compare exactly instead).
-    pub fn rotation(&self) -> Option<&vector::Rotation> {
-        let v = self.vectors?;
-        Some(self.rotation.get_or_init(|| vector::Rotation::new(v.dims, v.seed)))
+    /// How many vectors of a field this segment holds.
+    pub fn vector_count(&self, field: usize) -> usize {
+        self.section(field).map_or(0, |v| v.count)
     }
 
-    /// What a search's plan needs to know of this segment's vector index, without opening it:
+    /// How a field's vectors are compared here, if it has vectors of it (cosine for every
+    /// segment from before there were other metrics).
+    pub fn vector_metric(&self, field: usize) -> Option<vector::Metric> {
+        self.section(field).map(|v| v.metric)
+    }
+
+    /// A field's rotation alone, without the scan caches `vector_view` builds (for a query that
+    /// may compare exactly instead).
+    pub fn rotation(&self, field: usize) -> Option<&vector::Rotation> {
+        let v = self.section(field)?;
+        Some(self.rotation[field].get_or_init(|| vector::Rotation::new(v.dims, v.seed)))
+    }
+
+    /// What a search's plan needs to know of a field's vector index here, without opening it:
     /// its measured probe budgets (none measured: `by_depth[0]` is 0), the budget for the ten
     /// nearest, its clusters and its vectors.
-    pub fn vector_budgets(&self) -> Option<(vector::Budgets, usize, usize, usize)> {
-        self.vectors.map(|v| (v.budgets, v.nprobe, v.clusters, v.count))
+    pub fn vector_budgets(&self, field: usize) -> Option<(vector::Budgets, usize, usize, usize)> {
+        self.section(field).map(|v| (v.budgets, v.nprobe, v.clusters, v.count))
     }
 
-    /// The generation this segment's lists are of, with its centroids, for building another
+    /// The generation a field's lists here are of, with its centroids, for building another
     /// segment into it or searching it together with others of it. None for a segment of one
     /// cluster and for segments from before version 8 (clusters of their own).
-    pub fn vector_generation(&self) -> Option<vector::Generation<'_>> {
-        let v = self.vectors.filter(|v| v.generation != 0 && v.clusters > 1)?;
+    pub fn vector_generation(&self, field: usize) -> Option<vector::Generation<'_>> {
+        let v = self.section(field).filter(|v| v.generation != 0 && v.clusters > 1)?;
         Some(vector::Generation { id: v.generation, trained_on: v.trained_on, nprobe: v.nprobe as u32, budgets: v.budgets, centroids: self.slice(v.centroids, v.clusters * v.padded) })
     }
 
-    /// A document's vector as this segment's lists hold it: its list, its code (into `code`),
-    /// its factors, and for dot product how many times its centroid it holds (0 otherwise).
-    /// For a merge into the same generation, which copies them.
-    pub fn vector_coded(&self, doc: u32, code: &mut [u64]) -> Option<(u32, vector::Pre, f32)> {
-        let v = self.vectors.filter(|v| v.by_code)?;
+    /// A document's vector of a field as this segment's lists hold it: its list, its code (into
+    /// `code`), its factors, and for dot product how many times its centroid it holds (0
+    /// otherwise). For a merge into the same generation, which copies them.
+    pub fn vector_coded(&self, field: usize, doc: u32, code: &mut [u64]) -> Option<(u32, vector::Pre, f32)> {
+        let v = self.section(field).filter(|v| v.by_code)?;
         let j = *self.slice::<u32>(v.rows, self.docs as usize).get(doc as usize)? as usize;
         if j == u32::MAX as usize {
             return None;
@@ -650,18 +813,20 @@ impl Segment {
         self.blocked.get().map_or(0, |b| b.bytes.len() + b.starts.len() * 4) + self.pre.get().map_or(0, |p| p.len() * std::mem::size_of::<vector::Pre>())
     }
 
-    pub fn vector_view(&self) -> Option<vector::View<'_>> {
-        let v = self.vectors?;
-        // As stored (version 8 on), or laid out in memory the first time (before).
+    /// A field's vector index here, for searching.
+    pub fn vector_view(&self, field: usize) -> Option<vector::View<'_>> {
+        let v = self.section(field)?;
+        // As stored (version 8 on), or laid out in memory the first time (before, when there
+        // was only the first field).
         let (pre, blocks, starts): (&[vector::Pre], &[u8], &[u32]) = if v.by_code {
             (self.slice(v.pre, v.count), self.slice(v.blocks, v.block_count * v.padded * 4), self.slice(v.starts, v.clusters + 1))
         } else {
-            let blocked = self.blocked.get_or_init(|| vector::Blocked::new(self.slice(v.codes, v.count * v.padded / 64), self.slice(v.offsets, v.clusters + 1), v.padded / 64));
-            let pre = self.pre.get_or_init(|| vector::Pre::all(self.slice(v.norms, v.count), self.slice(v.ips, v.count), self.slice(v.codes, v.count * v.padded / 64), v.padded / 64));
+            let blocked = self.blocked.get_or_init(|| vector::Blocked::new(self.slice(v.codes, v.count * (v.padded / 64)), self.slice(v.offsets, v.clusters + 1), v.padded / 64));
+            let pre = self.pre.get_or_init(|| vector::Pre::all(self.slice(v.norms, v.count), self.slice(v.ips, v.count), self.slice(v.codes, v.count * (v.padded / 64)), v.padded / 64));
             (&pre[..], &blocked.bytes[..], &blocked.starts[..])
         };
         Some(vector::View {
-            rotation: self.rotation.get_or_init(|| vector::Rotation::new(v.dims, v.seed)),
+            rotation: self.rotation[field].get_or_init(|| vector::Rotation::new(v.dims, v.seed)),
             centroids: self.slice(v.centroids, v.clusters * v.padded),
             radius: self.slice(v.radius, v.clusters),
             offsets: self.slice(v.offsets, v.clusters + 1),
@@ -685,25 +850,27 @@ impl Segment {
         if v.half { vector::Rows::F16(self.slice(v.full, v.count * v.dims)) } else { vector::Rows::F32(self.slice(v.full, v.count * v.dims)) }
     }
 
-    /// The cluster a document's vector is in (for explaining misses: a scan of every vector).
-    pub fn vector_cluster(&self, doc: u32) -> Option<u32> {
-        let v = self.vectors?;
+    /// The cluster a document's vector of a field is in (for explaining misses: a scan of every
+    /// vector).
+    pub fn vector_cluster(&self, field: usize, doc: u32) -> Option<u32> {
+        let v = self.section(field)?;
         let j = self.slice::<u32>(v.docs, v.count).iter().position(|&d| d == doc)?;
         let offsets = self.slice::<u32>(v.offsets, v.clusters + 1);
         Some((offsets.partition_point(|&o| o as usize <= j) - 1) as u32)
     }
 
-    /// A document's vector at the precision it is kept (as its metric stored it: normalized
-    /// for cosine).
-    pub fn vector(&self, doc: u32) -> Option<Vec<f32>> {
-        let v = self.vectors?;
+    /// A document's vector of a field at the precision it is kept (as its metric stored it:
+    /// normalized for cosine).
+    pub fn vector(&self, field: usize, doc: u32) -> Option<Vec<f32>> {
+        let v = self.section(field)?;
         let row = *self.slice::<u32>(v.rows, self.docs as usize).get(doc as usize)?;
         (row != u32::MAX).then(|| self.rows_of(v).row(row as usize, v.dims))
     }
 
-    /// A document's vector where the segment keeps it (f16 rows, or f32 before version 7).
-    pub fn vector_ref(&self, doc: u32) -> Option<vector::VectorRef<'_>> {
-        let v = self.vectors?;
+    /// A document's vector of a field where the segment keeps it (f16 rows, or f32 before
+    /// version 7).
+    pub fn vector_ref(&self, field: usize, doc: u32) -> Option<vector::VectorRef<'_>> {
+        let v = self.section(field)?;
         let row = *self.slice::<u32>(v.rows, self.docs as usize).get(doc as usize)? as usize;
         (row != u32::MAX as usize).then(|| match self.rows_of(v) {
             vector::Rows::F32(f) => vector::VectorRef::F32(&f[row * v.dims..(row + 1) * v.dims]),
@@ -712,17 +879,17 @@ impl Segment {
         })
     }
 
-    /// Whether a document has a vector.
-    pub fn has_vector(&self, doc: u32) -> bool {
-        self.vectors.is_some_and(|v| self.slice::<u32>(v.rows, self.docs as usize).get(doc as usize).is_some_and(|&r| r != u32::MAX))
+    /// Whether a document has a vector of a field.
+    pub fn has_vector(&self, field: usize, doc: u32) -> bool {
+        self.section(field).is_some_and(|v| self.slice::<u32>(v.rows, self.docs as usize).get(doc as usize).is_some_and(|&r| r != u32::MAX))
     }
 
-    /// What the segment's metric orders by (`vector::Metric`: the squared distance from `q`,
-    /// or for dot product the product, negated) for every vector `keep` keeps: `each(document,
+    /// What a field's metric orders by (`vector::Metric`: the squared distance from `q`, or for
+    /// dot product the product, negated) for every vector of it `keep` keeps: `each(document,
     /// key)`, in the order the rows are stored, so that scoring everything reads the file front
     /// to back (by cluster since version 8, by document before).
-    pub fn vector_keys(&self, q: &[f32], mut keep: impl FnMut(u32) -> bool, mut each: impl FnMut(u32, f32)) {
-        let Some(v) = self.vectors else { return };
+    pub fn vector_keys(&self, field: usize, q: &[f32], mut keep: impl FnMut(u32) -> bool, mut each: impl FnMut(u32, f32)) {
+        let Some(v) = self.section(field) else { return };
         let rows = self.rows_of(v);
         // (The metric is asked once, not for every row: with the question in the loop, scoring
         // a million rows by distance took 1% longer than before there was another metric.)
@@ -747,9 +914,9 @@ impl Segment {
         }
     }
 
-    /// What the segment's metric orders a document's vector by against `q`, if it has one.
-    pub fn vector_key(&self, doc: u32, q: &[f32]) -> Option<f32> {
-        let v = self.vectors?;
+    /// What a field's metric orders a document's vector of it by against `q`, if it has one.
+    pub fn vector_key(&self, field: usize, doc: u32, q: &[f32]) -> Option<f32> {
+        let v = self.section(field)?;
         let row = *self.slice::<u32>(v.rows, self.docs as usize).get(doc as usize)?;
         (row != u32::MAX).then(|| self.rows_of(v).key(v.metric, q, row as usize, v.dims))
     }
@@ -1062,6 +1229,9 @@ impl Segment {
     }
 
     pub fn length(&self, doc: u32, field: usize) -> u16 {
+        if field >= self.fields {
+            return 0;
+        }
         let at = self.lengths + (field * self.docs as usize + doc as usize) * 2;
         u16::from_le_bytes([self.map[at], self.map[at + 1]])
     }
@@ -1364,9 +1534,11 @@ pub struct MemIndex {
     pub passages: Vec<u32>,
     /// Attribute columns, one value (or none) per passage.
     pub attrs: Vec<(String, Column)>,
-    /// Vectors as their metric stores them (normalized for cosine), per passage (the first
-    /// passage of a document carries its vector).
-    pub vectors: Vec<Option<std::sync::Arc<[u16]>>>,
+    /// Vectors as their field's metric stores them (normalized for cosine), per vector field,
+    /// then per passage (the first passage of a document carries its vectors). A field's list
+    /// is made when its first vector comes, and may be shorter than the passages: those after
+    /// its end have none (`vector`).
+    pub vectors: Vec<Vec<Option<std::sync::Arc<[u16]>>>>,
     /// Stored text, per passage (one per field), when the index stores text.
     pub texts: Vec<Option<std::sync::Arc<[String]>>>,
     /// How each field's text becomes terms.
@@ -1400,7 +1572,17 @@ impl MemIndex {
         m.keys = [&self.keys[..], &other.keys[..]].concat();
         m.versions = [&self.versions[..], &other.versions[..]].concat();
         m.passages = [&self.passages[..], &other.passages[..]].concat();
-        m.vectors = self.vectors.iter().chain(&other.vectors).cloned().collect();
+        m.vectors = (0..self.vectors.len().max(other.vectors.len()))
+            .map(|f| match (self.vectors.get(f).filter(|v| !v.is_empty()), other.vectors.get(f).filter(|v| !v.is_empty())) {
+                (None, None) => Vec::new(),
+                (mine, theirs) => {
+                    let mut v = mine.cloned().unwrap_or_default();
+                    v.resize(self.len(), None);
+                    v.extend(theirs.into_iter().flatten().cloned());
+                    v
+                }
+            })
+            .collect();
         m.texts = self.texts.iter().chain(&other.texts).cloned().collect();
         let names: Vec<(String, Kind)> = self.attrs.iter().chain(&other.attrs).map(|(n, c)| (n.clone(), c.kind())).fold(Vec::new(), |mut v, x| {
             if !v.iter().any(|(n, _)| *n == x.0) {
@@ -1448,15 +1630,25 @@ impl MemIndex {
     /// Like `add`, with attributes. An attribute first seen here gets a column (none for the
     /// passages before); one of another kind than its column's is left out.
     pub fn add_with(&mut self, key: u64, version: u64, passage: u32, texts: &[&str], attrs: &[(String, Value)]) -> u32 {
-        self.add_full(key, version, passage, texts, attrs, None)
+        self.add_full(key, version, passage, texts, attrs, &[])
     }
 
-    /// Like `add_with`, with a vector (as its metric stores it: normalized for cosine).
-    pub fn add_full(&mut self, key: u64, version: u64, passage: u32, texts: &[&str], attrs: &[(String, Value)], vector: Option<Vec<f32>>) -> u32 {
+    /// Like `add_with`, with vectors by field (as each field's metric stores them: normalized
+    /// for cosine).
+    pub fn add_full(&mut self, key: u64, version: u64, passage: u32, texts: &[&str], attrs: &[(String, Value)], vectors: &[(u16, Vec<f32>)]) -> u32 {
         let doc = self.keys.len() as u32;
         // In half precision, as segments keep them: half the memory, and half to read when
-        // unflushed vectors are scanned.
-        self.vectors.push(vector.map(|v| vector::to_f16(&v).into()));
+        // unflushed vectors are scanned. A field's list is made by its first vector and reaches
+        // as far as its last (a field no passage here has a vector of takes nothing).
+        for (field, v) in vectors {
+            let field = *field as usize;
+            if self.vectors.len() <= field {
+                self.vectors.resize(field + 1, Vec::new());
+            }
+            let list = &mut self.vectors[field];
+            list.resize(doc as usize, None);
+            list.push(Some(vector::to_f16(v).into()));
+        }
         self.texts.push(None);
         for (name, value) in attrs {
             if !self.attrs.iter().any(|(n, _)| n == name) {
@@ -1551,6 +1743,17 @@ impl MemIndex {
         self.attrs.iter().map(|(n, c)| (n.clone(), c.kind())).collect()
     }
 
+    /// A passage's vector of a field, if it has one.
+    pub fn vector(&self, field: usize, doc: u32) -> Option<&std::sync::Arc<[u16]>> {
+        self.vectors.get(field)?.get(doc as usize)?.as_ref()
+    }
+
+    /// The passages' vectors of a field, in order (shorter than the passages if those after have
+    /// none).
+    pub fn vectors_of(&self, field: usize) -> &[Option<std::sync::Arc<[u16]>>] {
+        self.vectors.get(field).map_or(&[], |v| &v[..])
+    }
+
     pub fn row(&self, doc: u32) -> MemRow<'_> {
         MemRow { mem: self, doc }
     }
@@ -1598,8 +1801,9 @@ struct Columns<'a> {
     /// Per field.
     lengths: Vec<Vec<u16>>,
     attrs: Vec<(String, Column)>,
-    /// Per passage: its vector, if any, where it's kept (a memtable's, a segment's).
-    vectors: Vec<Option<vector::VectorRef<'a>>>,
+    /// Per vector field, then per passage: its vector, if any, where it's kept (a memtable's, a
+    /// segment's). A field no input has vectors of has an empty list.
+    vectors: Vec<Vec<Option<vector::VectorRef<'a>>>>,
     /// Per passage: where its stored text is, if it has some.
     stored: Vec<Option<TextRef>>,
 }
@@ -1719,7 +1923,8 @@ impl Writer {
         Ok(())
     }
 
-    fn finish(mut self, tmp: &Path, path: &Path, fields: usize, columns: &Columns<'_>, norm_ids: &[Vec<u8>], built: Option<vector::Built>) -> std::io::Result<()> {
+    /// `built`: each vector field's index, if the segment has vectors of it.
+    fn finish(mut self, tmp: &Path, path: &Path, fields: usize, columns: &Columns<'_>, norm_ids: &[Vec<u8>], built: Vec<Option<vector::Built>>) -> std::io::Result<()> {
         let docs = columns.keys.len();
         let put = |out: &mut Summed, pos: &mut u64, bytes: &[u8]| -> std::io::Result<u64> {
             let at = *pos;
@@ -1757,79 +1962,44 @@ impl Writer {
             section.extend_from_slice(&data);
         }
         let attrs_at = put(out, pos, &section)?;
-        let with_vectors: Vec<(u32, vector::VectorRef)> = columns.vectors.iter().enumerate().filter_map(|(d, v)| v.map(|v| (d as u32, v))).collect();
-        let mut vectors_at = 0u64;
-        let mut version = COSINE_VERSION;
-        if let (Some(&(_, first)), Some(built)) = (with_vectors.first(), built) {
-            let dims = first.len();
-            let padded = dims.next_power_of_two().max(64);
-            let align = |out: &mut Summed, pos: &mut u64| -> std::io::Result<()> {
-                let pad = pos.next_multiple_of(16) - *pos;
-                out.write_all(&vec![0u8; pad as usize])?;
-                *pos += pad;
-                Ok(())
-            };
-            align(out, pos)?;
-            let mut head = Vec::with_capacity(32);
-            for v in [dims as u32, padded as u32, built.radius.len() as u32, with_vectors.len() as u32] {
-                head.extend_from_slice(&v.to_le_bytes());
+        // A field past the first makes it version 10, where every field's section names its
+        // metric; else another metric than cosine makes it 9, which names it too.
+        let extended = built.iter().skip(1).any(Option::is_some);
+        let version = match built.first() {
+            _ if extended => VERSION,
+            Some(Some(b)) if b.metric != vector::Metric::Cosine => METRIC_VERSION,
+            _ => COSINE_VERSION,
+        };
+        let mut sections: Vec<(usize, u64)> = Vec::new();
+        for (field, built) in built.into_iter().enumerate() {
+            let Some(built) = built else { continue };
+            let at = write_vectors(out, pos, docs, &columns.vectors[field], built, version >= METRIC_VERSION)?;
+            sections.push((field, at));
+        }
+        let vectors_at = sections.iter().find(|(f, _)| *f == 0).map_or(0, |(_, at)| *at);
+        // The other fields' sections, named by the extension directory, which the header points
+        // to: both before the checksums, so `verify` reads them too.
+        let mut extensions_at = 0u64;
+        if extended {
+            let others: Vec<&(usize, u64)> = sections.iter().filter(|(f, _)| *f != 0).collect();
+            let mut vecs = (others.len() as u32).to_le_bytes().to_vec();
+            for (field, at) in others {
+                vecs.extend_from_slice(&(*field as u32).to_le_bytes());
+                vecs.extend_from_slice(&0u32.to_le_bytes());
+                vecs.extend_from_slice(&at.to_le_bytes());
             }
-            head.extend_from_slice(&built.seed.to_le_bytes());
-            head.extend_from_slice(&built.nprobe.to_le_bytes());
-            // Full-precision rows in half precision.
-            head.extend_from_slice(&1u32.to_le_bytes());
-            head.extend_from_slice(&built.generation.to_le_bytes());
-            head.extend_from_slice(&built.trained_on.to_le_bytes());
-            head.extend_from_slice(&built.budgets.measured_on.to_le_bytes());
-            for b in built.budgets.by_depth {
-                head.extend_from_slice(&b.to_le_bytes());
-            }
-            debug_assert_eq!(head.len(), VECTOR_HEADER);
-            // Another metric than cosine: named here, in a segment of the version that has it.
-            if built.metric != vector::Metric::Cosine {
-                version = VERSION;
-                head.extend_from_slice(&built.metric.code().to_le_bytes());
-                head.resize(VECTOR_HEADER + METRIC_HEADER, 0);
-            }
-            vectors_at = put(out, pos, &head)?;
-            // Rows go in the codes' order: a document's row is its code's place.
-            let mut rows = vec![u32::MAX; docs];
-            for (row, &d) in built.docs.iter().enumerate() {
-                rows[d as usize] = row as u32;
-            }
-            // The codes and factors as a search reads them (`vector::View`).
-            let words = padded / 64;
-            let blocked = vector::Blocked::new(&built.codes, &built.offsets, words);
-            let pre = &built.pre;
-            let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-            let u32s = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-            let mut arrays: Vec<Vec<u8>> = vec![
-                f32s(&built.centroids),
-                f32s(&built.radius),
-                u32s(&built.offsets),
-                u32s(&built.docs),
-                u32s(&blocked.starts),
-                blocked.bytes,
-                pre.iter().flat_map(|p| [p.inv_ip, p.err, p.norm, p.ones]).flat_map(f32::to_le_bytes).collect(),
-            ];
-            // Dot product: each vector's share of its centroid, beside its factors, and the
-            // most of that in each list.
-            if built.metric == vector::Metric::Dot {
-                debug_assert!(built.along.len() == built.docs.len() && built.longest.len() == built.radius.len());
-                arrays.push(f32s(&built.along));
-                arrays.push(f32s(&built.longest));
-            }
-            arrays.push(u32s(&rows));
-            for a in &arrays {
-                put(out, pos, a)?;
-                align(out, pos)?;
-            }
-            // The rows in half precision, streamed (at a million vectors, half a gigabyte).
-            for &d in &built.docs {
-                let v = columns.vectors[d as usize].expect("a coded document has a vector");
-                put(out, pos, &v.to_f16().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-            }
-            align(out, pos)?;
+            let pad = pos.next_multiple_of(8) - *pos;
+            put(out, pos, &vec![0u8; pad as usize])?;
+            let vecs_at = put(out, pos, &vecs)?;
+            let pad = pos.next_multiple_of(8) - *pos;
+            put(out, pos, &vec![0u8; pad as usize])?;
+            let mut directory = EXTS_MAGIC.to_vec();
+            directory.extend_from_slice(&1u32.to_le_bytes());
+            directory.extend_from_slice(VECS);
+            directory.extend_from_slice(&EXT_REQUIRED.to_le_bytes());
+            directory.extend_from_slice(&vecs_at.to_le_bytes());
+            directory.extend_from_slice(&(vecs.len() as u64).to_le_bytes());
+            extensions_at = put(out, pos, &directory)?;
         }
 
         // Stored text: the blob files, then a reference per passage (index into them; u32::MAX for
@@ -1880,6 +2050,7 @@ impl Writer {
         let pad = pos.next_multiple_of(8) - *pos;
         let sums_at = put(out, pos, &vec![0u8; pad as usize])? + pad;
         header[184..192].copy_from_slice(&sums_at.to_le_bytes());
+        header[192..200].copy_from_slice(&extensions_at.to_le_bytes());
         let sum = crc32fast::hash(&header[..HEADER - 4]);
         header[HEADER - 4..].copy_from_slice(&sum.to_le_bytes());
         let mut file = self.out.finish(sums_at)?.into_inner().map_err(|e| e.into_error())?;
@@ -1890,6 +2061,88 @@ impl Writer {
         drop(file);
         std::fs::rename(tmp, path)
     }
+}
+
+/// Writes a vector field's section (16-byte aligned, as its arrays are) at `pos`: its header
+/// (naming its metric when `with_metric`), clusters, codes, factors and rows, the rows streamed
+/// from `vectors` (the field's, per passage). Where it starts.
+fn write_vectors(out: &mut Summed, pos: &mut u64, docs: usize, vectors: &[Option<vector::VectorRef<'_>>], built: vector::Built, with_metric: bool) -> std::io::Result<u64> {
+    let put = |out: &mut Summed, pos: &mut u64, bytes: &[u8]| -> std::io::Result<u64> {
+        let at = *pos;
+        out.write_all(bytes)?;
+        *pos += bytes.len() as u64;
+        Ok(at)
+    };
+    let align = |out: &mut Summed, pos: &mut u64| -> std::io::Result<()> {
+        let pad = pos.next_multiple_of(16) - *pos;
+        out.write_all(&vec![0u8; pad as usize])?;
+        *pos += pad;
+        Ok(())
+    };
+    let dims = built.dims;
+    let padded = dims.next_power_of_two().max(64);
+    align(out, pos)?;
+    let mut head = Vec::with_capacity(32);
+    for v in [dims as u32, padded as u32, built.radius.len() as u32, built.docs.len() as u32] {
+        head.extend_from_slice(&v.to_le_bytes());
+    }
+    head.extend_from_slice(&built.seed.to_le_bytes());
+    head.extend_from_slice(&built.nprobe.to_le_bytes());
+    // Full-precision rows in half precision.
+    head.extend_from_slice(&1u32.to_le_bytes());
+    head.extend_from_slice(&built.generation.to_le_bytes());
+    head.extend_from_slice(&built.trained_on.to_le_bytes());
+    head.extend_from_slice(&built.budgets.measured_on.to_le_bytes());
+    for b in built.budgets.by_depth {
+        head.extend_from_slice(&b.to_le_bytes());
+    }
+    debug_assert_eq!(head.len(), VECTOR_HEADER);
+    // The metric, in a segment of a version that has it (another than cosine, or several fields).
+    if with_metric {
+        head.extend_from_slice(&built.metric.code().to_le_bytes());
+        head.resize(VECTOR_HEADER + METRIC_HEADER, 0);
+    }
+    let at = put(out, pos, &head)?;
+    // Rows go in the codes' order: a document's row is its code's place.
+    let mut rows = vec![u32::MAX; docs];
+    for (row, &d) in built.docs.iter().enumerate() {
+        rows[d as usize] = row as u32;
+    }
+    // The codes and factors as a search reads them (`vector::View`).
+    let words = padded / 64;
+    let blocked = vector::Blocked::new(&built.codes, &built.offsets, words);
+    let pre = &built.pre;
+    let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let u32s = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let mut arrays: Vec<Vec<u8>> = vec![
+        f32s(&built.centroids),
+        f32s(&built.radius),
+        u32s(&built.offsets),
+        u32s(&built.docs),
+        u32s(&blocked.starts),
+        blocked.bytes,
+        pre.iter().flat_map(|p| [p.inv_ip, p.err, p.norm, p.ones]).flat_map(f32::to_le_bytes).collect(),
+    ];
+    // Dot product: each vector's share of its centroid, beside its factors, and the most of
+    // that in each list.
+    if built.metric == vector::Metric::Dot {
+        debug_assert!(built.along.len() == built.docs.len() && built.longest.len() == built.radius.len());
+        arrays.push(f32s(&built.along));
+        arrays.push(f32s(&built.longest));
+    }
+    arrays.push(u32s(&rows));
+    for a in &arrays {
+        put(out, pos, a)?;
+        align(out, pos)?;
+    }
+    drop(arrays);
+    // The rows in half precision, streamed (at a million vectors, half a gigabyte).
+    for &d in &built.docs {
+        let v = vectors[d as usize].expect("a coded document has a vector");
+        put(out, pos, &v.to_f16().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+    }
+    align(out, pos)?;
+    Ok(at)
 }
 
 /// Encodes one posting list (documents ascending, frequencies ≥ 1).
@@ -1958,15 +2211,26 @@ fn tmp_for(path: &Path) -> std::path::PathBuf {
     path.with_extension("tmp")
 }
 
+/// What a segment's vectors of one field are built for: the namespace's generation of
+/// centroids for the field (the segment that carries it, `Index::generation`), how many vectors
+/// of the field the namespace holds, and how they're compared.
+#[derive(Clone, Copy)]
+pub struct VectorTarget<'a> {
+    pub generation: Option<&'a Segment>,
+    pub total: usize,
+    pub metric: vector::Metric,
+}
+
 /// Writes passages indexed in memory as a segment: `chunks` in order (their passages numbered
 /// one after the other). Terms are encoded in parallel. Passages' stored text goes into a new
 /// blob file of id `blob_id` (next to the segment), written first.
 pub fn write_chunks(path: &Path, chunks: &[&MemIndex], blob_id: u64, generation: Option<&Segment>, total: usize) -> std::io::Result<()> {
-    write_chunks_with(path, chunks, blob_id, generation, total, vector::Metric::Cosine)
+    write_chunks_with(path, chunks, blob_id, &[VectorTarget { generation, total, metric: vector::Metric::Cosine }])
 }
 
-/// `write_chunks`, for vectors compared by `metric` (and stored as it stores them).
-pub fn write_chunks_with(path: &Path, chunks: &[&MemIndex], blob_id: u64, generation: Option<&Segment>, total: usize, metric: vector::Metric) -> std::io::Result<()> {
+/// `write_chunks`, for vector fields built for `targets` (by field; vectors stored as each
+/// field's metric stores them).
+pub fn write_chunks_with(path: &Path, chunks: &[&MemIndex], blob_id: u64, targets: &[VectorTarget<'_>]) -> std::io::Result<()> {
     crate::faults::check("segment write")?;
     let fields = chunks.first().map_or(0, |c| c.fields);
     let mut offsets = Vec::with_capacity(chunks.len());
@@ -1986,7 +2250,14 @@ pub fn write_chunks_with(path: &Path, chunks: &[&MemIndex], blob_id: u64, genera
             }
         }
         offsets.push(columns.keys.len() as u32);
-        columns.vectors.extend(c.vectors.iter().map(|v| v.as_deref().map(vector::VectorRef::F16)));
+        let base = columns.keys.len();
+        for (f, list) in c.vectors.iter().enumerate().filter(|(_, l)| !l.is_empty()) {
+            if columns.vectors.len() <= f {
+                columns.vectors.resize_with(f + 1, Vec::new);
+            }
+            columns.vectors[f].resize(base, None);
+            columns.vectors[f].extend(list.iter().map(|v| v.as_deref().map(vector::VectorRef::F16)));
+        }
         columns.stored.resize(columns.stored.len() + c.len(), None);
         columns.keys.extend_from_slice(&c.keys);
         columns.versions.extend_from_slice(&c.versions);
@@ -2024,8 +2295,17 @@ pub fn write_chunks_with(path: &Path, chunks: &[&MemIndex], blob_id: u64, genera
             .collect();
         (keys, lists)
     };
-    let generation = generation.filter(|g| g.vector_metric() == Some(metric)).and_then(Segment::vector_generation);
-    let ((refs, (keys, lists)), built) = rayon::join(|| rayon::join(text, postings), || build_vectors(&columns.vectors, blob_id, generation, None, total, metric));
+    // Field by field, one after another: each field's build in memory only while it's built.
+    let vectors = || -> Vec<Option<vector::Built>> {
+        (0..columns.vectors.len())
+            .map(|f| {
+                let target = targets.get(f).copied().unwrap_or(VectorTarget { generation: None, total: 0, metric: vector::Metric::Cosine });
+                let generation = target.generation.filter(|g| g.vector_metric(f) == Some(target.metric)).and_then(|g| g.vector_generation(f));
+                build_vectors(&columns.vectors[f], blob_id, generation, None, target.total, target.metric)
+            })
+            .collect()
+    };
+    let ((refs, (keys, lists)), built) = rayon::join(|| rayon::join(text, postings), vectors);
     for (d, r) in refs? {
         columns.stored[d] = Some(r);
     }
@@ -2076,9 +2356,13 @@ pub fn build<'t>(path: &Path, fields: usize, count: usize, text: &(dyn Fn(usize,
 /// exact ones kept per passage. Stored text stays where it is (the references are copied) unless
 /// its blob file is in `rewrite`, or it's text of a segment from before blob files: that goes
 /// into a new blob file of id `blob_id`. Returns the passages kept.
-pub fn merge(path: &Path, inputs: &[(&Segment, &Bitmap)], rewrite: &std::collections::HashSet<u64>, blob_id: u64, generation: Option<&Segment>, total: usize) -> std::io::Result<usize> {
+///
+/// Each vector field is built for its `targets` entry (by field): into the generation of
+/// centroids there, copying the codes of inputs already in it. An input without vectors of a
+/// field adds none of it; a result with vectors of the first field alone is version 8 or 9.
+pub fn merge(path: &Path, inputs: &[(&Segment, &Bitmap)], rewrite: &std::collections::HashSet<u64>, blob_id: u64, targets: &[VectorTarget<'_>]) -> std::io::Result<usize> {
     crate::faults::check("merge write")?;
-    let fields = inputs.first().map_or(0, |(s, _)| s.fields);
+    let fields = inputs.iter().map(|(s, _)| s.fields).max().unwrap_or(0);
     let mut columns = Columns::new(fields);
     for (seg, _) in inputs {
         for (name, kind) in seg.attr_columns() {
@@ -2089,24 +2373,23 @@ pub fn merge(path: &Path, inputs: &[(&Segment, &Bitmap)], rewrite: &std::collect
     }
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut out_blob: Option<blob::Writer> = None;
-    // The inputs' vectors are of one metric, which the result's are of too: vectors stored for
-    // one (normalized, or not) mean something else under another.
-    let mut metrics = inputs.iter().filter_map(|(s, _)| s.vector_metric());
-    let metric = metrics.next().unwrap_or_default();
-    if let Some(other) = metrics.find(|m| *m != metric) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("segments whose vectors are compared by {} and by {} can't be merged", metric.name(), other.name())));
+    // Each field's vectors in the inputs are of one metric, which the result's are of too:
+    // vectors stored for one (normalized, or not) mean something else under another.
+    let nfields = inputs.iter().map(|(s, _)| s.vector_fields()).max().unwrap_or(0);
+    let mut metrics: Vec<vector::Metric> = Vec::with_capacity(nfields);
+    for f in 0..nfields {
+        let mut of = inputs.iter().filter_map(|(s, _)| s.vector_metric(f));
+        let metric = targets.get(f).map(|t| t.metric).or_else(|| of.clone().next()).unwrap_or_default();
+        if let Some(other) = of.find(|m| *m != metric) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("segments whose vectors are compared by {} and by {} can't be merged", metric.name(), other.name())));
+        }
+        metrics.push(metric);
     }
-    // What the inputs' lists already hold of the generation this merges into (if the result
-    // doesn't outgrow it): lists, codes and factors by new document, copied instead of worked out.
-    let generation = generation.filter(|g| g.vector_metric() == Some(metric)).and_then(Segment::vector_generation);
-    let vectors: usize = inputs.iter().map(|(s, d)| s.vector_count().saturating_sub(d.count())).sum();
-    let words = inputs.iter().find_map(|(s, _)| s.vector_dims()).map_or(0, |d| d.next_power_of_two().max(64) / 64);
-    let reuse = generation.filter(|g| vector::builds_into(Some(g), words * 64, vectors, total));
-    let (mut lists, mut codes, mut pre, mut along): (Vec<u32>, Vec<u64>, Vec<vector::Pre>, Vec<f32>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let present: Vec<bool> = (0..nfields).map(|f| inputs.iter().any(|(s, _)| s.vector_count(f) > 0)).collect();
+    columns.vectors = present.iter().map(|_| Vec::new()).collect();
     // Old document → new, per input (u32::MAX: deleted).
     let mut remap: Vec<Vec<u32>> = Vec::with_capacity(inputs.len());
     for (seg, deleted) in inputs {
-        let same = reuse.is_some_and(|g| seg.vector_generation().is_some_and(|mine| mine.id == g.id && mine.centroids.len() == g.centroids.len()));
         let mut m = Vec::with_capacity(seg.docs as usize);
         for d in 0..seg.docs {
             if deleted.get(d) {
@@ -2124,15 +2407,9 @@ pub fn merge(path: &Path, inputs: &[(&Segment, &Bitmap)], rewrite: &std::collect
             for (name, column) in &mut columns.attrs {
                 column.push(values.iter().find(|(n, _)| n == name).map(|(_, v)| v));
             }
-            columns.vectors.push(seg.vector_ref(d));
-            if reuse.is_some() {
-                let at = codes.len();
-                codes.resize(at + words, 0);
-                let coded = if same { seg.vector_coded(d, &mut codes[at..]) } else { None };
-                lists.push(coded.map_or(u32::MAX, |c| c.0));
-                pre.push(coded.map_or(vector::Pre::default(), |c| c.1));
-                if metric == vector::Metric::Dot {
-                    along.push(coded.map_or(0.0, |c| c.2));
+            for (f, list) in columns.vectors.iter_mut().enumerate() {
+                if present[f] {
+                    list.push(seg.vector_ref(f, d));
                 }
             }
             let moved = match seg.text_ref(d) {
@@ -2164,7 +2441,41 @@ pub fn merge(path: &Path, inputs: &[(&Segment, &Bitmap)], rewrite: &std::collect
     let mut current: Vec<Option<TermInfo>> = iters.iter_mut().map(|it| it.next_entry()).collect();
     let (mut docs, mut tfs) = (Vec::new(), Vec::new());
     let mut key = Vec::with_capacity(48);
-    // The vector index meanwhile.
+    // The vector index meanwhile, field by field: what a field's inputs already hold of the
+    // generation it merges into (if the result doesn't outgrow it), its lists, codes and factors
+    // by new document, copied instead of worked out, in memory only while that field is built.
+    let vectors = || -> Vec<Option<vector::Built>> {
+        (0..nfields)
+            .map(|f| {
+                if !present[f] {
+                    return None;
+                }
+                let metric = metrics[f];
+                let target = targets.get(f).copied().unwrap_or(VectorTarget { generation: None, total: 0, metric });
+                let generation = target.generation.filter(|g| g.vector_metric(f) == Some(metric)).and_then(|g| g.vector_generation(f));
+                let vectors: usize = inputs.iter().map(|(s, d)| s.vector_count(f).saturating_sub(d.count())).sum();
+                let words = inputs.iter().find_map(|(s, _)| s.vector_dims(f)).map_or(0, |d| d.next_power_of_two().max(64) / 64);
+                let reuse = generation.filter(|g| vector::builds_into(Some(g), words * 64, vectors, target.total));
+                let (mut lists, mut codes, mut pre, mut along): (Vec<u32>, Vec<u64>, Vec<vector::Pre>, Vec<f32>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                if let Some(g) = reuse {
+                    for (seg, deleted) in inputs {
+                        let same = seg.vector_generation(f).is_some_and(|mine| mine.id == g.id && mine.centroids.len() == g.centroids.len());
+                        for d in (0..seg.docs).filter(|&d| !deleted.get(d)) {
+                            let at = codes.len();
+                            codes.resize(at + words, 0);
+                            let coded = if same { seg.vector_coded(f, d, &mut codes[at..]) } else { None };
+                            lists.push(coded.map_or(u32::MAX, |c| c.0));
+                            pre.push(coded.map_or(vector::Pre::default(), |c| c.1));
+                            if metric == vector::Metric::Dot {
+                                along.push(coded.map_or(0.0, |c| c.2));
+                            }
+                        }
+                    }
+                }
+                build_vectors(&columns.vectors[f], blob_id, generation, reuse.map(|_| vector::Known { lists: &lists, codes: &codes, pre: &pre, along: &along }), target.total, metric)
+            })
+            .collect()
+    };
     let (postings, built) = rayon::join(|| -> std::io::Result<()> { loop {
         // The smallest key any input is at.
         let Some(first) = (0..inputs.len()).filter(|&i| current[i].is_some()).min_by(|&a, &b| iters[a].key.cmp(&iters[b].key)) else { break };
@@ -2191,7 +2502,7 @@ pub fn merge(path: &Path, inputs: &[(&Segment, &Bitmap)], rewrite: &std::collect
             writer.add(&key, &encode(&docs, &tfs, &norm_ids[key[0] as usize]))?;
         }
     }
-    Ok(()) }, || build_vectors(&columns.vectors, blob_id, generation, reuse.map(|_| vector::Known { lists: &lists, codes: &codes, pre: &pre, along: &along }), total, metric));
+    Ok(()) }, vectors);
     postings?;
     let kept = columns.keys.len();
     writer.finish(&tmp, path, fields, &columns, &norm_ids, built)?;
@@ -2255,7 +2566,7 @@ mod tests {
             attrs.push(("tags".to_string(), Value::Tags(tags)));
             attrs.push(("all".to_string(), Value::Tags(vec!["every".into()])));
             attrs.push(("empty".to_string(), Value::Tags(Vec::new())));
-            m.add_full(d, 1, 0, &["x"], &attrs, None);
+            m.add_full(d, 1, 0, &["x"], &attrs, &[]);
             written.push(attrs.into_iter().filter(|(_, v)| *v != Value::Str(String::new()) && *v != Value::Tags(Vec::new())).collect());
         }
         let path = dir.join("seg");
@@ -2424,7 +2735,7 @@ mod tests {
             if d % 7 == 0 {
                 attrs.pop();
             }
-            m.add_full(d, 1, 0, &["x"], &attrs, None);
+            m.add_full(d, 1, 0, &["x"], &attrs, &[]);
         }
         let path = dir.join("seg");
         write_chunks(&path, &[&m], 0, None, 0).unwrap();
@@ -2474,7 +2785,7 @@ mod tests {
             if d % 7 != 0 {
                 attrs.push(("n".to_string(), Value::Int(d as i64 % 50 - 10)));
             }
-            m.add_full(d, 1, 0, &["x"], &attrs, None);
+            m.add_full(d, 1, 0, &["x"], &attrs, &[]);
         }
         let path = dir.join("seg");
         write_chunks(&path, &[&m], 0, None, 0).unwrap();
