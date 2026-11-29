@@ -50,7 +50,7 @@
   "scripts": {
     "build": "napi build --platform --profile node --js native.js --dts native.d.ts",
     "build:debug": "napi build --platform --js native.js --dts native.d.ts",
-    "test": "node --test test/"
+    "test": "node --test test/*.test.js"
   },
   "devDependencies": {
     "@napi-rs/cli": "3.10.12"
