@@ -15,6 +15,7 @@ export default defineConfig({
     // documentation asks, so Fast Refresh keeps working.
     stylex.vite({
       // StyleX's rules go in cascade layers after `reset`, the layer of src/styles.css.
+      cssInjectionTarget: (fileName: string) => /(?:^|\/)index-[\w-]+\.css$/.test(fileName),
       useCSSLayers: { before: ['reset'] },
       dev: process.env.NODE_ENV === 'development',
       runtimeInjection: false,
