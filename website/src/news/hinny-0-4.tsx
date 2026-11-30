@@ -172,7 +172,7 @@ function Body() {
 
       <H2 id="packages">Installing 0.4.0</H2>
       <P>
-        On Python 3.11 or later, install Hinny from PyPI with uv or pip. Prebuilt wheels are available for macOS and Linux on Intel and ARM64. The Rust and Node.js examples build from the release tag.
+        Install the Rust crate from crates.io or the Node.js package from npm. On Python 3.11 or later, install Hinny from PyPI with uv or pip. Prebuilt wheels are available for macOS and Linux on Intel and ARM64.
         For the standalone server or C library, download the archive for your platform from the{' '}
         <ExternalLink href={`${GITHUB_URL}/releases/tag/v0.4.0`} {...stylex.props(link.inline, focus.ring)}>
           GitHub release

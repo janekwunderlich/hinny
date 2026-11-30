@@ -22,8 +22,8 @@ const pythonInstall = [
 ] as const
 
 const nativeInstall = [
-  { name: 'Rust', command: `cargo add hinny --git ${GITHUB_URL} --tag v0.4.0` },
-  { name: 'Node.js', command: `${clone}\ncd hinny/bindings/node && npm ci && npm run build` },
+  { name: 'Rust', command: 'cargo add hinny' },
+  { name: 'Node.js', command: 'npm install hinny' },
   { name: 'C', command: `${clone}\ncd hinny && cargo build --profile c -p hinny-c` },
   { name: 'HTTP server', command: `cargo install --git ${GITHUB_URL} --tag v0.4.0 --profile server --locked hinny-server\nhinny-server --dir data --listen 127.0.0.1:7878` },
 ] as const

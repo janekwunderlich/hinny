@@ -74,7 +74,7 @@ function InstallCommand() {
 export function InstallNotes() {
   return (
     <>
-      <P>Install Hinny from PyPI with Python 3.11 or later. Wheels are available for macOS and Linux on x86_64 and ARM64. The Rust, Node.js, C, and HTTP server commands build from the release tag and require Rust 1.89 or later.</P>
+      <P>Install the Rust crate from crates.io, the Node.js package from npm, or the Python package from PyPI. Python wheels support Python 3.11 or later on macOS and Linux on x86_64 and ARM64. The Node.js package includes native binaries for the same architectures on macOS and glibc-based Linux. Building the C library or HTTP server from source requires Rust 1.89 or later.</P>
       <CodeTabs tabs={INSTALL_TABS} />
     </>
   )
