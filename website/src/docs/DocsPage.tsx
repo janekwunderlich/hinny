@@ -1,7 +1,7 @@
 import * as stylex from '@stylexjs/stylex'
 import { Link } from '#/components/Link'
 import { focus, frame, link, text } from '#/components/styles'
-import { colors, media, radii, sizes, space, type } from '../tokens.stylex'
+import { colors, media, sizes, space, type } from '../tokens.stylex'
 import { DocsSearch } from './DocsSearch'
 import { articles, quickstart, type Doc } from './content'
 
@@ -22,8 +22,9 @@ const styles = stylex.create({
   mobileNav: { marginTop: space.x4 },
   group: { display: 'grid', gap: space.x1 },
   label: { fontSize: type.meta, fontWeight: 600, color: colors.fg, marginBottom: space.x1 },
-  item: { display: 'block', fontSize: type.small, paddingBlock: space.x1, paddingInline: space.x2, borderRadius: radii.small, overflowWrap: 'anywhere' },
-  active: { backgroundColor: colors.accentSoft, color: colors.fg, fontWeight: 600 },
+  item: { display: 'block', fontSize: type.small, paddingBlock: space.x1, paddingInline: space.x2, overflowWrap: 'anywhere' },
+  pageLink: { borderInlineStartWidth: '2px', borderInlineStartStyle: 'solid', borderInlineStartColor: 'transparent' },
+  active: { borderInlineStartColor: colors.fg, color: colors.fg, fontWeight: 600 },
   article: { minWidth: 0, width: '100%', maxWidth: sizes.prose, justifySelf: 'center' },
   head: { display: 'grid', gap: space.x3, paddingBottom: space.x8 },
   section: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: space.x4, paddingBlock: space.x6, borderTop: `1px solid ${colors.line}` },
@@ -41,7 +42,7 @@ function DocNav({ page }: { page: Doc }) {
             const active = doc.slug === page.slug
             const destination = doc.slug ? { to: '/docs/$slug' as const, params: { slug: doc.slug } } : { to: '/docs' as const }
             return <Link key={doc.slug} {...destination} activeOptions={{ exact: true }} aria-current={active ? 'page' : undefined}
-              {...stylex.props(link.quiet, styles.item, active && styles.active, focus.ring)}>{doc.title}</Link>
+              {...stylex.props(link.quiet, styles.item, styles.pageLink, active && styles.active, focus.ringOnly)}>{doc.title}</Link>
           })}
         </div>
       })}
