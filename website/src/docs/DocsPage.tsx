@@ -1,9 +1,9 @@
 import * as stylex from '@stylexjs/stylex'
-import { useState } from 'react'
 import { Link } from '#/components/Link'
 import { focus, frame, link, text } from '#/components/styles'
 import { colors, media, radii, sizes, space, type } from '../tokens.stylex'
-import { apiEntries, articles, quickstart, type Doc } from './content'
+import { DocsSearch } from './DocsSearch'
+import { articles, quickstart, type Doc } from './content'
 
 const pages = [quickstart, ...articles]
 const groups = ['Get started', 'Guides', 'Reference'] as const
@@ -14,6 +14,8 @@ const styles = stylex.create({
     paddingBlock: { default: space.block, [media.tablet]: space.x5 },
   },
   rail: { display: { default: 'block', [media.tablet]: 'none' }, position: 'sticky', top: '80px', maxHeight: 'calc(100dvh - 96px)', overflowY: 'auto', padding: space.x1 },
+  directory: { display: 'grid', gap: space.x5, alignContent: 'start', position: { default: 'sticky', [media.tablet]: 'static' }, top: '80px', maxHeight: { default: 'calc(100dvh - 96px)', [media.tablet]: 'none' }, overflowY: 'auto', padding: space.x1 },
+  desktopNav: { display: { default: 'block', [media.tablet]: 'none' } },
   mobile: { display: { default: 'none', [media.tablet]: 'block' }, borderBottom: `1px solid ${colors.line}`, paddingBottom: space.x4 },
   toggle: { cursor: 'pointer', fontSize: type.small, color: colors.fg },
   nav: { display: 'grid', gap: space.x5 },
@@ -22,7 +24,6 @@ const styles = stylex.create({
   label: { fontSize: type.meta, fontWeight: 600, color: colors.fg, marginBottom: space.x1 },
   item: { display: 'block', fontSize: type.small, paddingBlock: space.x1, paddingInline: space.x2, borderRadius: radii.small, overflowWrap: 'anywhere' },
   active: { backgroundColor: colors.accentSoft, color: colors.fg, fontWeight: 600 },
-  input: { width: '100%', padding: space.x2, border: `1px solid ${colors.lineStrong}`, borderRadius: radii.small, font: 'inherit', fontSize: type.small, color: colors.fg, backgroundColor: colors.bg },
   article: { minWidth: 0, width: '100%', maxWidth: sizes.prose, justifySelf: 'center' },
   head: { display: 'grid', gap: space.x3, paddingBottom: space.x8 },
   section: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: space.x4, paddingBlock: space.x6, borderTop: `1px solid ${colors.line}` },
@@ -30,19 +31,10 @@ const styles = stylex.create({
 })
 
 function DocNav({ page }: { page: Doc }) {
-  const [search, setSearch] = useState('')
-  const term = search.trim().toLowerCase().replace(/^(ns|docs|db|hinny)\./, '').replace(/\(\)$/, '')
-  const matches = pages.filter(doc => !term || doc.title.toLowerCase().includes(term) || doc.slug.includes(term))
-  const methods = term ? apiEntries.flatMap(entry => entry.names.split(' ')
-    .filter(name => name.toLowerCase().includes(term) && !articles.some(doc => doc.slug === name))
-    .map(name => ({ name, id: entry.id }))) : []
   return (
     <nav aria-label="Documentation" {...stylex.props(styles.nav)}>
-      <input type="search" aria-label="Search docs and methods" placeholder="Search docs and methods" value={search}
-        onChange={event => setSearch(event.target.value)} {...stylex.props(styles.input, focus.ring)} />
       {groups.map(group => {
-        const docs = matches.filter(doc => doc.group === group)
-        if (!docs.length) return null
+        const docs = pages.filter(doc => doc.group === group)
         return <div key={group} {...stylex.props(styles.group)}>
           <p {...stylex.props(styles.label)}>{group}</p>
           {docs.map(doc => {
@@ -53,12 +45,6 @@ function DocNav({ page }: { page: Doc }) {
           })}
         </div>
       })}
-      {methods.length > 0 && <div {...stylex.props(styles.group)}>
-        <p {...stylex.props(styles.label)}>Python API</p>
-        {methods.map(({ name, id }) => <Link key={name} to="/docs/$slug" params={{ slug: 'python-api' }} hash={id}
-          {...stylex.props(link.quiet, styles.item, focus.ring)}>{name}</Link>)}
-      </div>}
-      {!matches.length && !methods.length && <p role="status" {...stylex.props(text.small)}>No matching pages or methods.</p>}
     </nav>
   )
 }
@@ -73,11 +59,14 @@ function OnThisPage({ page }: { page: Doc }) {
 export function DocsPage({ page }: { page: Doc }) {
   const next = pages[pages.indexOf(page) + 1]
   return <div {...stylex.props(frame.page, styles.layout)}>
-    <aside {...stylex.props(styles.rail)}><DocNav page={page} /></aside>
-    <details key={page.slug} {...stylex.props(styles.mobile)}>
-      <summary {...stylex.props(styles.toggle, focus.ring)}>Browse documentation</summary>
-      <div {...stylex.props(styles.nav, styles.mobileNav)}><DocNav page={page} /><OnThisPage page={page} /></div>
-    </details>
+    <aside {...stylex.props(styles.directory)}>
+      <DocsSearch />
+      <div {...stylex.props(styles.desktopNav)}><DocNav page={page} /></div>
+      <details key={page.slug} {...stylex.props(styles.mobile)}>
+        <summary {...stylex.props(styles.toggle, focus.ring)}>Browse documentation</summary>
+        <div {...stylex.props(styles.nav, styles.mobileNav)}><DocNav page={page} /><OnThisPage page={page} /></div>
+      </details>
+    </aside>
     <article {...stylex.props(styles.article)}>
       <header {...stylex.props(styles.head)}>
         <p {...stylex.props(text.eyebrow)}>{page.group}</p>
