@@ -1,11 +1,12 @@
 import * as stylex from '@stylexjs/stylex'
 import { CodeTabs, InlineCode } from '#/components/CodeBlock'
 import { Figure } from '#/components/Figure'
+import { InstallTabs } from '#/components/Install'
 import { ExternalLink, Link } from '#/components/Link'
 import { H2, Item, List, P, Strong } from '#/components/Prose'
 import { DataTable } from '#/components/Table'
 import { focus, link } from '#/components/styles'
-import { INSTALL_TABS, GITHUB_URL } from '#/data/site'
+import { GITHUB_URL } from '#/data/site'
 import type { Post } from './index'
 import { Blocks, Cover } from './parts'
 
@@ -179,7 +180,7 @@ function Body() {
         </ExternalLink>.
       </P>
       <Figure wide caption="Installing Hinny 0.4.0.">
-        <CodeTabs tabs={INSTALL_TABS} />
+        <InstallTabs />
       </Figure>
 
       <H2 id="upgrading">Compatibility and upgrading</H2>

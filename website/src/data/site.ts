@@ -15,7 +15,17 @@ export const RELEASED: boolean = true
  * GitHub link. */
 export const GITHUB_URL: string = 'https://github.com/janekwunderlich/hinny'
 
-const clone = `git clone --branch v0.4.0 --depth 1 ${GITHUB_URL}`
+const releaseTag = 'v0.4.0'
+const clone = `git clone --branch ${releaseTag} --depth 1 ${GITHUB_URL}`
+export const C_DOWNLOADS = [
+  { platform: 'macOS · Apple silicon', target: 'darwin-arm64' },
+  { platform: 'macOS · Intel', target: 'darwin-x86_64' },
+  { platform: 'Linux · ARM64', target: 'linux-aarch64' },
+  { platform: 'Linux · x86_64', target: 'linux-x86_64' },
+].map(({ platform, target }) => ({
+  platform,
+  url: `${GITHUB_URL}/releases/download/${releaseTag}/hinny-c-hinny-${target}.tar.gz`,
+}))
 const pythonInstall = [
   { name: 'Python · uv', command: 'uv add hinny' },
   { name: 'Python · pip', command: 'pip install hinny' },
@@ -25,7 +35,7 @@ const nativeInstall = [
   { name: 'Rust', command: 'cargo add hinny' },
   { name: 'Node.js', command: 'npm install hinny' },
   { name: 'C', command: `${clone}\ncd hinny && cargo build --profile c -p hinny-c` },
-  { name: 'HTTP server', command: `cargo install --git ${GITHUB_URL} --tag v0.4.0 --profile server --locked hinny-server\nhinny-server --dir data --listen 127.0.0.1:7878` },
+  { name: 'HTTP server', command: `cargo install --git ${GITHUB_URL} --tag ${releaseTag} --profile server --locked hinny-server\nhinny-server --dir data --listen 127.0.0.1:7878` },
 ] as const
 
 export const INSTALL = [...pythonInstall, ...nativeInstall] as const
