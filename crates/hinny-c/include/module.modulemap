@@ -1,0 +1,5 @@
+module CHinny [system] {
+    header "hinny.h"
+    link "hinny_c"
+    export *
+}

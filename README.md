@@ -206,6 +206,7 @@ char *hits = hinny_query(docs, "{\"text\": \"apartment lease\", "
 | **Rust** | `cargo add hinny` | [`crates/hinny`](crates/hinny) |
 | **Python** (3.11+) | `pip install hinny` (prebuilt macOS & Linux wheels, zero-copy NumPy, releases GIL) | [`bindings/python`](bindings/python) |
 | **Node.js** (18+) | `npm install hinny` (prebuilt macOS & Linux N-API addons, TypeScript types included) | [`bindings/node`](bindings/node) |
+| **Swift** | SwiftPM and the macOS static library | [Swift quickstart](bindings/swift) |
 | **C** | `cargo build --profile c -p hinny-c` (`hinny.h` for Swift/Kotlin/C FFI) | [`crates/hinny-c`](crates/hinny-c) |
 | **HTTP** | `cargo install hinny-server` or `cargo run --profile server -p hinny-server -- --dir data` | [`crates/hinny-server`](crates/hinny-server) |
 
