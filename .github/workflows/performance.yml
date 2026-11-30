@@ -1,6 +1,11 @@
 name: Release performance
 on:
   workflow_call:
+    inputs:
+      release_tag:
+        description: Existing release tag selected for publication
+        type: string
+        default: ''
   workflow_dispatch:
   pull_request:
     paths:
@@ -22,8 +27,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Select previous release
+      - name: Select candidate and previous release
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
+          cp scripts/compare-query-bench.py "$RUNNER_TEMP/compare-query-bench.py"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            git checkout --detach "refs/tags/$RELEASE_TAG"
+          fi
           baseline=$(git describe --first-parent --tags --abbrev=0 --match 'v[0-9]*' HEAD^)
           git worktree add --detach "$RUNNER_TEMP/baseline" "$baseline"
           echo "Comparing $(git rev-parse --short HEAD) with $baseline" >> "$GITHUB_STEP_SUMMARY"
@@ -33,7 +44,7 @@ jobs:
           (cd "$RUNNER_TEMP/baseline" && cargo build --locked --release -p hinny --example query_bench)
           cargo build --locked --release -p hinny --example query_bench
       - name: Compare query latency
-        run: python3 scripts/compare-query-bench.py "$RUNNER_TEMP/baseline/target/release/examples/query_bench" target/release/examples/query_bench
+        run: python3 "$RUNNER_TEMP/compare-query-bench.py" "$RUNNER_TEMP/baseline/target/release/examples/query_bench" target/release/examples/query_bench
       - name: Check vector recall and latency at one million vectors
         if: github.event_name != 'pull_request'
         run: cargo test --locked --release -p hinny --test scale -- --ignored --nocapture
