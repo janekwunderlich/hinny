@@ -219,7 +219,7 @@ cargo build --release
 
 ## Not yet
 
-Not yet implemented: phrase matching, ColBERT-style late interaction (scoring variable numbers of vectors per document), regex filters, and native boolean, datetime, or number-array attribute types. See [DESIGN.md](DESIGN.md) for architecture details, durability guarantees, and roadmap notes.
+See [DESIGN.md](DESIGN.md) for architecture details and durability guarantees.
 
 ## License
 

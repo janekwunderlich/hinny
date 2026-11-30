@@ -19,7 +19,6 @@ This document describes how Hinny works today, the invariants it enforces, and t
 9. [Learned Sparse Fields](#9-learned-sparse-fields)
 10. [Vector Search](#10-vector-search)
 11. [Hybrid Fusion](#11-hybrid-fusion)
-12. [Not Yet](#12-not-yet)
 
 ---
 
@@ -404,23 +403,3 @@ Candidate depth affects min–max normalization asymmetrically: deeper text list
 | `200 / 400` | `0.369 · 0.56 ms` | 0.906 | 0.880 | 0.352 |
 
 *Neither z-score scaling nor query-adaptive weights beat a fixed weight across all datasets. Note that hybrid is not universally superior: on SciFact, where the embedding model is strong in-domain, dense vectors alone outperform every `0.5` hybrid configuration.*
-
----
-
-## 12. Not Yet
-
-### Missing Schema & Query Features
-* **Multi-vector late interaction** (ColBERT-style token vectors scored by MaxSim): named fields hold one vector each per document.
-* **Phrase matching** (requires positional posting lists).
-* **Regex attribute filters** (`glob`/`iglob` cover wildcard matching today).
-* **Native boolean, datetime, and number-array attribute types** (currently modeled as integers or tags).
-
-### Engine & Performance Backlog
-* **In-engine sparse query tokenization:** Inference-free sparse queries need only a tokenizer and static weight table, so Hinny could encode them natively in Rust.
-* **Block-max pruning for sparse queries:** Currently scored term-at-a-time; document reordering with block-max pruning (BMP, Mallia et al.) or clustered lists (Seismic) could skip most postings.
-* **1-bit codes for large memtable chunks:** Unflushed vectors are currently scanned exactly in `f16` across chunks in parallel.
-* **Per-blob zstd dictionaries:** Would recover compression ratio on 4 KiB text blocks.
-* **Streaming build memory:** Building/merging 1M × 256-d vectors peaks at `2.5 GB` (down from `7.3 GB`); building from codes without decoding rows would lower this further.
-* **Drift-triggered re-clustering & idle merges:** Centroid generations currently retrain on `4×` growth only, not distribution drift; merges currently trigger on writes.
-* **Open evaluations:** Real-world embedding benchmarks for Euclidean/dot product (e.g., Contriever on LongMemEval-S), native x86-64 hardware timing of AVX2/SSE2 kernels (currently verified under QEMU), and handling extreme 100× norm skew under Euclidean clustering.
-* **Inverted doc lists on single-string columns:** Tags use inverted lists; single-string columns still scan codes (`0.05 ms` per million docs), which matters for uncached per-tenant filters at tens of millions of rows.
