@@ -56,16 +56,33 @@ fn missing_manifest_with_segments_is_not_an_empty_index() {
 }
 
 #[test]
+fn unrecognized_file_headers_are_refused_without_changing_data() {
+    for filename in ["manifest", "wal-999"] {
+        let path = saved(&format!("foreign-{filename}"));
+        let file = path.join(filename);
+        let mut bytes = if filename == "manifest" { std::fs::read(&file).unwrap() } else { [b"hinnyWAL".as_slice(), &7u32.to_le_bytes()].concat() };
+        bytes[0] ^= 0x20;
+        std::fs::write(&file, bytes).unwrap();
+        let before = files(&path);
+        assert_eq!(Index::open_read_only(&path, 1).err().unwrap().kind(), ErrorKind::InvalidData);
+        assert_eq!(Index::open(&path, 1).err().unwrap().kind(), ErrorKind::InvalidData);
+        assert_eq!(files(&path), before);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
 fn invalid_manifest_metadata_preserves_every_file() {
     for (label, text) in [
-        ("next", "fugudb-index 3\nnext broken\nsegment 1\n"),
-        ("collision", "fugudb-index 3\nnext 1\nsegment 1\n"),
-        ("unknown", "fugudb-index 3\nnext 2\nsegmen 1\n"),
-        ("truncated", "fugudb-index 3\n"),
-        ("duplicate", "fugudb-index 3\nnext 2\nsegment 1\nsegment 1\n"),
+        ("next", "hinny-index 7\nnext broken\nsegment 1\n"),
+        ("collision", "hinny-index 7\nnext 1\nsegment 1\n"),
+        ("unknown", "hinny-index 7\nnext 2\nsegmen 1\n"),
+        ("truncated", "hinny-index 7\n"),
+        ("duplicate", "hinny-index 7\nnext 2\nsegment 1\nsegment 1\n"),
     ] {
         let path = saved(label);
-        std::fs::write(path.join("manifest"), text).unwrap();
+        let sealed = format!("{text}crc32 {:08x}\n", crc32fast::hash(text.as_bytes()));
+        std::fs::write(path.join("manifest"), sealed).unwrap();
         let before = files(&path);
         assert_eq!(Index::open(&path, 1).err().map(|e| e.kind()), Some(ErrorKind::InvalidData), "{label}");
         assert_eq!(files(&path), before, "{label}");
@@ -137,7 +154,7 @@ fn failed_flush_keeps_memory_and_log_until_publication() {
 #[test]
 fn future_wal_is_rejected_before_open_can_checkpoint_or_cleanup() {
     let path = saved("future-wal");
-    let mut header = b"fugu-log".to_vec();
+    let mut header = b"hinnyWAL".to_vec();
     header.extend_from_slice(&u32::MAX.to_le_bytes());
     std::fs::write(path.join("wal-100"), header).unwrap();
     std::fs::write(path.join("seg-99999999.swt"), b"unreferenced").unwrap();
@@ -282,7 +299,7 @@ fn deletion_damage_fails_its_checksum() {
     drop(ix);
     let del = path.join("seg-00000001.1.del");
     let mut bytes = std::fs::read(&del).unwrap();
-    assert_eq!(&bytes[..8], b"fugu-del");
+    assert_eq!(&bytes[..8], b"hinnyDEL");
     let bit = bytes.len() - 5; // the bitmap's last byte
     bytes[bit] ^= 0x01;
     std::fs::write(&del, bytes).unwrap();

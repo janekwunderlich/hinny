@@ -28,7 +28,7 @@ const parts = [
   { label: 'Learned sparse', text: 'SPLADE-style term weights scored by dot product on the same posting lists as BM25.' },
   { label: 'Filters', text: 'Ranges, sets, prefixes, globs, tags, and boolean logic evaluated inside each retriever before a doc enters top k.' },
   { label: 'Writes', text: 'Atomic batches via a CRC32 write-ahead log. Searchable on return, crash-safe on SIGKILL, explicit sync() and flush() for disk durability. Readers never lock writers.' },
-  { label: 'Storage', text: 'Immutable memory-mapped segments merged in the background. Versioned formats (each release reads the prior format) tested with 344 fault-injection cases and 40 SIGKILLs.' },
+  { label: 'Storage', text: 'Immutable memory-mapped segments merged in the background. Versioned formats tested with 344 fault-injection cases and 40 SIGKILLs.' },
 ]
 
 const writes: [string, string][] = [

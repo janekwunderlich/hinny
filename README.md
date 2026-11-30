@@ -24,7 +24,7 @@ Hinny runs inside your process on memory-mapped local files—no server to deplo
 
 Built for local RAG, AI agents, desktop apps, and CLI tools where search belongs in-process rather than behind a network call.
 
-> **Alpha (`0.4.0`)** — Available on crates.io (`cargo add hinny`), PyPI (`pip install hinny`), and npm (`npm install hinny`), or built from source below. APIs and file formats may still evolve before 1.0.
+> **Development builds use a new database format.** To upgrade from 0.4.0 or earlier, reindex from your source data into a fresh directory. Release downloads are on [GitHub](https://github.com/janekwunderlich/hinny/releases).
 
 ## Why Hinny
 

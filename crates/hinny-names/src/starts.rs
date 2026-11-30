@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use crate::search::{Query, rank};
 use crate::store::Index;
 
-const MAGIC: u32 = 0x5357_5753; // "SWWS"
+const MAGIC: u32 = u32::from_le_bytes(*b"HNYS");
 const VERSION: u32 = 1;
 /// Kept per key: far more than a result list shows, so deletions and live additions don't empty it.
 pub const PER_KEY: usize = 1024;

@@ -115,7 +115,6 @@ fn schemas_declare_named_vector_fields() {
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{what}: {e}");
     };
     refused(Schema::new().vector_named("", 3), "a named field without a name");
-    refused(Schema::new().vector_named("_fugu.v", 3), "a reserved name");
     refused(Schema::new().text("title", 1.0).vector_named("title", 3), "a text field's name");
     refused(Schema::new().sparse("terms").vector_named("terms", 3), "a sparse field's name");
     refused(Schema::new().int("n").vector_named("n", 3), "an attribute's name");

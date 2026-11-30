@@ -50,7 +50,7 @@ use crate::vector;
 use crate::norms;
 use crate::analysis::Analyzer;
 
-const MAGIC: u32 = 0x5854_5753; // "SWTX"
+const MAGIC: u32 = u32::from_le_bytes(*b"HNYS");
 /// 10: vectors of more than one field (a namespace's named vectors): the first field's where
 /// they always were, every other field's in a section of its own that an extension directory
 /// (`EXTS`, its offset at header byte 192) names under the tag `VECS`. Every vector section of
@@ -97,9 +97,6 @@ const METRIC_HEADER: usize = 16;
 /// The bytes one checksum covers.
 const SUM_CHUNK: usize = 1 << 20;
 const SUMS_MAGIC: u32 = 0x534d_5553; // "SUMS"
-/// How hinny before 0.2 stored text: string attributes `_fugu.text.0`, `_fugu.text.1`, … (one per
-/// text field). Still read; a merge moves them into blob files.
-pub const LEGACY_TEXT: &str = "_fugu.text.";
 pub const MAX_FIELDS: usize = 8;
 const HEADER: usize = 256;
 pub const BLOCK_HEADER: usize = 16;
@@ -535,8 +532,7 @@ impl Segment {
         let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "not a text segment");
         if file.metadata()?.len() < HEADER as u64 { return Err(bad()); }
         let map = unsafe { Mmap::map(&file)? };
-        // Version 4 is version 5 without vectors (its vector slot in the header is always 0).
-        if map.len() < HEADER || u32_at(&map, 0) != MAGIC || u32_at(&map, 4) < 4 {
+        if map.len() < HEADER || u32_at(&map, 0) != MAGIC || u32_at(&map, 4) < 8 {
             return Err(bad());
         }
         if u32_at(&map, 4) > VERSION {
@@ -933,28 +929,10 @@ impl Segment {
         Some(TextRef { blob: *id, inner: u32_at(&self.map, at + 4), block: u64_at(&self.map, at + 8) })
     }
 
-    /// A passage's stored text, one per field: from its blob file, or from the attributes of
-    /// segments written before blob files.
+    /// Stored text for a passage, in field order.
     pub fn stored(&self, doc: u32) -> Option<Vec<String>> {
-        if let Some(r) = self.text_ref(doc) {
-            return self.blobs.iter().find(|(id, _)| *id == r.blob)?.1.read(r);
-        }
-        let legacy: Vec<(usize, String)> = self
-            .attributes(doc)
-            .into_iter()
-            .filter_map(|(n, v)| match (n.strip_prefix(LEGACY_TEXT).and_then(|i| i.parse::<usize>().ok()), v) {
-                (Some(i), Value::Str(t)) => Some((i, t)),
-                _ => None,
-            })
-            .collect();
-        if legacy.is_empty() {
-            return None;
-        }
-        let mut out = vec![String::new(); self.fields.max(legacy.iter().map(|(i, _)| i + 1).max().unwrap_or(0))];
-        for (i, t) in legacy {
-            out[i] = t;
-        }
-        Some(out)
+        let r = self.text_ref(doc)?;
+        self.blobs.iter().find(|(id, _)| *id == r.blob)?.1.read(r)
     }
 
     /// The blob files this segment points into, with their record counts.
@@ -2354,7 +2332,7 @@ pub fn build<'t>(path: &Path, fields: usize, count: usize, text: &(dyn Fn(usize,
 /// Merges segments into one, leaving out their deleted passages: posting lists are decoded,
 /// renumbered and re-encoded term by term (never all in memory), lengths recomputed from the
 /// exact ones kept per passage. Stored text stays where it is (the references are copied) unless
-/// its blob file is in `rewrite`, or it's text of a segment from before blob files: that goes
+/// its blob file is in `rewrite`, in which case the stored text goes
 /// into a new blob file of id `blob_id`. Returns the passages kept.
 ///
 /// Each vector field is built for its `targets` entry (by field): into the generation of
@@ -2366,7 +2344,7 @@ pub fn merge(path: &Path, inputs: &[(&Segment, &Bitmap)], rewrite: &std::collect
     let mut columns = Columns::new(fields);
     for (seg, _) in inputs {
         for (name, kind) in seg.attr_columns() {
-            if !name.starts_with(LEGACY_TEXT) && !columns.attrs.iter().any(|(n, _)| *n == name) {
+            if !columns.attrs.iter().any(|(n, _)| *n == name) {
                 columns.attrs.push((name, Column::new(kind)));
             }
         }

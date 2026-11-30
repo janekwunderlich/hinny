@@ -425,25 +425,8 @@ pub struct Index {
 }
 
 const MANIFEST: &str = "manifest";
-/// The index's format: what its manifest, log and segments are. 1: versions before 0.2 (a
-/// manifest that says "fugu-text 1", a log without a header). 2: logs with a header, records
-/// checked with FNV-1a. 3: log records checked with CRC32 (hardware on ARM and x86), and batches.
-/// 4: the manifest ends with a CRC32 of itself, and deletion files carry a header and a CRC32
-/// (raw ones from before still read, so an older index needs no rewrite). 5: segments of
-/// version 8 (attributes as columns of codes, vectors in lists a generation shares, checksums),
-/// and attributes that are floats, in the log and in segments. 6: attributes of several strings.
-/// 7: deletion files numbered and named by the manifest. 8: vectors compared by another metric
-/// than cosine, which the manifest names and segments of version 9 carry. 9: more than one
-/// vector field: the manifest names each one's metric (`vectors`), segments of version 10 carry
-/// the fields past the first, and logs of format 9 have records with several vectors (tag 2).
-/// This version reads 1–9; anything newer is refused (see DESIGN.md, "Formats").
-///
-/// It writes 9 only for an index of several vector fields, and 8 only for one whose one field
-/// is of another metric than cosine. One whose vectors are cosine's holds nothing a build that
-/// reads 7 would take for something else, so it is written as 7 (`COSINE_FORMAT`), byte for
-/// byte what it was; under another metric the same build would normalize the log's vectors
-/// when replaying them and score segments' as cosines, so it must refuse, and by this number it
-/// does. (A build that reads 8 would take a second field's vectors for nothing, or the first's.)
+/// The current multi-vector manifest and WAL layout. The file identifiers
+/// establish a new format boundary after Hinny 0.4.
 pub const FORMAT: u32 = 9;
 /// The format of an index of one vector field compared by another metric than cosine.
 const METRIC_FORMAT: u32 = 8;
@@ -461,10 +444,10 @@ pub const FLUSH_BYTES: usize = 256 << 20;
 pub const MAX_BATCH_BYTES: usize = 1 << 30;
 
 /// The log's header: these 8 bytes, then the format (u32).
-const WAL_MAGIC: &[u8; 8] = b"fugu-log";
+const WAL_MAGIC: &[u8; 8] = b"hinnyWAL";
 /// A deletion file's header: these 8 bytes and its version (u32), then the bitmap and a CRC32 of
-/// all before it. Files from before format 4 are the bitmap alone.
-const DEL_MAGIC: &[u8; 8] = b"fugu-del";
+/// all preceding bytes.
+const DEL_MAGIC: &[u8; 8] = b"hinnyDEL";
 const DEL_VERSION: u32 = 1;
 
 /// The error for files a newer hinny wrote.
@@ -540,7 +523,7 @@ impl Index {
         if !dir.join(MANIFEST).try_exists()? {
             // A first flush that crashes before publication must still have a manifest from
             // which recovery can distinguish its orphaned output from committed data.
-            write_atomic(&dir.join(MANIFEST), sealed(format!("fugudb-index {COSINE_FORMAT}\nnext 1\nid {id:032x}\n")).as_bytes())?;
+            write_atomic(&dir.join(MANIFEST), sealed(format!("hinny-index {COSINE_FORMAT}\nnext 1\nid {id:032x}\n")).as_bytes())?;
         }
         // Files no manifest names: a crash during a flush or merge left them. (Only the writer
         // gets here, so they aren't another process's work in progress.) Blob files count as
@@ -1225,8 +1208,6 @@ impl Index {
 
     fn replay(&mut self, (log, format): (&[u8], u32), vector_dims: Option<&[usize]>) -> std::io::Result<()> {
         let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid WAL record");
-        // Logs of format 3 on are checked with CRC32, older ones with FNV-1a.
-        let check = |b: &[u8]| if format >= 3 { crc32fast::hash(b) } else { fnv(b) };
         let mut at = 0;
         while at + 8 <= log.len() {
             let len = u32::from_le_bytes(log[at..at + 4].try_into().unwrap()) as usize;
@@ -1234,7 +1215,7 @@ impl Index {
             // A torn last record (crash mid-write) ends the log.
             let Some(end) = (at + 8).checked_add(len).filter(|&end| end <= log.len()) else { break };
             let r = &log[at + 8..end];
-            if check(r) != sum {
+            if crc32fast::hash(r) != sum {
                 if end == log.len() { break; }
                 return Err(bad());
             }
@@ -1426,11 +1407,11 @@ impl Index {
     fn manifest_head(&self, id: u128) -> String {
         let analysis = self.analyzers.iter().map(Analyzer::code).collect::<Vec<_>>().join(" ");
         match &self.vectors[..] {
-            [(_, Metric::Cosine)] => format!("fugudb-index {COSINE_FORMAT}\nnext {}\nid {id:032x}\nanalysis {analysis}\n", self.next_id),
-            [(_, metric)] => format!("fugudb-index {METRIC_FORMAT}\nnext {}\nid {id:032x}\nanalysis {analysis}\nmetric {}\n", self.next_id, metric.name()),
+            [(_, Metric::Cosine)] => format!("hinny-index {COSINE_FORMAT}\nnext {}\nid {id:032x}\nanalysis {analysis}\n", self.next_id),
+            [(_, metric)] => format!("hinny-index {METRIC_FORMAT}\nnext {}\nid {id:032x}\nanalysis {analysis}\nmetric {}\n", self.next_id, metric.name()),
             several => {
                 let metrics = several.iter().map(|(_, m)| m.name()).collect::<Vec<_>>().join(" ");
-                format!("fugudb-index {FORMAT}\nnext {}\nid {id:032x}\nanalysis {analysis}\nvectors {metrics}\n", self.next_id)
+                format!("hinny-index {FORMAT}\nnext {}\nid {id:032x}\nanalysis {analysis}\nvectors {metrics}\n", self.next_id)
             }
         }
     }
@@ -1931,62 +1912,55 @@ fn decode(r: &[u8], format: u32) -> Option<(Decoded, bool)> {
                 passages.push(texts);
             }
             let mut attrs = Vec::new();
-            if format >= COSINE_FORMAT || r.len() - p >= 2 {
-                let n = take_u16(&mut p)? as usize;
-                for _ in 0..n {
-                    let l = take_u16(&mut p)? as usize;
-                    let name = std::str::from_utf8(take(&mut p, l)?).ok()?.to_owned();
-                    let kind = Kind::from_u8(take_u8(&mut p)?)? as u8;
-                    if kind == Kind::Int as u8 {
-                        attrs.push((name, Value::Int(take_u64(&mut p)? as i64)));
-                    } else if kind == Kind::Float as u8 {
-                        attrs.push((name, Value::Float(f64::from_bits(take_u64(&mut p)?))));
-                    } else if kind == Kind::Tags as u8 {
-                        let n = take_u32(&mut p)? as usize;
-                        let mut tags = Vec::with_capacity(n.min(1024));
-                        for _ in 0..n {
-                            let l = take_u32(&mut p)? as usize;
-                            tags.push(std::str::from_utf8(take(&mut p, l)?).ok()?.to_owned());
-                        }
-                        attrs.push((name, Value::Tags(tags)));
-                    } else {
+            let n = take_u16(&mut p)? as usize;
+            for _ in 0..n {
+                let l = take_u16(&mut p)? as usize;
+                let name = std::str::from_utf8(take(&mut p, l)?).ok()?.to_owned();
+                let kind = Kind::from_u8(take_u8(&mut p)?)? as u8;
+                if kind == Kind::Int as u8 {
+                    attrs.push((name, Value::Int(take_u64(&mut p)? as i64)));
+                } else if kind == Kind::Float as u8 {
+                    attrs.push((name, Value::Float(f64::from_bits(take_u64(&mut p)?))));
+                } else if kind == Kind::Tags as u8 {
+                    let n = take_u32(&mut p)? as usize;
+                    let mut tags = Vec::with_capacity(n.min(1024));
+                    for _ in 0..n {
                         let l = take_u32(&mut p)? as usize;
-                        attrs.push((name, Value::Str(std::str::from_utf8(take(&mut p, l)?).ok()?.to_owned())));
+                        tags.push(std::str::from_utf8(take(&mut p, l)?).ok()?.to_owned());
                     }
+                    attrs.push((name, Value::Tags(tags)));
+                } else {
+                    let l = take_u32(&mut p)? as usize;
+                    attrs.push((name, Value::Str(std::str::from_utf8(take(&mut p, l)?).ok()?.to_owned())));
                 }
             }
             let floats = |bytes: &[u8]| bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<f32>>();
             let mut vectors = Vec::new();
-            if format >= COSINE_FORMAT || p < r.len() {
-                match take_u8(&mut p)? {
-                    1 => {
-                        let n = take_u32(&mut p)? as usize;
-                        vectors.push((0, floats(take(&mut p, n.checked_mul(4)?)?)));
-                    }
-                    // Several vectors, which only a log of an index of several fields has.
-                    2 if format >= FORMAT => {
-                        let count = take_u8(&mut p)? as usize;
-                        if count == 0 { return None; }
-                        for _ in 0..count {
-                            let field = take_u16(&mut p)?;
-                            let n = take_u32(&mut p)? as usize;
-                            let v = floats(take(&mut p, n.checked_mul(4)?)?);
-                            if vectors.iter().any(|(f, _)| *f == field) {
-                                return None;
-                            }
-                            vectors.push((field, v));
-                        }
-                    }
-                    0 => {}
-                    _ => return None,
+            match take_u8(&mut p)? {
+                1 => {
+                    let n = take_u32(&mut p)? as usize;
+                    vectors.push((0, floats(take(&mut p, n.checked_mul(4)?)?)));
                 }
+                // Several vectors, which only a log of an index of several fields has.
+                2 if format >= FORMAT => {
+                    let count = take_u8(&mut p)? as usize;
+                    if count == 0 { return None; }
+                    for _ in 0..count {
+                        let field = take_u16(&mut p)?;
+                        let n = take_u32(&mut p)? as usize;
+                        let v = floats(take(&mut p, n.checked_mul(4)?)?);
+                        if vectors.iter().any(|(f, _)| *f == field) {
+                            return None;
+                        }
+                        vectors.push((field, v));
+                    }
+                }
+                0 => {}
+                _ => return None,
             }
-            // Records from before stored text have no flag (their text, if any, is among the
-            // attributes).
             let store = match &r[p..] {
                 [1] => true,
                 [0] => false,
-                [] if format < COSINE_FORMAT => false,
                 _ => return None,
             };
             Some((Decoded::Put(Doc { key, version, passages, attrs, vectors }), store))
@@ -2820,22 +2794,7 @@ impl View {
 
     fn text_at(at: Result<(&Chunk, u32), (&SegEntry, u32)>) -> Option<Vec<String>> {
         match at {
-            Ok((c, d)) => {
-                if let Some(t) = c.index.texts.get(d as usize).cloned().flatten() {
-                    return Some(t.to_vec());
-                }
-                // A log from before blob files: text among the attributes.
-                let mut out: Vec<String> = Vec::new();
-                for (n, v) in c.index.attributes(d) {
-                    if let (Some(i), Value::Str(t)) = (n.strip_prefix(segment::LEGACY_TEXT).and_then(|i| i.parse::<usize>().ok()), v) {
-                        if out.len() <= i {
-                            out.resize(i + 1, String::new());
-                        }
-                        out[i] = t;
-                    }
-                }
-                (!out.is_empty()).then_some(out)
-            }
+            Ok((c, d)) => c.index.texts.get(d as usize)?.as_ref().map(|t| t.to_vec()),
             Err((s, d)) => s.segment.stored(d),
         }
     }
@@ -3347,17 +3306,23 @@ fn log_files(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
     Ok(out)
 }
 
-/// The records of a log and its format: after its header, or all of it for a log from before
-/// headers (format 1).
+/// The records following a validated WAL header and the layout used to decode them.
 fn log_records(log: &[u8]) -> std::io::Result<(&[u8], u32)> {
     if log.len() >= 12 && &log[..8] == WAL_MAGIC {
         let v = u32::from_le_bytes(log[8..12].try_into().unwrap());
         if v > FORMAT {
             return Err(too_new("the write-ahead log", v, FORMAT));
         }
+        if v < COSINE_FORMAT {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unsupported WAL layout"));
+        }
         return Ok((&log[12..], v));
     }
-    Ok((log, 1))
+    // A crash may leave the newest log with only part of its header.
+    if log.len() < 12 && WAL_MAGIC.starts_with(&log[..log.len().min(8)]) {
+        return Ok((&[], COSINE_FORMAT));
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unrecognized WAL header"))
 }
 
 /// A log's header, for an index of `fields` vector fields: of format 7 for one, whatever its
@@ -3401,25 +3366,21 @@ fn read_manifest(dir: &Path) -> std::io::Result<(Vec<(u64, Segment, Bitmap, u64)
         Err(e) => return Err(e),
     };
     let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid manifest in {}", dir.display()));
-    // Format 4 on: the last line is a CRC32 of everything before it, so a manifest damaged in a
-    // way that still parses is refused rather than believed.
-    let version = match text.lines().next().and_then(|l| l.split_once(' ')) {
-        Some(("fugudb-index", v)) => v.parse::<u32>().unwrap_or(0),
-        _ => 1,
-    };
+    let version = text.lines().next().and_then(|line| line.strip_prefix("hinny-index ")).and_then(|v| v.parse::<u32>().ok()).ok_or_else(invalid)?;
+    if version < COSINE_FORMAT {
+        return Err(invalid());
+    }
     if version > FORMAT {
         return Err(too_new(&format!("the index in {}", dir.display()), version, FORMAT));
     }
-    let text = if version >= 4 {
+    let text = {
         let body = text.strip_suffix('\n').and_then(|t| t.rsplit_once('\n')).ok_or_else(invalid)?;
         let crc = body.1.strip_prefix("crc32 ").and_then(|c| u32::from_str_radix(c, 16).ok()).ok_or_else(invalid)?;
         let covered = &text[..body.0.len() + 1];
         if crc32fast::hash(covered.as_bytes()) != crc {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the manifest in {} fails its checksum", dir.display())));
         }
-        covered.to_string()
-    } else {
-        text
+        covered
     };
     let mut next_id = None;
     let mut index_id = 0u128;
@@ -3429,19 +3390,6 @@ fn read_manifest(dir: &Path) -> std::io::Result<(Vec<(u64, Segment, Bitmap, u64)
         return Err(invalid());
     }
     {
-        match text.lines().next().and_then(|l| l.split_once(' ')) {
-            Some(("fugu-text", "1")) => {}
-            Some(("fugudb-index", v)) => {
-                let v: u32 = v.parse().map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "manifest"))?;
-                if v > FORMAT {
-                    return Err(too_new(&format!("the index in {}", dir.display()), v, FORMAT));
-                }
-                if v == 0 {
-                    return Err(invalid());
-                }
-            }
-            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{} has no hinny manifest", dir.display()))),
-        }
         for line in text.lines().skip(1) {
             match line.split_once(' ') {
                 Some(("next", n)) if next_id.is_none() => next_id = Some(n.parse::<u64>().map_err(|_| invalid())?),
@@ -3547,13 +3495,9 @@ fn deletion_file(bitmap: &Bitmap) -> Vec<u8> {
     out
 }
 
-/// A segment's deletions from its file: the checksummed form, or the raw bitmap of an older
-/// version. None for anything else: a wrong length, header or checksum.
+/// Read the segment deletion bitmap after checking its length, header, and checksum.
 fn read_deletions(bytes: &[u8], docs: usize) -> Option<Bitmap> {
     let raw = docs.div_ceil(64) * 8;
-    if bytes.len() == raw {
-        return Some(Bitmap::from_bytes(bytes, docs));
-    }
     if bytes.len() != raw + 16 || &bytes[..8] != DEL_MAGIC || bytes[8..12] != DEL_VERSION.to_le_bytes() {
         return None;
     }

@@ -2,6 +2,11 @@
 
 All notable changes to Hinny are documented in this file.
 
+## Unreleased
+
+### Breaking changes
+- The engine uses new on-disk identifiers. Reindex data written by Hinny 0.4.0 or earlier into a new directory before upgrading, and rebuild read replicas from the new primary. Regenerate the macOS file-name index as well.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added

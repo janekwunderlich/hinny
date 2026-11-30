@@ -1,6 +1,4 @@
-//! Data written by earlier versions still reads: each directory in tests/fixtures was written by
-//! `examples/make_fixture.rs` at that version, and must stay readable (and writable on top of)
-//! by this one. A version that drops one changes what it promises (DESIGN.md, "Formats").
+//! Read, write, and validate the current on-disk formats.
 
 use std::path::{Path, PathBuf};
 
@@ -16,8 +14,8 @@ fn schema() -> Schema {
 }
 
 /// A copy, so tests never change the committed files.
-fn copy(fixture: &str, name: &str) -> PathBuf {
-    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(fixture);
+fn copy(name: &str) -> PathBuf {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/current");
     let to = std::env::temp_dir().join(format!("hinny-format-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&to);
     fn walk(from: &Path, to: &Path) {
@@ -92,46 +90,9 @@ fn check_as(dir: &Path, label: &str, extra: &[u64], schema: Schema) {
 }
 
 #[test]
-fn reads_v0_1() {
-    let dir = copy("v0.1", "read");
-    check(&dir, "as written by 0.1", &[]);
-    // A read-only snapshot needs no write access and changes nothing.
-    let before: Vec<_> = std::fs::read_dir(dir.join("docs")).unwrap().flatten().map(|e| (e.file_name(), e.metadata().unwrap().len())).collect();
-    let r = Index::open_read_only(&dir.join("docs"), 2).unwrap();
-    assert_eq!(r.versions().len(), 94);
-    drop(r);
-    let after: Vec<_> = std::fs::read_dir(dir.join("docs")).unwrap().flatten().map(|e| (e.file_name(), e.metadata().unwrap().len())).collect();
-    assert_eq!(before.len(), after.len());
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn reads_v0_2() {
-    let dir = copy("v0.2", "read2");
-    check(&dir, "as written by 0.2", &[]);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn reads_v0_3() {
-    let dir = copy("v0.3", "read3");
-    check(&dir, "as written by 0.3", &[]);
-    // Analyzers, a sparse field, and batches, the last ones only in the log.
-    let db = Database::open(&dir).unwrap();
-    let more = db.namespace("more", Schema::new().text_with("body", 1.0, hinny::Analyzer::english()).sparse("terms")).unwrap();
-    let mut keys: Vec<u64> = more.versions().into_keys().collect();
-    keys.sort_unstable();
-    assert_eq!(keys, (0..21).filter(|k| *k != 4 && *k != 5).collect::<Vec<_>>());
-    assert_eq!(more.query().text("run report").limit(30).run().unwrap().len(), 19, "stemmed");
-    let t2: Vec<u64> = more.query().sparse("terms", [("t2", 1.0)]).limit(30).run().unwrap().iter().map(|h| h.key).collect();
-    assert_eq!(t2, vec![20, 17, 14, 11, 8, 2], "by weight");
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn reads_v0_4() {
-    let dir = copy("v0.4", "read4");
-    check(&dir, "as written by 0.4", &[]);
+fn reads_current_format() {
+    let dir = copy("read4");
+    check(&dir, "as written by the fixture generator", &[]);
     let db = Database::open(&dir).unwrap();
     let more = db.namespace("more", Schema::new().text_with("body", 1.0, hinny::Analyzer::english()).sparse("terms")).unwrap();
     assert_eq!(more.query().text("run report").limit(30).run().unwrap().len(), 19, "stemmed");
@@ -165,8 +126,8 @@ fn reads_v0_4() {
 }
 
 #[test]
-fn writes_on_top_of_v0_1() {
-    let dir = copy("v0.1", "write");
+fn writes_on_top_of_current_fixture() {
+    let dir = copy("write");
     {
         let db = Database::open(&dir).unwrap();
         let ns = db.namespace("docs", schema()).unwrap();
@@ -188,90 +149,13 @@ fn writes_on_top_of_v0_1() {
 
 #[test]
 fn refuses_newer_formats() {
-    let dir = copy("v0.1", "newer");
+    let dir = copy("newer");
     let docs = dir.join("docs");
-    std::fs::write(docs.join("manifest"), "fugudb-index 99\nnext 5\nsegment 3\nsegment 4\n").unwrap();
+    std::fs::write(docs.join("manifest"), "hinny-index 99\nnext 5\nsegment 3\nsegment 4\n").unwrap();
     for e in [Index::open(&docs, 2).err().unwrap(), Index::open_read_only(&docs, 2).err().unwrap()] {
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
         assert!(e.to_string().contains("format 99, written by a newer hinny"), "{e}");
     }
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn upgrading_keeps_older_deletion_files_and_seals_the_manifest() {
-    // 0.3 wrote raw deletion bitmaps and an unchecked manifest. Writing on top seals the manifest
-    // and writes new deletions with checksums; the untouched raw files must keep reading.
-    let dir = copy("v0.3", "upgrade4");
-    let docs = dir.join("docs");
-    let raw: Vec<_> = std::fs::read_dir(&docs).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "del")).collect();
-    let db = Database::open(&dir).unwrap();
-    let ns = db.namespace("docs", schema()).unwrap();
-    let before = ns.versions().len();
-    let gone = *ns.versions().keys().next().unwrap();
-    ns.delete(gone).unwrap();
-    ns.flush().unwrap();
-    drop(ns);
-    let manifest = std::fs::read_to_string(docs.join("manifest")).unwrap();
-    assert!(manifest.starts_with("fugudb-index 7\n") && manifest.lines().last().unwrap().starts_with("crc32 "), "{manifest}");
-    let sealed = std::fs::read_dir(&docs).unwrap().flatten().filter(|e| std::fs::read(e.path()).is_ok_and(|b| b.starts_with(b"fugu-del"))).count();
-    assert!(sealed >= 1, "the new deletion is written with a checksum");
-    let still_raw = raw.iter().filter(|p| std::fs::read(p).is_ok_and(|b| !b.starts_with(b"fugu-del"))).count();
-    std::fs::remove_dir_all(docs.join("lock")).ok();
-    let ns = Database::open(&dir).unwrap().namespace("docs", schema()).unwrap();
-    assert_eq!(ns.versions().len(), before - 1);
-    assert!(ns.get(gone).is_none());
-    assert!(still_raw >= 1, "an untouched raw deletion file must have been read beside the sealed ones");
-    drop(ns);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 5,000 clustered vectors as 0.3 wrote them (segment format 7: the codes one after another and
-/// the rows in document order, which a search lays out in memory the first time): searched as
-/// they are, reported as written before there were checksums, and rewritten by a merge the way
-/// this version stores them, with the same answers.
-#[test]
-fn searches_clustered_vectors_written_by_0_3() {
-    // The fixture's vectors: 40 topics, and every 760th document the same vector again.
-    let clustered = |k: u64| -> Vec<f32> {
-        let t = k % 40;
-        (0..16u64).map(|i| (((t * 31 + i * 17) % 23) as f32 - 11.0) / 11.0 + (((k * 7 + i * 13) % 19) as f32 - 9.0) / 60.0).collect()
-    };
-    let dir = copy("v0.3-vectors", "vectors3");
-    let db = Database::open(&dir).unwrap();
-    let ns = db.namespace("vecs", Schema::new().int("n").vector(16)).unwrap();
-    assert_eq!(ns.versions().len(), 4998, "two deleted");
-    let probes: Vec<u64> = (0..5000).step_by(97).collect();
-    let nearest = || -> Vec<Vec<u64>> { probes.iter().map(|&k| ns.query().vector(clustered(k)).limit(5).run().unwrap().iter().map(|h| h.key).collect()).collect() };
-    let before = nearest();
-    // What it finds is as near as the five nearest of every live document, compared one by one.
-    let unit = |k: u64| -> Vec<f32> {
-        let v = clustered(k);
-        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        v.iter().map(|x| x / n).collect()
-    };
-    let dist = |a: &[f32], k: u64| -> f32 { a.iter().zip(unit(k)).map(|(x, y)| (x - y) * (x - y)).sum() };
-    for (&k, hits) in probes.iter().zip(&before) {
-        let q = unit(k);
-        let mut all: Vec<f32> = (0..5000).filter(|d| *d != 7 && *d != 4999).map(|d| dist(&q, d)).collect();
-        all.sort_by(f32::total_cmp);
-        let found: Vec<f32> = hits.iter().map(|&h| dist(&q, h)).collect();
-        assert_eq!(hits.len(), 5);
-        assert!(found.iter().zip(&all).all(|(f, a)| (f - a).abs() < 1e-4) && !hits.contains(&7) && !hits.contains(&4999), "{k}: {hits:?} at {found:?}, the nearest at {:?}", &all[..5]);
-    }
-    let s = ns.stats();
-    assert!(s.vector_caches == 1 && s.vector_cache_bytes > 5000, "a format 7 segment is laid out in memory: {s:?}");
-    let v = ns.verify().unwrap();
-    assert_eq!((v.segments, v.unchecked_segments), (0, 1));
-    // Rewritten: stored as a search reads it, with checksums.
-    ns.optimize().unwrap();
-    assert_eq!(nearest(), before);
-    let s = ns.stats();
-    assert_eq!((s.segments, s.vector_caches, s.vector_cache_bytes), (1, 0, 0));
-    let v = ns.verify().unwrap();
-    assert_eq!((v.segments, v.unchecked_segments), (1, 0));
-    drop(ns);
-    drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -301,18 +185,18 @@ fn head(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap().lines().next().unwrap().to_string()
 }
 
-/// A namespace written by 0.3 takes a named vector field: its old segments and the new ones,
+/// A single-vector namespace takes a named vector field: its old segments and the new ones,
 /// with and without the new field's vectors, read and merge, and it reads as before.
 #[test]
-fn a_v0_3_namespace_takes_a_named_vector() {
-    let dir = copy("v0.3", "named");
+fn a_namespace_takes_a_named_vector() {
+    let dir = copy("named");
     let docs = dir.join("docs");
     let more = || schema().vector_named_with("image", 4, Metric::Dot);
     let image = |k: u64| vec![1.0 + k as f32 / 100.0, 0.5, -0.25, (k % 3) as f32];
     {
         let db = Database::open(&dir).unwrap();
         let ns = db.namespace("docs", more()).unwrap();
-        assert_eq!(head(&docs.join("manifest")), "fugudb-index 9", "two vector fields");
+        assert_eq!(head(&docs.join("manifest")), "hinny-index 9", "two vector fields");
         assert_eq!(file_version(logs(&docs).last().unwrap(), 8), 9, "a log of their format");
         ns.upsert(Document::new(500).text("title", "New").text("body", "written by this version word3").int("year", 2500).vector(vector(500)).vector_named("image", image(500))).unwrap();
         ns.upsert(Document::new(501).text("title", "Pictured").text("body", "only an image word3").int("year", 2501).vector_named("image", image(501))).unwrap();
@@ -326,7 +210,7 @@ fn a_v0_3_namespace_takes_a_named_vector() {
         assert_eq!((v.segments, v.unchecked_segments), (1, 0));
     }
     let schema_file = std::fs::read_to_string(docs.join("schema")).unwrap();
-    assert!(schema_file.starts_with("fugudb schema 6\n") && schema_file.contains("\nvector 8\nvectorfield 4 dot image\n"), "{schema_file}");
+    assert!(schema_file.starts_with("hinny schema 6\n") && schema_file.contains("\nvector 8\nvectorfield 4 dot image\n"), "{schema_file}");
     // A schema without the new field no longer opens it.
     assert_eq!(Database::open(&dir).unwrap().namespace("docs", schema()).err().unwrap().kind(), std::io::ErrorKind::InvalidInput);
     {
@@ -360,24 +244,24 @@ fn formats_by_vector_fields() {
     };
     let header = |at: &Path| -> [u8; 8] { std::fs::read(&named_files(at, ".swt")[0]).unwrap()[192..200].try_into().unwrap() };
     let cosine = write("cosine", Schema::new().text("body", 1.0).vector(3), Document::new(1).text("body", "a").vector(vec![1.0, 2.0, 3.0]));
-    assert_eq!((head(&cosine.join("manifest")).as_str(), segment_versions(&cosine), head(&cosine.join("schema")).as_str()), ("fugudb-index 7", vec![8], "fugudb schema 2"));
+    assert_eq!((head(&cosine.join("manifest")).as_str(), segment_versions(&cosine), head(&cosine.join("schema")).as_str()), ("hinny-index 7", vec![8], "hinny schema 2"));
     assert_eq!(file_version(logs(&cosine).last().unwrap(), 8), 7);
     assert_eq!(header(&cosine), [0; 8], "no extension directory");
     let dot = write("dot", Schema::new().text("body", 1.0).vector_with(3, Metric::Dot), Document::new(1).text("body", "a").vector(vec![1.0, 2.0, 3.0]));
-    assert_eq!((head(&dot.join("manifest")).as_str(), segment_versions(&dot), head(&dot.join("schema")).as_str()), ("fugudb-index 8", vec![9], "fugudb schema 5"));
+    assert_eq!((head(&dot.join("manifest")).as_str(), segment_versions(&dot), head(&dot.join("schema")).as_str()), ("hinny-index 8", vec![9], "hinny schema 5"));
     assert_eq!(file_version(logs(&dot).last().unwrap(), 8), 7, "a log of one field is as it was, whatever the metric");
     assert_eq!(header(&dot), [0; 8]);
     // One named field alone: the index is as one of a default vector's (the name is the
     // schema's).
     let one = write("one", Schema::new().vector_named("v", 3), Document::new(1).vector_named("v", vec![1.0, 2.0, 3.0]));
-    assert_eq!((head(&one.join("manifest")).as_str(), segment_versions(&one), head(&one.join("schema")).as_str()), ("fugudb-index 7", vec![8], "fugudb schema 6"));
+    assert_eq!((head(&one.join("manifest")).as_str(), segment_versions(&one), head(&one.join("schema")).as_str()), ("hinny-index 7", vec![8], "hinny schema 6"));
     // Several fields.
     let several = || Schema::new().text("body", 1.0).vector(3).vector_named_with("title vec", 2, Metric::Dot);
     let first = write("several", several(), Document::new(1).text("body", "a").vector(vec![1.0, 2.0, 3.0]));
     let manifest = std::fs::read_to_string(first.join("manifest")).unwrap();
-    assert!(manifest.starts_with("fugudb-index 9\n") && manifest.contains("\nvectors cosine dot\n"), "{manifest}");
+    assert!(manifest.starts_with("hinny-index 9\n") && manifest.contains("\nvectors cosine dot\n"), "{manifest}");
     assert_eq!(segment_versions(&first), vec![8], "the first field's vectors alone");
-    assert_eq!(std::fs::read_to_string(first.join("schema")).unwrap(), "fugudb schema 6\ntext 1 plain body\nvector 3\nvectorfield 2 dot title vec\n");
+    assert_eq!(std::fs::read_to_string(first.join("schema")).unwrap(), "hinny schema 6\ntext 1 plain body\nvector 3\nvectorfield 2 dot title vec\n");
     assert_eq!(file_version(logs(&first).last().unwrap(), 8), 9);
     write("several", several(), Document::new(2).text("body", "b").vector_named("title vec", vec![1.0, 2.0]));
     assert_eq!(segment_versions(&first), vec![8, 10]);
@@ -389,7 +273,7 @@ fn formats_by_vector_fields() {
     drop(ns);
     // A build that reads up to format 8 refuses these by number; this one refuses anything
     // past 9.
-    std::fs::write(first.join("manifest"), "fugudb-index 10\nnext 5\n").unwrap();
+    std::fs::write(first.join("manifest"), "hinny-index 10\nnext 5\n").unwrap();
     assert!(Index::open_read_only(&first, 1).err().unwrap().to_string().contains("format 10, written by a newer hinny"));
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();

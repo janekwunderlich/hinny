@@ -152,7 +152,6 @@ fn stored_text_and_snippets() {
     let h = &bare.query().text("lease").run().unwrap()[0];
     assert!(h.text.is_empty() && h.snippet.is_none());
     drop(bare);
-    assert!(db.namespace("odd", Schema::new().text("body", 1.0).string("_fugu.text.0")).is_err());
     drop(ns);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -387,9 +386,9 @@ fn float_attributes() {
         ns.flush().unwrap();
     }
     // The schema as written says it has a float; a namespace without one is as before.
-    assert!(std::fs::read_to_string(dir.join("docs").join("schema")).unwrap().starts_with("fugudb schema 3\n"));
+    assert!(std::fs::read_to_string(dir.join("docs").join("schema")).unwrap().starts_with("hinny schema 3\n"));
     db.namespace("plain", Schema::new().text("body", 1.0).int("year")).unwrap();
-    assert!(std::fs::read_to_string(dir.join("plain").join("schema")).unwrap().starts_with("fugudb schema 2\n"));
+    assert!(std::fs::read_to_string(dir.join("plain").join("schema")).unwrap().starts_with("hinny schema 2\n"));
     // Reopened with the same schema; a float can't become an integer.
     assert!(db.namespace("docs", Schema::new().text("body", 1.0).int("at").int("score").string("kind")).is_err());
     let ns = db.namespace("docs", schema()).unwrap();
@@ -517,7 +516,7 @@ fn tags() {
         check("merged");
     }
     // The schema as written says it has tags, and the namespace opens as it is.
-    assert!(std::fs::read_to_string(dir.join("notes").join("schema")).unwrap().starts_with("fugudb schema 4\n"));
+    assert!(std::fs::read_to_string(dir.join("notes").join("schema")).unwrap().starts_with("hinny schema 4\n"));
     assert!(db.namespace("notes", Schema::new().text("body", 1.0).string("labels").string("owner").vector(2)).is_err());
     let ns = db.open_namespace("notes").unwrap();
     assert_eq!(ns.count(Some(&attr("labels").has_any(["tax", "family"]))), 4);

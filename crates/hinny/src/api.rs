@@ -39,10 +39,6 @@ use crate::segment::MAX_FIELDS;
 use crate::snippet::{Snippet, snippet_analyzed};
 use crate::vector::Metric;
 
-/// Stored text is the index's (`Index::store_text`, in blob files). Before 0.2 it was string
-/// attributes with this prefix, still read; so attribute names can't start with `_fugu.`.
-const STORED: &str = crate::segment::LEGACY_TEXT;
-
 // MARK: Schemas
 
 /// One of a schema's vector fields: its name (`""` for the default vector, `Schema::vector`),
@@ -269,7 +265,7 @@ impl Schema {
         let metric = self.vector.map(|_| self.metric).filter(|m| *m != Metric::Cosine);
         let named = self.vectors.iter().any(|f| !f.name.is_empty());
         let version = if named { 6 } else if metric.is_some() { 5 } else if has(Kind::Tags) { 4 } else if has(Kind::Float) { 3 } else { 2 };
-        let mut s = format!("fugudb schema {version}\n");
+        let mut s = format!("hinny schema {version}\n");
         for ((n, b), a) in self.text.iter().zip(self.analyzers()) {
             s.push_str(&format!("text {b} {} {n}\n", a.code()));
         }
@@ -302,8 +298,8 @@ impl Schema {
         let mut lines = text.lines();
         // 1: text fields without an analyzer (plain). 2: "text BOOST ANALYZER NAME". 3: float
         // attributes. 4: tags. 5: "vector DIMS METRIC". 6: "vectorfield DIMS METRIC NAME".
-        let version = lines.next()?.strip_prefix("fugudb schema ")?.parse::<u32>().ok()?;
-        if !(1..=6).contains(&version) {
+        let version = lines.next()?.strip_prefix("hinny schema ")?.parse::<u32>().ok()?;
+        if !(2..=6).contains(&version) {
             return None;
         }
         for line in lines {
@@ -322,7 +318,7 @@ impl Schema {
                     continue;
                 }
             }
-            if version >= 2 && line.starts_with("text ") {
+            if line.starts_with("text ") {
                 let mut it = line.splitn(4, ' ');
                 let (_, b, a, n) = (it.next()?, it.next()?, it.next()?, it.next()?);
                 s = s.text_with(n, b.parse().ok()?, Analyzer::from_code(a)?);
@@ -339,7 +335,6 @@ impl Schema {
             }
             let mut it = line.splitn(3, ' ');
             match (it.next()?, it.next(), it.next()) {
-                ("text", Some(b), Some(n)) => s = s.text_with(n, b.parse().ok()?, Analyzer::PLAIN),
                 ("int", Some(n), None) => s.attrs.push((n.to_string(), Kind::Int)),
                 ("string", Some(n), None) => s.attrs.push((n.to_string(), Kind::Str)),
                 ("vector", _, _) if s.vector.is_some() => return None,
@@ -411,12 +406,6 @@ impl Database {
         // only for weights that can't subtract.
         if let Some((n, b)) = schema.text.iter().find(|(_, b)| !b.is_finite() || *b < 0.0) {
             return Err(Error::new(ErrorKind::InvalidInput, format!("field {n:?} has a boost of {b}; boosts are finite and at least 0")));
-        }
-        if let Some((n, _)) = schema.attrs.iter().find(|(n, _)| n.starts_with("_fugu.")) {
-            return Err(Error::new(ErrorKind::InvalidInput, format!("attribute names can't start with \"_fugu.\" ({n:?})")));
-        }
-        if let Some(f) = schema.vectors.iter().find(|f| f.name.starts_with("_fugu.")) {
-            return Err(Error::new(ErrorKind::InvalidInput, format!("vector field names can't start with \"_fugu.\" ({:?})", f.name)));
         }
         let dir = self.dir.join(name);
         let file = dir.join("schema");
@@ -583,7 +572,7 @@ impl Snapshot {
     }
 
     pub fn get(&self, key: u64) -> Option<Vec<(String, Value)>> {
-        Some(without_legacy_text(self.view.get(key)?))
+        self.view.get(key)
     }
 
     pub fn text(&self, key: u64) -> Option<Vec<(String, String)>> {
@@ -892,7 +881,7 @@ fn stored_document(schema: &Schema, view: &View, key: u64) -> Option<StoredDocum
             (false, None) => {}
         }
     }
-    Some(StoredDocument { key, version: whole.version, attributes: without_legacy_text(whole.attrs), text: named(schema, whole.text), vector, vectors })
+    Some(StoredDocument { key, version: whole.version, attributes: whole.attrs, text: named(schema, whole.text), vector, vectors })
 }
 
 impl Namespace {
@@ -1026,7 +1015,7 @@ impl Namespace {
             }
         }
         d.texts.extend(patch.texts.iter().cloned());
-        d.attrs = without_legacy_text(whole.attrs).into_iter().filter(|(n, _)| !gone(n) && !patch.attrs.iter().any(|(p, _)| p == n)).collect();
+        d.attrs = whole.attrs.into_iter().filter(|(n, _)| !gone(n) && !patch.attrs.iter().any(|(p, _)| p == n)).collect();
         d.attrs.extend(patch.attrs.iter().cloned());
         // Each vector field's: the patch's, none if it takes it away, else the document's.
         let mut stored = whole.vectors.into_iter();
@@ -1155,8 +1144,7 @@ impl Namespace {
 
     /// A document's attributes, if it exists.
     pub fn get(&self, key: u64) -> Option<Vec<(String, Value)>> {
-        let attrs = self.index.view().get(key)?;
-        Some(without_legacy_text(attrs))
+        self.index.view().get(key)
     }
 
     /// A document's stored text, by field (fields without text left out).
@@ -1868,7 +1856,6 @@ impl<'a> Query<'a> {
                 // Text only when it's wanted: it's read from a blob file and decompressed. The item
                 // is looked up once for both.
                 let (attributes, texts) = stop.run(|| index.hydrate(key, self.with_text || self.snippet > 0).unwrap_or_default())?;
-                let attributes = without_legacy_text(attributes);
                 let stored = named(schema, texts);
                 let snippet = if self.snippet == 0 { None } else { best_snippet(schema, index.analyzers(), &stored, &weights, self.snippet, &stop)? };
                 let vector_score = one.and_then(|i| vector_scores.get(i).copied().flatten());
@@ -1896,11 +1883,6 @@ impl<'a> Query<'a> {
 
 /// A result before it's read: (key, score, text score, each searched vector field's score).
 type Scored = (u64, f32, Option<f32>, Vec<Option<f32>>);
-
-/// Attributes without the text that segments from before blob files kept among them.
-fn without_legacy_text(attrs: Vec<(String, Value)>) -> Vec<(String, Value)> {
-    attrs.into_iter().filter(|(n, _)| !n.starts_with(STORED)).collect()
-}
 
 /// Stored text by field name, in schema order, fields without text left out.
 fn named(schema: &Schema, texts: Option<Vec<String>>) -> Vec<(String, String)> {

@@ -119,7 +119,7 @@ impl Primary {
                     if listing && response.status().is_success() && taps.incompatible.load(Ordering::SeqCst) {
                         let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
                         let mut listing: Value = serde_json::from_slice(&body).unwrap();
-                        let manifest = "fugudb-index 99\n";
+                        let manifest = "hinny-index 99\n";
                         listing["manifest"] = json!(manifest);
                         listing["state"] = json!(hinny_replica::state(listing["schema"].as_str().unwrap(), manifest.as_bytes()));
                         return axum::Json(listing).into_response();
