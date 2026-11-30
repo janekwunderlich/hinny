@@ -96,6 +96,15 @@ jobs:
               *) echo "crates.io returned HTTP $status for $crate $version" >&2; exit 1 ;;
             esac
           done
+      - name: Run the quickstart against the published crate
+        env:
+          RELEASE_TAG: ${{ inputs.crates_tag || github.ref_name }}
+        run: |
+          cargo new --vcs none "$RUNNER_TEMP/hinny-consumer"
+          cp crates/hinny/examples/quickstart.rs "$RUNNER_TEMP/hinny-consumer/src/main.rs"
+          cd "$RUNNER_TEMP/hinny-consumer"
+          cargo add --registry crates-io "hinny@=${RELEASE_TAG#v}"
+          cargo run --locked
 
   github-release:
     if: startsWith(github.ref, 'refs/tags/v') && !inputs.crates_tag
