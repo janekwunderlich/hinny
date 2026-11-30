@@ -5,7 +5,7 @@ import { ExternalLink, Link } from '#/components/Link'
 import { H2, Item, List, P, Strong } from '#/components/Prose'
 import { DataTable } from '#/components/Table'
 import { focus, link } from '#/components/styles'
-import { FROM_SOURCE, GITHUB_URL } from '#/data/site'
+import { INSTALL_TABS, GITHUB_URL } from '#/data/site'
 import type { Post } from './index'
 import { Blocks, Cover } from './parts'
 
@@ -172,14 +172,14 @@ function Body() {
 
       <H2 id="packages">Installing 0.4.0</H2>
       <P>
-        Build the language bindings from the release tag with Rust 1.89 or later. Python users can use uv or pip with Python 3.11 or later.
+        On Python 3.11 or later, install Hinny from PyPI with uv or pip. Prebuilt wheels are available for macOS and Linux on Intel and ARM64. The Rust and Node.js examples build from the release tag.
         For the standalone server or C library, download the archive for your platform from the{' '}
         <ExternalLink href={`${GITHUB_URL}/releases/tag/v0.4.0`} {...stylex.props(link.inline, focus.ring)}>
           GitHub release
         </ExternalLink>.
       </P>
-      <Figure wide caption="Building Hinny from the v0.4.0 tag.">
-        <CodeTabs tabs={FROM_SOURCE} />
+      <Figure wide caption="Installing Hinny 0.4.0.">
+        <CodeTabs tabs={INSTALL_TABS} />
       </Figure>
 
       <H2 id="upgrading">Compatibility and upgrading</H2>

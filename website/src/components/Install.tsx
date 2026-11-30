@@ -1,22 +1,15 @@
 import * as stylex from '@stylexjs/stylex'
 import { useRef, useState } from 'react'
-import { FROM_SOURCE, GITHUB_URL, INSTALL, RELEASED, UNRELEASED } from '#/data/site'
+import { GITHUB_URL, INSTALL, INSTALL_TABS } from '#/data/site'
 import { colors, fonts, radii, sizes, space, type } from '../tokens.stylex'
 import { Chevron, button } from './Button'
-import { CodeTabs, Copy, InlineCode } from './CodeBlock'
+import { CodeTabs, Copy } from './CodeBlock'
 import { ExternalLink, Link } from './Link'
-import { Callout, P, Strong } from './Prose'
+import { P } from './Prose'
 import { Segmented } from './Segmented'
-import { focus, link, text } from './styles'
-
-/* Everything the site says about installing Hinny. It all follows RELEASED in data/site.ts:
-   until packages are published there is no install command anywhere, only the statement that the
-   alpha builds from source, and the docs' steps for doing that. */
 
 const styles = stylex.create({
   actions: { display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: space.x3 },
-  status: { display: 'inline-flex', alignItems: 'center', gap: space.x2 },
-  ring: { flexShrink: 0, width: '7px', height: '7px', borderWidth: '1.5px', borderStyle: 'solid', borderColor: 'currentColor', borderRadius: '50%' },
   install: { display: 'grid', justifyItems: 'center', gap: space.x3, maxWidth: '100%' },
   command: {
     display: 'inline-flex',
@@ -36,12 +29,10 @@ const styles = stylex.create({
   dollar: { color: colors.muted, userSelect: 'none' },
 })
 
-/** The home page's actions. Before packages are published: the docs and the benchmarks, and a
- * line saying the alpha builds from source. After: the install command above them. */
 export function PrimaryAction() {
   return (
     <>
-      {RELEASED && <InstallCommand />}
+      <InstallCommand />
       <div {...stylex.props(styles.actions)}>
         <Link to="/docs" {...button('primary')}>
           Read the docs
@@ -58,31 +49,17 @@ export function PrimaryAction() {
           </Link>
         )}
       </div>
-      {!RELEASED && (
-        <p {...stylex.props(text.meta, styles.status)}>
-          <span aria-hidden="true" {...stylex.props(styles.ring)} />
-          {GITHUB_URL ? (
-            <ExternalLink href={GITHUB_URL} {...stylex.props(link.quiet, focus.ring)}>
-              {UNRELEASED} · v0.4.0
-            </ExternalLink>
-          ) : (
-            UNRELEASED
-          )}
-        </p>
-      )}
     </>
   )
 }
 
-/** The install command for one language at a time, with a copy button. Only rendered once
- * RELEASED is true. */
 function InstallCommand() {
   const [current, setCurrent] = useState<string>(INSTALL[0].name)
   const ref = useRef<HTMLElement>(null)
   const chosen = INSTALL.find((t) => t.name === current) ?? INSTALL[0]
   return (
     <div {...stylex.props(styles.install)}>
-      <Segmented label="Language" options={INSTALL.map((t) => ({ id: t.name, name: t.name }))} value={current} onChange={setCurrent} />
+      <Segmented label="Python installer" options={INSTALL.map((t) => ({ id: t.name, name: t.name }))} value={current} onChange={setCurrent} />
       <div {...stylex.props(styles.command)}>
         <code {...stylex.props(styles.code)}>
           <span {...stylex.props(styles.dollar)}>$ </span>
@@ -94,35 +71,11 @@ function InstallCommand() {
   )
 }
 
-/** The docs' install section: the commands once released, the state of things until then. */
 export function InstallNotes() {
-  if (!RELEASED) {
-    return (
-      <>
-        <Callout>
-          <P>
-            <Strong>{UNRELEASED}.</Strong> Hinny is an alpha (v0.4.0): APIs and file formats can still change. The <InlineCode>hinny</InlineCode> packages on crates.io, PyPI, and npm are empty <InlineCode>0.0.1</InlineCode> placeholders. Build from{' '}
-            {GITHUB_URL ? (
-              <ExternalLink href={GITHUB_URL} {...stylex.props(link.inline, focus.ring)}>
-                the GitHub repository
-              </ExternalLink>
-            ) : (
-              'source'
-            )}
-            .
-          </P>
-        </Callout>
-        <P>
-          Requires Rust 1.89+. Python wheels build on macOS and Linux for Python 3.11+. The repo also includes the Node.js addon (<InlineCode>bindings/node</InlineCode>), the C library (<InlineCode>crates/hinny-c</InlineCode>, <InlineCode>hinny.h</InlineCode>), and the optional HTTP server (<InlineCode>crates/hinny-server</InlineCode>). MIT or Apache-2.0.
-        </P>
-        <CodeTabs tabs={FROM_SOURCE} />
-      </>
-    )
-  }
   return (
     <>
-      <P>Wheels build for macOS and Linux on Python 3.11+. Dual-licensed under MIT or Apache-2.0.</P>
-      <CodeTabs tabs={INSTALL.map((t) => ({ name: t.name, code: t.command }))} />
+      <P>Install Hinny from PyPI with Python 3.11 or later. Wheels are available for macOS and Linux on x86_64 and ARM64. The Rust and Node.js examples build from the release tag and require Rust 1.89 or later.</P>
+      <CodeTabs tabs={INSTALL_TABS} />
     </>
   )
 }

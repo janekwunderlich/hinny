@@ -10,7 +10,7 @@ import { Link } from '#/components/Link'
 import { Hinny } from '#/components/Mascot'
 import { EngineCards } from '#/components/Topology'
 import { a11y, focus, frame, link, text } from '#/components/styles'
-import { ANNOUNCE, RELEASED, SITE_URL, UNRELEASED } from '#/data/site'
+import { ANNOUNCE, SITE_URL } from '#/data/site'
 import { posts } from '#/news'
 import { colors, media, radii, sizes, space, type } from '../tokens.stylex'
 
@@ -156,16 +156,16 @@ function Home() {
         </h2>
         <div {...stylex.props(styles.startCards)}>
           <div {...stylex.props(styles.card)}>
-            <h3 {...stylex.props(text.h3)}>{RELEASED ? 'Install in one command' : 'Build from source'}</h3>
+            <h3 {...stylex.props(text.h3)}>Install in one command</h3>
             <p {...stylex.props(text.body)}>
-              {RELEASED ? 'Install from crates.io, PyPI, or npm, run a query in five lines, and read how the storage engine works.' : 'Clone the repo, run a query in five lines, and read how the storage engine works.'}
+              Install the Python package from PyPI and run your first query.
             </p>
             <ul {...stylex.props(styles.checks)}>
               {[
                 'In-process on memory-mapped local files',
                 'Rust, Python, Node.js, C, plus optional HTTP server',
                 'Dual-licensed MIT / Apache-2.0',
-                RELEASED ? 'Published on crates.io, PyPI, and npm' : UNRELEASED,
+                'Python wheels for macOS and Linux',
               ].map((c) => (
                 <li key={c} {...stylex.props(styles.check)}>
                   <Tick />

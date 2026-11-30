@@ -116,7 +116,7 @@ Everything the site says about availability comes from three constants in `src/d
 
 | Constant | Now | What it does |
 |---|---|---|
-| `RELEASED` | `false` | While false (the alpha), the home page, the docs and every post say "Alpha: builds from source", and the docs show how to build it from the repository. Set it to `true` once packages are published and they show `pip install hinny` and `cargo add hinny`. |
+| `RELEASED` | `true` | Python packages are available on PyPI. `INSTALL` supplies the homepage uv and pip commands, and `INSTALL_TABS` also includes the Rust and Node.js source installs for the docs and release article. |
 | `GITHUB_URL` | `https://github.com/janekwunderlich/hinny` | The link in the top bar, the footer and the docs. Empty hides every GitHub link. |
 | `DOMAIN` | `hinny.dev` | Used for absolute URLs (the share image). |
 
