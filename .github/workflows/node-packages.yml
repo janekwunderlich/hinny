@@ -12,6 +12,10 @@ permissions:
   contents: read
 
 jobs:
+  performance:
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/performance.yml
+
   build:
     strategy:
       fail-fast: false
@@ -59,7 +63,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [build, performance]
     runs-on: ubuntu-24.04
     environment:
       name: npm

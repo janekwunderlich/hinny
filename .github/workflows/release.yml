@@ -11,6 +11,10 @@ permissions:
   contents: read
 
 jobs:
+  performance:
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/performance.yml
+
   binaries:
     strategy:
       fail-fast: false
@@ -55,6 +59,7 @@ jobs:
           if-no-files-found: error
 
   crates-io:
+    needs: performance
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     environment:

@@ -17,6 +17,10 @@ env:
   MATURIN_VERSION: "1.15.0"
 
 jobs:
+  performance:
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/performance.yml
+
   macos:
     runs-on: macos-15  # Apple silicon; Intel is cross-compiled
     strategy:
@@ -137,7 +141,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: dist
+    needs: [dist, performance]
     runs-on: ubuntu-latest
     environment:
       name: pypi

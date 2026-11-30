@@ -1,0 +1,39 @@
+name: Release performance
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/hinny/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/compare-query-bench.py'
+      - '.github/workflows/performance.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select previous release
+        run: |
+          baseline=$(git describe --first-parent --tags --abbrev=0 --match 'v[0-9]*' HEAD^)
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$baseline"
+          echo "Comparing $(git rev-parse --short HEAD) with $baseline" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build the same workload against both engines
+        run: |
+          cp crates/hinny/examples/query_bench.rs "$RUNNER_TEMP/baseline/crates/hinny/examples/query_bench.rs"
+          (cd "$RUNNER_TEMP/baseline" && cargo build --locked --release -p hinny --example query_bench)
+          cargo build --locked --release -p hinny --example query_bench
+      - name: Compare query latency
+        run: python3 scripts/compare-query-bench.py "$RUNNER_TEMP/baseline/target/release/examples/query_bench" target/release/examples/query_bench
+      - name: Check vector recall and latency at one million vectors
+        if: github.event_name != 'pull_request'
+        run: cargo test --locked --release -p hinny --test scale -- --ignored --nocapture

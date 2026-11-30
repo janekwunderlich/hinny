@@ -394,3 +394,9 @@ Candidate depth affects min–max normalization asymmetrically: deeper text list
 | `200 / 400` | `0.369 · 0.56 ms` | 0.906 | 0.880 | 0.352 |
 
 *Neither z-score scaling nor query-adaptive weights beat a fixed weight across all datasets. Note that hybrid is not universally superior: on SciFact, where the embedding model is strong in-domain, dense vectors alone outperform every `0.5` hybrid configuration.*
+
+## Release performance checks
+
+GitHub Actions builds the same query benchmark against the candidate and the previous release on one Ubuntu runner. Each build runs three times in alternating order against 200,000 generated documents with a fixed seed. The job reports the median p50 for each of 12 combinations of filter selectivity, sort order, and result limit. A case fails when its latency increases by both 20% and 0.05 ms.
+
+The comparison runs on engine pull requests and before publication. Release jobs also run the million-vector test, which checks recall@10 and search latency relative to an exact scan, including after deletions. Rust, Python, and Node publishing jobs require the performance checks to pass.
