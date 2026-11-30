@@ -25,6 +25,8 @@ class HinnyTest(unittest.TestCase):
         ])
 
     def tearDown(self):
+        self.ns = None
+        self.db = None
         self.dir.cleanup()
 
     def keys(self, hits):
@@ -447,6 +449,7 @@ os._exit(0)
         self.ns.set_limits(max_batch_bytes=1 << 30)
         self.ns.upsert(9, text={"title": "x" * 500})
         self.assertTrue(self.ns.stats()["flushing"])
+        self.ns.flush()
 
     def test_language(self):
         ns = self.db.namespace("en", text="body", language="english")
@@ -722,6 +725,8 @@ class NamedVectorsTest(unittest.TestCase):
         self.ns.upsert_many(docs)
 
     def tearDown(self):
+        self.ns = None
+        self.db = None
         self.dir.cleanup()
 
     def keys(self, hits):
