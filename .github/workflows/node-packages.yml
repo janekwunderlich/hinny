@@ -1,15 +1,23 @@
 # Builds the Node.js native addon for macOS (arm64, x86_64) and Linux (x86_64, aarch64 glibc),
-# runs the Node test suite on each native runner, and publishes the platform packages + main `hinny`
-# package to npm on `v*` or `node-v*` tags. See bindings/node/RELEASING.md.
+# runs the Node test suite on native runners, and publishes all four binaries in the `hinny`
+# package. See bindings/node/RELEASING.md.
 name: Node packages
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing v<version> or node-v<version> tag to publish (empty builds only)
+        required: false
+        type: string
   push:
     tags: ["v*", "node-v*"]
 
 permissions:
   contents: read
+
+env:
+  SOURCE_REF: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
 
 jobs:
   build:
@@ -32,6 +40,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REF }}
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -58,7 +68,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.release_tag != ''
     needs: build
     runs-on: ubuntu-24.04
     environment:
@@ -69,15 +79,19 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REF }}
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: https://registry.npmjs.org
-          cache: npm
-          cache-dependency-path: bindings/node/package-lock.json
-      - name: Install devDependencies
+      - name: Check release tag against package version
         working-directory: bindings/node
-        run: npm ci
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          [[ "$RELEASE_TAG" == "v$version" || "$RELEASE_TAG" == "node-v$version" ]]
       - uses: actions/download-artifact@v4
         with:
           path: bindings/node/artifacts
@@ -89,8 +103,27 @@ jobs:
           cp artifacts/node-addon-x86_64-unknown-linux-gnu/native.js ./native.js
           find artifacts -name '*.node' -exec cp {} ./ \;
           ls -lh *.node native.js
-      - name: Publish hinny
+      - name: Pack and test the release
         working-directory: bindings/node
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --provenance --access public
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP"
+          consumer=$(mktemp -d)
+          cd "$consumer"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$RUNNER_TEMP"/hinny-*.tgz
+          for platform in darwin-arm64 darwin-x64 linux-arm64-gnu linux-x64-gnu; do
+            test -s "node_modules/hinny/hinny.$platform.node"
+          done
+          node <<'JS'
+          const assert = require('node:assert/strict')
+          const { Database } = require('hinny')
+          const db = new Database('data')
+          const docs = db.namespace('docs', { text: 'body' })
+          docs.upsert({ key: 1, text: 'lease renewal' })
+          assert.deepEqual(docs.query({ text: 'lease' }).map(hit => hit.key), [1n])
+          docs.close()
+          db.close()
+          JS
+      - name: Publish verified tarball with npm trusted publishing
+        working-directory: bindings/node
+        run: npm publish "$RUNNER_TEMP"/hinny-*.tgz --provenance --access public
