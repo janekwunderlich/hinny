@@ -20,6 +20,12 @@ env:
   SOURCE_REF: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
 
 jobs:
+  performance:
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.release_tag != ''
+    uses: ./.github/workflows/performance.yml
+    with:
+      release_tag: ${{ inputs.release_tag || '' }}
+
   build:
     strategy:
       fail-fast: false
@@ -69,7 +75,7 @@ jobs:
 
   publish:
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.release_tag != ''
-    needs: build
+    needs: [build, performance]
     runs-on: ubuntu-24.04
     environment:
       name: npm

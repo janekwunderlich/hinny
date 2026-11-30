@@ -16,6 +16,12 @@ permissions:
   contents: read
 
 jobs:
+  performance:
+    if: startsWith(github.ref, 'refs/tags/') || inputs.crates_tag != ''
+    uses: ./.github/workflows/performance.yml
+    with:
+      release_tag: ${{ inputs.crates_tag || '' }}
+
   binaries:
     if: ${{ !inputs.crates_tag }}
     strategy:
@@ -61,6 +67,7 @@ jobs:
           if-no-files-found: error
 
   crates-io:
+    needs: performance
     if: startsWith(github.ref, 'refs/tags/v') || inputs.crates_tag != ''
     # Cargo verifies the macOS-only hinny-names crate before uploading it.
     runs-on: macos-15

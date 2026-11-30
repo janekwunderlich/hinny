@@ -1,7 +1,7 @@
 import type { LinkProps } from '@tanstack/react-router'
 
 /* The site's navigation, as data. The top bar, the phone menu and the footer are drawn from
-   these two lists, so a new page (a product page, pricing) is added here and nowhere else.
+   these two lists, so a new page is added here and nowhere else.
    website/README.md, "Adding a product", shows what the lists look like with a second product. */
 
 /** A link to a page of this site, with an optional anchor and a line of description. */

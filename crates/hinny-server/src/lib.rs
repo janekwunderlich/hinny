@@ -1,5 +1,5 @@
 //! A hinny database directory, served over HTTP: the routes `router` builds, in the JSON the C
-//! interface speaks (`hinny_json`). The first step toward a hosted hinny; one process owns the
+//! interface speaks (`hinny_json`). One process owns the
 //! directory and takes every write.
 //!
 //! Replicas copy it: the primary lists each namespace's files (`/replica`) and serves them one

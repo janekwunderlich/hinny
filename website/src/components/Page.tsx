@@ -5,7 +5,7 @@ import { frame, text } from './styles'
 
 /* The parts every page but the home page is made of: a head (a small label, the title, a
    paragraph) and sections under hairlines, each with its heading and text in a narrow column at
-   the left and its content at the right. A product page or a pricing page is these too. */
+   the left and its content at the right. */
 
 const styles = stylex.create({
   head: { display: 'grid', gap: space.x5, justifyItems: 'start', paddingTop: space.section, paddingBottom: space.block },

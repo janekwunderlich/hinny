@@ -20,9 +20,9 @@ use memmap2::Mmap;
 use crate::fold::fold;
 use crate::walk::{self, Job, RawEntry};
 
-const MAGIC: u32 = 0x5857_5753; // "SWWX"
+const MAGIC: u32 = u32::from_le_bytes(*b"HNYI");
 const VERSION: u32 = 2;
-const JOURNAL_MAGIC: u32 = 0x4A57_5753; // "SWWJ"
+const JOURNAL_MAGIC: u32 = u32::from_le_bytes(*b"HNYJ");
 pub const NONE: u32 = u32::MAX;
 /// Depth's top bit marks a deleted entry (until the next save compacts it away).
 const DELETED: u8 = 0x80;
@@ -320,7 +320,7 @@ impl FromBytesCompat for std::ffi::OsStr {
     }
 }
 
-const ALIASES_MAGIC: u32 = 0x4157_5753; // "SWWA"
+const ALIASES_MAGIC: u32 = u32::from_le_bytes(*b"HNYA");
 
 pub fn aliases_path(index: &Path) -> PathBuf {
     let mut p = index.as_os_str().to_owned();
@@ -424,16 +424,16 @@ unsafe impl Sync for Index {}
 impl Index {
     pub fn default_path() -> PathBuf {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
-        // An index from when this was called Fugu is still found, while there's no Hinny one.
-        let support = home.join("Library/Application Support");
-        let (new, old) = (support.join("Hinny/names.idx"), support.join("Fugu/names.idx"));
-        if !new.exists() && old.exists() { old } else { new }
+        home.join("Library/Application Support/Hinny/names.idx")
     }
 
     /// Maps the file read-only: instant, and only touched pages are read.
     pub fn open(path: &Path) -> std::io::Result<Index> {
         let file = File::open(path)?;
         let map = unsafe { Mmap::map(&file)? };
+        if map.len() < std::mem::size_of::<Header>() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "incomplete names index header"));
+        }
         let base = map.as_ptr() as *mut u8;
         let header = unsafe { (base as *const Header).read_unaligned() };
         if header.magic != MAGIC || header.version != VERSION {

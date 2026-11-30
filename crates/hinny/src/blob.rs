@@ -5,7 +5,7 @@
 //! is rewritten only when most of it is dead (or by `optimize`), and deleted once no segment
 //! points into it.
 //!
-//! A blob file: a 24-byte header ("fugublob", the format, a reserved word, the record count),
+//! A blob file: a 24-byte header ("hinnyBLB", the format, a reserved word, the record count),
 //! then blocks: `[compressed length u32][length u32][zstd bytes]`. A block holds whole records,
 //! about 4 KiB of them, so a hit's text costs one small decompression. A record: `[fields
 //! u32][length u32 per field][the texts]`.
@@ -18,7 +18,7 @@ use memmap2::Mmap;
 
 /// The blob file format this version writes (and the newest it reads).
 pub const VERSION: u32 = 1;
-const MAGIC: &[u8; 8] = b"fugublob";
+const MAGIC: &[u8; 8] = b"hinnyBLB";
 const HEADER: usize = 24;
 /// Records are packed into blocks of about this many bytes before compression.
 const BLOCK: usize = 4 * 1024;

@@ -1,5 +1,0 @@
-fugudb schema 6
-text 1 plain body
-vector 4
-vectorfield 4 dot title
-vectorfield 4 euclidean image

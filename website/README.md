@@ -18,7 +18,7 @@ in Vercel's format when it builds on Vercel.
 
 ## The design system
 
-One system for the library today and a hosted product later: a black or white page, greys, one
+The site uses a black or white page, greys, one
 accent, pills for actions, hairlines instead of shadows, a lot of space.
 
 - **Tokens** are in `src/tokens.stylex.ts`, defined with StyleX's `defineVars`: `colors`, `coats`
@@ -133,37 +133,6 @@ announcement is a post like any other.
 
 Every number in a post must come from the repository (`README.md`, `DESIGN.md`, `src/data`) and
 keep its conditions: the machine, the data, the recall.
-
-## Adding a product (a hosted Hinny, pricing)
-
-Nothing on the site says there is a hosted product, and nothing should until there is one. When
-there is, it is routes and data, not a redesign:
-
-1. **A product page**: `src/routes/cloud.tsx`, built from `PageHead` and `Section`
-   (`components/Page.tsx`), or from the home page's sections for a larger launch.
-2. **A pricing page**: `src/routes/pricing.tsx`. Plans are cards on `colors.surface` like the
-   home page's "Choose where to start", with `button('primary')` for the plan to pick; a
-   comparison is a `DataTable` with `tintColumn`.
-3. **Navigation**, in `src/data/nav.ts`. The top bar takes links and groups (a group is a menu):
-
-   ```ts
-   export const NAV: NavItem[] = [
-     { label: 'Product', items: [
-       { label: 'Hinny', to: '/', note: 'The embedded library' },
-       { label: 'Hinny Cloud', to: '/cloud', note: '…' },
-     ] },
-     { label: 'Docs', items: [ … ] },
-     { label: 'Benchmarks', to: '/benchmarks' },
-     { label: 'Pricing', to: '/pricing' },
-     { label: 'News', to: '/news' },
-   ]
-   ```
-
-   and the footer's `Product` column gets the same two links. `to` is checked against the routes
-   that exist, so a link to a page that isn't there doesn't compile.
-4. **The pill in the top bar** is `Action` in `components/TopBar.tsx`: today "Read the docs"; a
-   sign-in or a sign-up goes there, with `button('secondary')` beside it.
-5. **The announcement** is a post with `category: 'Product'`.
 
 ## Benchmark numbers
 

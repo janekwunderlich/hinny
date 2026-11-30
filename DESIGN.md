@@ -19,7 +19,6 @@ This document describes how Hinny works today, the invariants it enforces, and t
 9. [Learned Sparse Fields](#9-learned-sparse-fields)
 10. [Vector Search](#10-vector-search)
 11. [Hybrid Fusion](#11-hybrid-fusion)
-12. [Not Yet](#12-not-yet)
 
 ---
 
@@ -96,36 +95,27 @@ Hinny follows two storage rules: **a damaged file must be noticed**, and **an un
 
 ### On-Disk File Formats
 
-Every file begins with a type tag and format version. (Tags retain the project's original internal prefix, `fugu*`, to avoid breaking existing files.)
+Every file begins with a type tag and format version.
 
 | File | Naming | Header / Current Version | Integrity Check | When Verified |
 | :--- | :--- | :--- | :--- | :--- |
-| **Manifest** | `manifest` | `fugudb-index` v7 (v8 for Euclidean/dot, v9 for several vector fields) | Whole-file CRC32 | On open |
-| **Schema** | `schema` | `fugudb schema` v2–v6 | Format & version validation | On open |
-| **Write-Ahead Log** | `wal-*.log` | `fugu-log` v7 (v9 for several vector fields) | CRC32 per batch record | On replay (torn tail ignored) |
-| **Deletion Bitmap** | `seg-N.K.del` | `fugu-del` v1 | Header + CRC32 | On open |
-| **Segment** | `seg-N.seg` | v8 (v9 for Euclidean/dot, v10 for several vector fields) | Header CRC32 + CRC32 per 1 MiB body | Header on open; full body via `verify()` |
-| **Stored Text** | `blobs-*.blob` | v1 | zstd block checksum | On every block decompression |
+| **Manifest** | `manifest` | `hinny-index` v7 (v8 for Euclidean/dot, v9 for several vector fields) | Whole-file CRC32 | On open |
+| **Schema** | `schema` | `hinny schema` v2–v6 | Format & version validation | On open |
+| **Write-Ahead Log** | `wal-*.log` | `hinnyWAL` v7 (v9 for several vector fields) | CRC32 per batch record | On replay (torn tail ignored) |
+| **Deletion Bitmap** | `seg-N.K.del` | `hinnyDEL` v1 | Header + CRC32 | On open |
+| **Segment** | `seg-N.swt` | v8 (v9 for Euclidean/dot, v10 for several vector fields) | Header CRC32 + CRC32 per 1 MiB body | Header on open; full body via `verify()` |
+| **Stored Text** | `blob-*.fzt` | v1 | zstd block checksum | On every block decompression |
 
-**Compatibility policy (pre-1.0):** Each release reads the previous release's formats and writes its own; older segments upgrade automatically on merge. Files from a *newer* format are refused with an error naming both versions. `verify()` scans every file against its checksums and reports the first damaged file (pre-v8 segments without checksums are counted as unchecked).
+**Upgrade boundary.** Databases created by Hinny 0.4.0 or earlier must be reindexed into a fresh directory. The new reader validates the Hinny file identifiers before replay or cleanup.
 
 <details>
-<summary>Format version history & fault-injection test suite</summary>
-
-* **Format 2:** 64-bit string attribute offsets (eliminating 4 GB wrap-around).
-* **Format 3 (Log v3, 0.3):** Whole-batch WAL records under a single CRC32 (replacing per-document FNV-1a records, still replayed for legacy logs).
-* **Format 4:** CRC32 checksums on manifests and deletion files.
-* **Format 5:** Segment v8 (pre-packed FastScan blocks, per-MiB checksums) and float attributes.
-* **Format 6:** Multi-string `tags` attribute columns and inverted tag lists.
-* **Format 7:** Numbered, manifest-named immutable deletion files (`seg-N.K.del`).
-* **Format 8 (Segment v9 / Schema v5):** Non-cosine vector metrics (`euclidean`, `dot`). Cosine namespaces continue writing Format 7 / Segment v8 byte-for-byte for backward compatibility.
-* **Format 9 (Segment v10 / Schema v6 / Log v9):** Named vector fields. The schema adds `vectorfield DIMS METRIC NAME` lines; the manifest names every field's metric in field order (`vectors cosine dot …`); log records with vectors of more than one field use tag 2 (a count, then each vector's field number, length and values) under log header 9. A v10 segment keeps the first field's vectors where v8/v9 do and the others' in sections of their own, reached through an extension directory (`EXTS`, offset at header byte 192) whose `VECS` entry lists each field's number and section offset; entries carry a *required* flag, so a reader refuses an unknown required extension and skips an optional one. Only a namespace with more than one vector field writes these versions: single-vector namespaces stay Format 7/8 and Segment v8/v9 byte-for-byte, and older builds refuse the new files by number.
+<summary>Storage verification tests</summary>
 
 **Verification tests (`crates/hinny/tests/`):**
 * `faults.rs` (`--features failpoints`): Fails every named I/O call (log append, torn append, flush, sync, bitmap/manifest/schema writes, renames, dir syncs, merges, unlinks) across **344 fault points**, verifying recovery to an exact batch prefix including all pre-sync acknowledgments.
 * `kills.rs`: Launches a writer child process under concurrent flushes/merges and sends `SIGKILL` at random moments **40 times**, verifying every acknowledged batch survives whole and in order.
 * `integrity.rs`: Flips single bits across headers, postings, checksums, and blob blocks; `verify()` must catch every flip.
-* `formats.rs`: Opens historical fixture databases (`tests/fixtures`), writes on top of them, and merges them.
+* `formats.rs`: Opens the current format fixture (`tests/fixtures/current`), writes additional documents, and merges the resulting segments.
 
 </details>
 
@@ -190,7 +180,7 @@ Forking a 1M-document namespace (121 MB segment + text blobs) takes **3.9 ms** (
 
 Document text is stored by default for hits and snippets using **key–value separation** (WiscKey, FAST '16):
 
-* Segments store only a 16-byte reference per passage pointing into separate `blobs-*.blob` files containing **~4 KiB zstd-compressed blocks** of complete records.
+* Segments store only a 16-byte reference per passage pointing into separate `blob-*.fzt` files containing **~4 KiB zstd-compressed blocks** of complete records.
 * Segment merges copy 16-byte references instead of decompressing and rewriting document text.
 * Blob files are compacted only when ≥50% of their bytes are dead (or on `optimize()`), and unlinked once no live segment references them.
 * Text is decompressed only for the final top-k hits (`with_text` / snippets). Using 4 KiB blocks instead of 16 KiB trades ~10% compression ratio (FiQA: `1.95×` vs `2.15×`) for **34% faster** snippeted text queries (`0.23 ms` vs `0.35 ms`).
@@ -405,22 +395,8 @@ Candidate depth affects min–max normalization asymmetrically: deeper text list
 
 *Neither z-score scaling nor query-adaptive weights beat a fixed weight across all datasets. Note that hybrid is not universally superior: on SciFact, where the embedding model is strong in-domain, dense vectors alone outperform every `0.5` hybrid configuration.*
 
----
+## Release performance checks
 
-## 12. Not Yet
+GitHub Actions builds the same query benchmark against the candidate and the previous release on one Ubuntu runner. Each build runs three times in alternating order against 200,000 generated documents with a fixed seed. The job reports the median p50 for each of 12 combinations of filter selectivity, sort order, and result limit. A case fails when its latency increases by both 20% and 0.05 ms.
 
-### Missing Schema & Query Features
-* **Multi-vector late interaction** (ColBERT-style token vectors scored by MaxSim): named fields hold one vector each per document.
-* **Phrase matching** (requires positional posting lists).
-* **Regex attribute filters** (`glob`/`iglob` cover wildcard matching today).
-* **Native boolean, datetime, and number-array attribute types** (currently modeled as integers or tags).
-
-### Engine & Performance Backlog
-* **In-engine sparse query tokenization:** Inference-free sparse queries need only a tokenizer and static weight table, so Hinny could encode them natively in Rust.
-* **Block-max pruning for sparse queries:** Currently scored term-at-a-time; document reordering with block-max pruning (BMP, Mallia et al.) or clustered lists (Seismic) could skip most postings.
-* **1-bit codes for large memtable chunks:** Unflushed vectors are currently scanned exactly in `f16` across chunks in parallel.
-* **Per-blob zstd dictionaries:** Would recover compression ratio on 4 KiB text blocks.
-* **Streaming build memory:** Building/merging 1M × 256-d vectors peaks at `2.5 GB` (down from `7.3 GB`); building from codes without decoding rows would lower this further.
-* **Drift-triggered re-clustering & idle merges:** Centroid generations currently retrain on `4×` growth only, not distribution drift; merges currently trigger on writes.
-* **Open evaluations:** Real-world embedding benchmarks for Euclidean/dot product (e.g., Contriever on LongMemEval-S), native x86-64 hardware timing of AVX2/SSE2 kernels (currently verified under QEMU), and handling extreme 100× norm skew under Euclidean clustering.
-* **Inverted doc lists on single-string columns:** Tags use inverted lists; single-string columns still scan codes (`0.05 ms` per million docs), which matters for uncached per-tenant filters at tens of millions of rows.
+The comparison runs on engine pull requests and before publication. Release jobs also run the million-vector test, which checks recall@10 and search latency relative to an exact scan, including after deletions. Rust, Python, and Node publishing jobs require the performance checks to pass.

@@ -393,7 +393,7 @@ os._exit(0)
         # Indices into the str, so non-ASCII text slices correctly.
         self.assertEqual([h.snippet[a:b] for a, b in h.highlights], ["Miete", "März", "Wohnung"])
         self.assertLessEqual(len(h.snippet), 245)
-        self.assertNotIn("_fugu.text.0", h.attrs)
+        self.assertEqual(h.attrs, {"year": 2026})
         self.assertEqual(self.ns.text(10)["title"], "Mietvertrag")
         lean = self.ns.query(text="miete", snippet=0, with_text=False, limit=1)[0]
         self.assertEqual((lean.text, lean.snippet, lean.highlights), ({}, None, []))

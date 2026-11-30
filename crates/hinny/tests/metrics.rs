@@ -626,12 +626,12 @@ fn files_name_the_metric_and_cosine_files_are_what_they_were() {
         let manifest = std::fs::read_to_string(d.join("manifest")).unwrap();
         let versions: Vec<u32> = segments_in(&d).iter().map(|s| version_of(s)).collect();
         if metric == Metric::Cosine {
-            assert!(schema.starts_with("fugudb schema 2\n") && schema.contains("\nvector 8\n"), "{schema}");
-            assert!(manifest.starts_with("fugudb-index 7\n") && !manifest.contains("metric"), "{manifest}");
+            assert!(schema.starts_with("hinny schema 2\n") && schema.contains("\nvector 8\n"), "{schema}");
+            assert!(manifest.starts_with("hinny-index 7\n") && !manifest.contains("metric"), "{manifest}");
             assert_eq!(versions, [8]);
         } else {
-            assert!(schema.starts_with("fugudb schema 5\n") && schema.contains(&format!("\nvector 8 {name}\n")), "{schema}");
-            assert!(manifest.starts_with("fugudb-index 8\n") && manifest.contains(&format!("\nmetric {name}\n")), "{manifest}");
+            assert!(schema.starts_with("hinny schema 5\n") && schema.contains(&format!("\nvector 8 {name}\n")), "{schema}");
+            assert!(manifest.starts_with("hinny-index 8\n") && manifest.contains(&format!("\nmetric {name}\n")), "{manifest}");
             assert_eq!(versions, [9]);
         }
     }
@@ -750,11 +750,11 @@ fn scores_and_what_a_vector_may_be() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-/// An index from before there were metrics is cosine's: it opens as that, and a schema that
+/// An index without an explicit metric is cosine's: it opens as that, and a schema that
 /// asks for another metric over its vectors is refused.
 #[test]
-fn an_earlier_index_is_cosine() {
-    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v0.3");
+fn an_index_without_explicit_metric_is_cosine() {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/current");
     let to = dir("earlier");
     fn walk(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
