@@ -19,14 +19,13 @@ const styles = stylex.create({
     maxWidth: '100%',
     paddingInlineStart: space.x5,
     paddingInlineEnd: space.x2,
-    paddingBlock: space.x2,
-    borderRadius: radii.card,
+    borderRadius: radii.pill,
     backgroundColor: colors.surface,
     borderWidth: sizes.hair,
     borderStyle: 'solid',
     borderColor: colors.line,
   },
-  code: { fontFamily: fonts.mono, fontSize: type.small, color: colors.fg, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', textAlign: 'left', minWidth: 0 },
+  code: { fontFamily: fonts.mono, fontSize: type.small, color: colors.fg, whiteSpace: 'pre', overflowX: 'auto', textAlign: 'left', minWidth: 0 },
   dollar: { color: colors.muted, userSelect: 'none' },
 })
 
@@ -62,9 +61,9 @@ function InstallCommand() {
     <div {...stylex.props(styles.install)}>
       <Segmented label="Installation method" options={INSTALL.map((t) => ({ id: t.name, name: t.name }))} value={current} onChange={setCurrent} />
       <div {...stylex.props(styles.command)}>
-        <code {...stylex.props(styles.code)}>
+        <code key={chosen.name} {...stylex.props(styles.code)}>
           <span {...stylex.props(styles.dollar)}>$ </span>
-          <span ref={ref}>{chosen.command}</span>
+          <span ref={ref}>{chosen.command.replaceAll('\n', ' && ')}</span>
         </code>
         <Copy from={() => ref.current} />
       </div>
