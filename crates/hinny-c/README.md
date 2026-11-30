@@ -33,4 +33,4 @@ Build with `--profile c` (defined in the workspace `Cargo.toml`) so any unexpect
 
 ## Status
 
-Python ([`bindings/python`](../../bindings/python)) and Node.js ([`bindings/node`](../../bindings/node)) have dedicated native bindings. Thin Swift and Kotlin packages over `hinny.h` do not exist yet, and iOS/Android cross-builds are untested.
+Python ([`bindings/python`](../../bindings/python)) and Node.js ([`bindings/node`](../../bindings/node)) have dedicated native bindings. The [SwiftPM library](../../bindings/swift) wraps the text-search operations on macOS. Kotlin bindings and iOS/Android packaging are future work.
