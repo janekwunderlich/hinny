@@ -26,40 +26,30 @@ const HEADLINE = 'Hybrid search inside your process.'
 const styles = stylex.create({
   // The hero: a top release card, one large line, a paragraph, the actions; centred.
   hero: { display: 'grid', justifyItems: 'center', gap: space.x6, textAlign: 'center', paddingTop: space.section, paddingBottom: space.section },
-  releasePill: {
+  announce: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: space.x3,
+    gap: space.x2,
     maxWidth: '100%',
-    paddingBlock: '7px',
-    paddingInlineStart: space.x3,
-    paddingInlineEnd: space.x4,
+    minHeight: '36px',
+    paddingBlock: '6px',
+    paddingInlineStart: '6px',
+    paddingInlineEnd: space.x3,
     borderRadius: radii.pill,
     borderWidth: sizes.hair,
     borderStyle: 'solid',
-    borderColor: { default: colors.line, ':hover': colors.lineStrong },
+    borderColor: colors.line,
     backgroundColor: { default: colors.surface, ':hover': colors.raised },
-    textDecorationLine: 'none',
-    color: colors.fg,
     fontSize: type.meta,
     lineHeight: '20px',
-    transitionProperty: 'background-color, border-color',
+    color: colors.fg,
+    textDecorationLine: 'none',
+    transitionProperty: 'background-color',
     transitionDuration: '150ms',
   },
-  releaseTag: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: '6px',
-    fontWeight: 600,
-    whiteSpace: 'nowrap',
-  },
-  releaseDot: { width: '7px', height: '7px', borderRadius: '50%', backgroundColor: colors.accent, flexShrink: 0 },
-  releaseTitle: {
-    color: colors.muted,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
+  tag: { paddingBlock: '2px', paddingInline: space.x2, borderRadius: radii.pill, backgroundColor: colors.raised, fontSize: type.micro, lineHeight: '16px', fontWeight: 500, color: colors.fg },
+  announceTitle: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+
   heroTitle: { maxWidth: '13em', perspective: '1200px' },
   word: { display: 'inline-block', transformOrigin: '50% 100%', animationName: wordIn, animationDuration: '800ms', animationTimingFunction: 'cubic-bezier(0.2, 0.7, 0.2, 1)', animationFillMode: 'both' },
   heroLede: { maxWidth: '40em', textWrap: 'balance' },
@@ -98,19 +88,16 @@ function Home() {
   return (
     <>
       <section {...stylex.props(frame.page, styles.hero)}>
-        {latest && (
-          <Link to="/news/$slug" params={{ slug: latest.slug }} {...stylex.props(styles.releasePill, focus.ring, motion.rise)}>
-            <span {...stylex.props(styles.releaseTag)}>
-              <span aria-hidden="true" {...stylex.props(styles.releaseDot)} />
-              {latest.short}
-            </span>
-            <span {...stylex.props(styles.releaseTitle)}>{latest.title.replace(`${latest.short}: `, '')}</span>
-            <Chevron />
-          </Link>
-        )}
         <span {...stylex.props(motion.pop)}>
           <Hinny size={96} coat="iris" follow />
         </span>
+        {latest && (
+          <Link to="/news/$slug" params={{ slug: latest.slug }} {...stylex.props(styles.announce, focus.ringOnly)}>
+            <span {...stylex.props(styles.tag)}>News</span>
+            <span {...stylex.props(styles.announceTitle)}>{latest.title}</span>
+            <Chevron />
+          </Link>
+        )}
         <h1 {...stylex.props(text.display, styles.heroTitle)}>
           {HEADLINE.split(' ').map((word, i) => (
             <Fragment key={i}>
