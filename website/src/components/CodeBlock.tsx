@@ -30,7 +30,7 @@ const styles = stylex.create({
     borderBottomStyle: 'solid',
     borderBottomColor: colors.line,
   },
-  tabs: { display: 'flex', gap: space.x1 },
+  tabs: { display: 'flex', flexWrap: 'wrap', gap: space.x1 },
   title: { paddingInline: space.x2, fontSize: type.meta, lineHeight: '20px', color: colors.muted },
   note: { marginLeft: 'auto', fontSize: type.meta, lineHeight: '20px', color: colors.muted },
   copy: {

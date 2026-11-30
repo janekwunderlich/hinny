@@ -102,7 +102,7 @@ function Body() {
       </List>
       <P>
         How writes, segments and merges fit together is in the{' '}
-        <Link to="/docs" hash="how" {...stylex.props(link.inline, focus.ring)}>
+        <Link to="/docs/$slug" params={{ slug: 'architecture' }} hash="how" {...stylex.props(link.inline, focus.ring)}>
           docs
         </Link>
         , and the dated history of this work, commit by commit, is in the{' '}

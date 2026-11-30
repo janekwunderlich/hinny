@@ -10,7 +10,7 @@ import { Segmented } from './Segmented'
 
 const styles = stylex.create({
   actions: { display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: space.x3 },
-  install: { display: 'grid', justifyItems: 'center', gap: space.x3, maxWidth: '100%' },
+  install: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', justifyItems: 'center', gap: space.x3, maxWidth: '100%', minWidth: 0 },
   command: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -19,13 +19,14 @@ const styles = stylex.create({
     maxWidth: '100%',
     paddingInlineStart: space.x5,
     paddingInlineEnd: space.x2,
-    borderRadius: radii.pill,
+    paddingBlock: space.x2,
+    borderRadius: radii.card,
     backgroundColor: colors.surface,
     borderWidth: sizes.hair,
     borderStyle: 'solid',
     borderColor: colors.line,
   },
-  code: { fontFamily: fonts.mono, fontSize: type.small, color: colors.fg, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
+  code: { fontFamily: fonts.mono, fontSize: type.small, color: colors.fg, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', textAlign: 'left', minWidth: 0 },
   dollar: { color: colors.muted, userSelect: 'none' },
 })
 
@@ -59,7 +60,7 @@ function InstallCommand() {
   const chosen = INSTALL.find((t) => t.name === current) ?? INSTALL[0]
   return (
     <div {...stylex.props(styles.install)}>
-      <Segmented label="Python installer" options={INSTALL.map((t) => ({ id: t.name, name: t.name }))} value={current} onChange={setCurrent} />
+      <Segmented label="Installation method" options={INSTALL.map((t) => ({ id: t.name, name: t.name }))} value={current} onChange={setCurrent} />
       <div {...stylex.props(styles.command)}>
         <code {...stylex.props(styles.code)}>
           <span {...stylex.props(styles.dollar)}>$ </span>
@@ -74,7 +75,7 @@ function InstallCommand() {
 export function InstallNotes() {
   return (
     <>
-      <P>Install Hinny from PyPI with Python 3.11 or later. Wheels are available for macOS and Linux on x86_64 and ARM64. The Rust and Node.js examples build from the release tag and require Rust 1.89 or later.</P>
+      <P>Install Hinny from PyPI with Python 3.11 or later. Wheels are available for macOS and Linux on x86_64 and ARM64. The Rust, Node.js, C, and HTTP server commands build from the release tag and require Rust 1.89 or later.</P>
       <CodeTabs tabs={INSTALL_TABS} />
     </>
   )

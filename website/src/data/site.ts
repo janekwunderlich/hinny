@@ -15,16 +15,24 @@ export const RELEASED: boolean = true
  * GitHub link. */
 export const GITHUB_URL: string = 'https://github.com/janekwunderlich/hinny'
 
-/** Python installers shown on the home page and in the install guide. */
-export const INSTALL = [
-  { name: 'uv', command: 'uv add hinny' },
-  { name: 'pip', command: 'pip install hinny' },
+const clone = `git clone --branch v0.4.0 --depth 1 ${GITHUB_URL}`
+const pythonInstall = [
+  { name: 'Python · uv', command: 'uv add hinny' },
+  { name: 'Python · pip', command: 'pip install hinny' },
 ] as const
 
+const nativeInstall = [
+  { name: 'Rust', command: `cargo add hinny --git ${GITHUB_URL} --tag v0.4.0` },
+  { name: 'Node.js', command: `${clone}\ncd hinny/bindings/node && npm ci && npm run build` },
+  { name: 'C', command: `${clone}\ncd hinny && cargo build --profile c -p hinny-c` },
+  { name: 'HTTP server', command: `cargo install --git ${GITHUB_URL} --tag v0.4.0 --profile server --locked hinny-server\nhinny-server --dir data --listen 127.0.0.1:7878` },
+] as const
+
+export const INSTALL = [...pythonInstall, ...nativeInstall] as const
+
 export const INSTALL_TABS = [
-  { name: 'Python', lang: 'shell' as const, code: `# In a uv project\n${INSTALL[0].command}\n\n# Or in a virtual environment\n${INSTALL[1].command}` },
-  { name: 'Rust', lang: 'shell' as const, code: `cargo add hinny --git ${GITHUB_URL} --tag v0.4.0` },
-  { name: 'Node.js', lang: 'shell' as const, code: `git clone --branch v0.4.0 --depth 1 ${GITHUB_URL}\ncd hinny/bindings/node && npm ci && npm run build` },
+  { name: 'Python', lang: 'shell' as const, code: `# In a uv project\n${pythonInstall[0].command}\n\n# Or in a virtual environment\n${pythonInstall[1].command}` },
+  ...nativeInstall.map(({ name, command }) => ({ name, lang: 'shell' as const, code: command })),
 ]
 
 /** The state every install slot shows while RELEASED is false. */

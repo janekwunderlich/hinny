@@ -25,7 +25,7 @@ const HEADLINE = 'Hybrid search inside your process.'
 
 const styles = stylex.create({
   // The hero: a top release card, one large line, a paragraph, the actions; centred.
-  hero: { display: 'grid', justifyItems: 'center', gap: space.x6, textAlign: 'center', paddingTop: space.section, paddingBottom: space.section },
+  hero: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', justifyItems: 'center', gap: space.x6, textAlign: 'center', paddingTop: space.section, paddingBottom: space.section },
   announce: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -129,7 +129,7 @@ function Home() {
             </h2>
             <p {...stylex.props(text.lede)}>How a query runs, how a write is kept, and what each choice measured.</p>
           </div>
-          <Link to="/docs" hash="how" {...stylex.props(link.more, focus.ring)}>
+          <Link to="/docs/$slug" params={{ slug: 'architecture' }} hash="how" {...stylex.props(link.more, focus.ring)}>
             How it works
             <Chevron />
           </Link>
@@ -156,9 +156,9 @@ function Home() {
         </h2>
         <div {...stylex.props(styles.startCards)}>
           <div {...stylex.props(styles.card)}>
-            <h3 {...stylex.props(text.h3)}>Install in one command</h3>
+            <h3 {...stylex.props(text.h3)}>Use Hinny in your project</h3>
             <p {...stylex.props(text.body)}>
-              Install the Python package from PyPI and run your first query.
+              Choose your language, open a local database, and run your first query.
             </p>
             <ul {...stylex.props(styles.checks)}>
               {[
