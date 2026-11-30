@@ -3,7 +3,7 @@ import { useRouterState } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
 import { Button, Dialog, DialogTrigger, Disclosure, DisclosurePanel, Heading, Menu, MenuTrigger, Modal, ModalOverlay, Popover } from 'react-aria-components'
 import { NAV, type NavItem, type NavLink } from '#/data/nav'
-import { ANNOUNCE, GITHUB_URL, NAME, UNRELEASED } from '#/data/site'
+import { ANNOUNCE, GITHUB_URL, NAME, RELEASED, UNRELEASED } from '#/data/site'
 import { colors, media, radii, sizes, space, type } from '../tokens.stylex'
 import { Logo } from './Brand'
 import { Caret, button } from './Button'
@@ -164,7 +164,7 @@ export function TopBar() {
                 <Popover placement="bottom start" offset={8} {...stylex.props(styles.popover)}>
                   <Menu aria-label={item.label} {...stylex.props(styles.menu)}>
                     {item.items.map((l) => (
-                      <MenuItemLink key={l.label} to={l.to} hash={l.hash} textValue={l.label} {...stylex.props(styles.menuItem)}>
+                      <MenuItemLink key={l.label} to={l.to} params={l.params} hash={l.hash} textValue={l.label} {...stylex.props(styles.menuItem)}>
                         <span {...stylex.props(styles.menuLabel)}>{l.label}</span>
                         {l.note && <span {...stylex.props(styles.menuNote)}>{l.note}</span>}
                       </MenuItemLink>
@@ -173,7 +173,7 @@ export function TopBar() {
                 </Popover>
               </MenuTrigger>
             ) : (
-              <Link key={item.label} to={item.to} hash={item.hash} {...stylex.props(styles.item, focus.ringOnly)}>
+              <Link key={item.label} to={item.to} params={item.params} hash={item.hash} {...stylex.props(styles.item, focus.ringOnly)}>
                 {item.label}
               </Link>
             ),
@@ -244,7 +244,7 @@ function PhoneMenu() {
                           <DisclosurePanel>
                             <div {...stylex.props(styles.sheetPanel)}>
                               {item.items.map((l) => (
-                                <Link key={l.label} to={l.to} hash={l.hash} onClick={close} {...stylex.props(styles.sheetLink, focus.ring)}>
+                                <Link key={l.label} to={l.to} params={l.params} hash={l.hash} onClick={close} {...stylex.props(styles.sheetLink, focus.ring)}>
                                   {l.label}
                                 </Link>
                               ))}
@@ -254,7 +254,7 @@ function PhoneMenu() {
                       )}
                     </Disclosure>
                   ) : (
-                    <Link key={item.label} to={item.to} hash={item.hash} onClick={close} {...stylex.props(styles.sheetRow, focus.ring)}>
+                    <Link key={item.label} to={item.to} params={item.params} hash={item.hash} onClick={close} {...stylex.props(styles.sheetRow, focus.ring)}>
                       {item.label}
                     </Link>
                   ),
@@ -269,7 +269,7 @@ function PhoneMenu() {
                     GitHub
                   </ExternalLink>
                 )}
-                <p {...stylex.props(text.meta, text.center)}>{UNRELEASED}</p>
+                {!RELEASED && <p {...stylex.props(text.meta, text.center)}>{UNRELEASED}</p>}
               </div>
             </div>
           </Dialog>

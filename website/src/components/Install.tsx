@@ -1,23 +1,18 @@
 import * as stylex from '@stylexjs/stylex'
 import { useRef, useState } from 'react'
-import { GITHUB_URL, INSTALL, RELEASED, UNRELEASED } from '#/data/site'
+import { Button, Menu, MenuItem, MenuTrigger, Popover } from 'react-aria-components'
+import { C_DOWNLOADS, GITHUB_URL, INSTALL, INSTALL_TABS } from '#/data/site'
 import { colors, fonts, radii, sizes, space, type } from '../tokens.stylex'
-import { Chevron, button } from './Button'
-import { CodeTabs, Copy, InlineCode } from './CodeBlock'
+import { Caret, Chevron, button } from './Button'
+import { CodeTabs, Copy } from './CodeBlock'
 import { ExternalLink, Link } from './Link'
-import { Callout, P, Strong } from './Prose'
+import { P } from './Prose'
 import { Segmented } from './Segmented'
-import { focus, link, text } from './styles'
-
-/* Everything the site says about installing Hinny. It all follows RELEASED in data/site.ts:
-   until packages are published there is no install command anywhere, only the statement that the
-   alpha builds from source, and the docs' steps for doing that. */
+import { text } from './styles'
 
 const styles = stylex.create({
   actions: { display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: space.x3 },
-  status: { display: 'inline-flex', alignItems: 'center', gap: space.x2 },
-  ring: { flexShrink: 0, width: '7px', height: '7px', borderWidth: '1.5px', borderStyle: 'solid', borderColor: 'currentColor', borderRadius: '50%' },
-  install: { display: 'grid', justifyItems: 'center', gap: space.x3, maxWidth: '100%' },
+  install: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', justifyItems: 'center', gap: space.x3, maxWidth: '100%', minWidth: 0 },
   command: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -32,16 +27,33 @@ const styles = stylex.create({
     borderStyle: 'solid',
     borderColor: colors.line,
   },
-  code: { fontFamily: fonts.mono, fontSize: type.small, color: colors.fg, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
+  code: { fontFamily: fonts.mono, fontSize: type.small, color: colors.fg, whiteSpace: 'pre', overflowX: 'auto', textAlign: 'left', minWidth: 0 },
   dollar: { color: colors.muted, userSelect: 'none' },
+  archivePanel: { display: 'grid', justifyItems: 'start', gap: space.x3, paddingTop: space.x4, paddingInline: space.x5 },
+  popover: { padding: space.x1, backgroundColor: colors.bg, borderRadius: radii.card, border: `1px solid ${colors.line}`, boxShadow: '0 8px 24px rgba(0,0,0,0.12)' },
+  menu: { minWidth: '186px', outlineStyle: 'none' },
+  archive: { display: 'block', paddingBlock: space.x2, paddingInline: space.x3, borderRadius: radii.small, fontSize: type.small, lineHeight: '22px', color: colors.fg, textDecorationLine: 'none', cursor: 'pointer', outlineStyle: 'none', backgroundColor: { default: 'transparent', ':hover': colors.raised, ':focus': colors.raised } },
 })
 
-/** The home page's actions. Before packages are published: the docs and the benchmarks, and a
- * line saying the alpha builds from source. After: the install command above them. */
+function CDownloads() {
+  return (
+    <MenuTrigger>
+      <Button {...button('outline')}>Download C library <Caret /></Button>
+      <Popover placement="bottom start" {...stylex.props(styles.popover)}>
+        <Menu aria-label="C library downloads by platform" {...stylex.props(styles.menu)}>
+          {C_DOWNLOADS.map(({ platform, url }) => (
+            <MenuItem key={url} href={url} {...stylex.props(styles.archive)}>{platform}</MenuItem>
+          ))}
+        </Menu>
+      </Popover>
+    </MenuTrigger>
+  )
+}
+
 export function PrimaryAction() {
   return (
     <>
-      {RELEASED && <InstallCommand />}
+      <InstallCommand />
       <div {...stylex.props(styles.actions)}>
         <Link to="/docs" {...button('primary')}>
           Read the docs
@@ -58,78 +70,44 @@ export function PrimaryAction() {
           </Link>
         )}
       </div>
-      {!RELEASED && (
-        <p {...stylex.props(text.meta, styles.status)}>
-          <span aria-hidden="true" {...stylex.props(styles.ring)} />
-          {GITHUB_URL ? (
-            <ExternalLink href={GITHUB_URL} {...stylex.props(link.quiet, focus.ring)}>
-              {UNRELEASED} · v0.4.0
-            </ExternalLink>
-          ) : (
-            UNRELEASED
-          )}
-        </p>
-      )}
     </>
   )
 }
 
-/** The install command for one language at a time, with a copy button. Only rendered once
- * RELEASED is true. */
 function InstallCommand() {
   const [current, setCurrent] = useState<string>(INSTALL[0].name)
   const ref = useRef<HTMLElement>(null)
   const chosen = INSTALL.find((t) => t.name === current) ?? INSTALL[0]
   return (
     <div {...stylex.props(styles.install)}>
-      <Segmented label="Language" options={INSTALL.map((t) => ({ id: t.name, name: t.name }))} value={current} onChange={setCurrent} />
-      <div {...stylex.props(styles.command)}>
-        <code {...stylex.props(styles.code)}>
+      <Segmented label="Installation method" options={INSTALL.map((t) => ({ id: t.name, name: t.name }))} value={current} onChange={setCurrent} />
+      {chosen.name === 'C' ? <CDownloads /> : <div {...stylex.props(styles.command)}>
+        <code key={chosen.name} {...stylex.props(styles.code)}>
           <span {...stylex.props(styles.dollar)}>$ </span>
-          <span ref={ref}>{chosen.command}</span>
+          <span ref={ref}>{chosen.command.replaceAll('\n', ' && ')}</span>
         </code>
         <Copy from={() => ref.current} />
-      </div>
+      </div>}
     </div>
   )
 }
 
-/** How to get the alpha from the repository, until packages are published. */
-const FROM_SOURCE = [
-  { name: 'Python', lang: 'shell' as const, code: `git clone ${GITHUB_URL}\npip install ./hinny/bindings/python   # builds the wheel with Rust 1.89+` },
-  { name: 'Rust', lang: 'shell' as const, code: `# Cargo.toml\n[dependencies]\nhinny = { git = "${GITHUB_URL}", tag = "v0.4.0" }` },
-  { name: 'Node.js', lang: 'shell' as const, code: `git clone ${GITHUB_URL}\ncd hinny/bindings/node && npm ci && npm run build` },
-]
+export function InstallTabs() {
+  const tabs = INSTALL_TABS.map(tab => tab.name === 'C' ? {
+    ...tab,
+    beforeCode: <div {...stylex.props(styles.archivePanel)}>
+      <CDownloads />
+      <p {...stylex.props(text.small)}>Extract the archive for <code>hinny.h</code> and <code>libhinny_c.a</code>. To build from source, run the commands below.</p>
+    </div>,
+  } : tab)
+  return <CodeTabs tabs={tabs} />
+}
 
-/** The docs' install section: the commands once released, the state of things until then. */
 export function InstallNotes() {
-  if (!RELEASED) {
-    return (
-      <>
-        <Callout>
-          <P>
-            <Strong>{UNRELEASED}.</Strong> Hinny is an alpha (v0.4.0): APIs and file formats can still change. The <InlineCode>hinny</InlineCode> packages on crates.io, PyPI, and npm are empty <InlineCode>0.0.1</InlineCode> placeholders. Build from{' '}
-            {GITHUB_URL ? (
-              <ExternalLink href={GITHUB_URL} {...stylex.props(link.inline, focus.ring)}>
-                the GitHub repository
-              </ExternalLink>
-            ) : (
-              'source'
-            )}
-            .
-          </P>
-        </Callout>
-        <P>
-          Requires Rust 1.89+. Python wheels build on macOS and Linux for Python 3.11+. The repo also includes the Node.js addon (<InlineCode>bindings/node</InlineCode>), the C library (<InlineCode>crates/hinny-c</InlineCode>, <InlineCode>hinny.h</InlineCode>), and the optional HTTP server (<InlineCode>crates/hinny-server</InlineCode>). MIT or Apache-2.0.
-        </P>
-        <CodeTabs tabs={FROM_SOURCE} />
-      </>
-    )
-  }
   return (
     <>
-      <P>Wheels build for macOS and Linux on Python 3.11+. Dual-licensed under MIT or Apache-2.0.</P>
-      <CodeTabs tabs={INSTALL.map((t) => ({ name: t.name, code: t.command }))} />
+      <P>Install the Rust crate from crates.io, the Node.js package from npm, or the Python package from PyPI. Python wheels support Python 3.11 or later on macOS and Linux on x86_64 and ARM64. The Node.js package includes native binaries for the same architectures on macOS and glibc-based Linux. Building the C library or HTTP server from source requires Rust 1.89 or later.</P>
+      <InstallTabs />
     </>
   )
 }

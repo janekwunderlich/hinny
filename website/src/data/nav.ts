@@ -5,7 +5,7 @@ import type { LinkProps } from '@tanstack/react-router'
    website/README.md, "Adding a product", shows what the lists look like with a second product. */
 
 /** A link to a page of this site, with an optional anchor and a line of description. */
-export type NavLink = { label: string; to: NonNullable<LinkProps['to']>; hash?: string; note?: string }
+export type NavLink = { label: string; to: NonNullable<LinkProps['to']>; params?: { slug: string }; hash?: string; note?: string }
 
 /** An entry of the top bar: a link, or a menu of links under one label. */
 export type NavItem = NavLink | { label: string; items: NavLink[] }
@@ -15,10 +15,10 @@ export const NAV: NavItem[] = [
   {
     label: 'Docs',
     items: [
-      { label: 'Overview', to: '/docs', note: 'Core concepts, install, and architecture' },
-      { label: 'A first query', to: '/docs', hash: 'first', note: 'Schema, upsert, and a filtered hybrid query' },
-      { label: 'Python API', to: '/docs', hash: 'api', note: 'Namespaces, writes, queries, and filters' },
-      { label: 'How it works', to: '/docs', hash: 'how', note: 'WAL, immutable segments, and 1-bit vectors' },
+      { label: 'Quickstart', to: '/docs', note: 'Install Hinny and search two notes' },
+      { label: 'Hybrid search', to: '/docs/$slug', params: { slug: 'hybrid-search' }, note: 'Combine keywords and vectors under one filter' },
+      { label: 'Python API', to: '/docs/$slug', params: { slug: 'python-api' }, note: 'Namespaces, writes, queries, and filters' },
+      { label: 'How it works', to: '/docs/$slug', params: { slug: 'architecture' }, note: 'WAL, immutable segments, and 1-bit vectors' },
     ],
   },
   { label: 'Benchmarks', to: '/benchmarks' },
@@ -39,8 +39,8 @@ export const FOOTER: { label: string; items: NavLink[] }[] = [
     items: [
       { label: 'Docs', to: '/docs' },
       { label: 'Install', to: '/docs', hash: 'install' },
-      { label: 'Python API', to: '/docs', hash: 'api' },
-      { label: 'How it works', to: '/docs', hash: 'how' },
+      { label: 'Python API', to: '/docs/$slug', params: { slug: 'python-api' } },
+      { label: 'How it works', to: '/docs/$slug', params: { slug: 'architecture' } },
       { label: 'Dev log', to: '/log' },
     ],
   },

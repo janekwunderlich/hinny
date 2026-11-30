@@ -1,8 +1,8 @@
 # Releasing the Node.js package
 
-`hinny` uses `@napi-rs/cli` to distribute prebuilt N-API 6 native addons as optional
-platform-specific packages (`hinny-darwin-arm64`, `hinny-darwin-x64`, `hinny-linux-x64-gnu`,
-`hinny-linux-arm64-gnu`) alongside the main `hinny` package.
+`hinny` uses `@napi-rs/cli` to build prebuilt N-API 6 native addons (`hinny.darwin-arm64.node`,
+`hinny.darwin-x64.node`, `hinny.linux-x64-gnu.node`, `hinny.linux-arm64-gnu.node`) and bundles
+them directly inside the `hinny` npm package so `native.js` loads the matching binary locally.
 
 ## What gets built
 
@@ -25,10 +25,15 @@ npm test
 
 ## Publishing in CI
 
-`.github/workflows/node-packages.yml` runs on `v*` and `node-v*` tags (or manually via
-`gh workflow run node-packages.yml` without publishing):
+1. In the npm settings for `hinny`, add a GitHub Actions trusted publisher for
+   `janekwunderlich/hinny`, workflow `node-packages.yml`, environment `npm`. Enable
+   **Allow npm publish**. The workflow obtains short-lived credentials from GitHub Actions.
+2. Set `version` in `bindings/node/Cargo.toml` and `bindings/node/package.json`.
+3. Commit and push a `v<version>` or `node-v<version>` tag. CI installs the packed
+   tarball in a new project, checks for all four binaries, and runs a write and query
+   before publishing the tested file.
 
-1. Configure npm Trusted Publishing or add `NPM_TOKEN` in the GitHub Actions `npm` environment.
-2. Bump `version` in `bindings/node/Cargo.toml` and `bindings/node/package.json` (including all
-   four `optionalDependencies` entries so they match).
-3. Commit, tag `v<version>` (or `node-v<version>`), and push the tag.
+Running `gh workflow run node-packages.yml` manually builds and tests the selected ref.
+To retry publishing an existing release, supply its tag explicitly, for example
+`gh workflow run node-packages.yml -f release_tag=node-v0.4.0`. This rebuilds the tagged
+source with the selected workflow and verifies that the package version matches the tag.

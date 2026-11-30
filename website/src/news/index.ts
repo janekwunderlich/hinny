@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import type { Coat } from '#/components/Mascot'
 import { storage } from './every-file-can-be-checked'
+import { release04 } from './hinny-0-4'
 import { vectors } from './a-million-vectors'
 
 /* The news. A post is one file in this folder that exports a Post; listing it here publishes it:
@@ -30,7 +31,7 @@ export type Post = {
 }
 
 /** Every post, newest first. Posts of one day keep the order they are listed in here. */
-export const posts: Post[] = [vectors, storage].sort((a, b) => b.date.localeCompare(a.date))
+export const posts: Post[] = [release04, vectors, storage].sort((a, b) => b.date.localeCompare(a.date))
 
 /** A post's date as it is shown: 13 Nov 2026. */
 export const formatDate = (iso: string) => new Date(`${iso}T12:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })

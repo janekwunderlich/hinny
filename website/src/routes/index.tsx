@@ -10,7 +10,8 @@ import { Link } from '#/components/Link'
 import { Hinny } from '#/components/Mascot'
 import { EngineCards } from '#/components/Topology'
 import { a11y, focus, frame, link, text } from '#/components/styles'
-import { ANNOUNCE, SITE_URL, UNRELEASED } from '#/data/site'
+import { ANNOUNCE, SITE_URL } from '#/data/site'
+import { posts } from '#/news'
 import { colors, media, radii, sizes, space, type } from '../tokens.stylex'
 
 export const Route = createFileRoute('/')({
@@ -23,8 +24,32 @@ const wordIn = stylex.keyframes({ from: { opacity: 0, transform: 'translateY(45%
 const HEADLINE = 'Hybrid search inside your process.'
 
 const styles = stylex.create({
-  // The hero: one large line, a paragraph, the actions; centred.
-  hero: { display: 'grid', justifyItems: 'center', gap: space.x6, textAlign: 'center', paddingTop: space.section, paddingBottom: space.section },
+  // The hero: a top release card, one large line, a paragraph, the actions; centred.
+  hero: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', justifyItems: 'center', gap: space.x6, textAlign: 'center', paddingTop: space.section, paddingBottom: space.section },
+  announce: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space.x2,
+    maxWidth: '100%',
+    minHeight: '36px',
+    paddingBlock: '6px',
+    paddingInlineStart: '6px',
+    paddingInlineEnd: space.x3,
+    borderRadius: radii.pill,
+    borderWidth: sizes.hair,
+    borderStyle: 'solid',
+    borderColor: colors.line,
+    backgroundColor: { default: colors.surface, ':hover': colors.raised },
+    fontSize: type.meta,
+    lineHeight: '20px',
+    color: colors.fg,
+    textDecorationLine: 'none',
+    transitionProperty: 'background-color',
+    transitionDuration: '150ms',
+  },
+  tag: { paddingBlock: '2px', paddingInline: space.x2, borderRadius: radii.pill, backgroundColor: colors.raised, fontSize: type.micro, lineHeight: '16px', fontWeight: 500, color: colors.fg },
+  announceTitle: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+
   heroTitle: { maxWidth: '13em', perspective: '1200px' },
   word: { display: 'inline-block', transformOrigin: '50% 100%', animationName: wordIn, animationDuration: '800ms', animationTimingFunction: 'cubic-bezier(0.2, 0.7, 0.2, 1)', animationFillMode: 'both' },
   heroLede: { maxWidth: '40em', textWrap: 'balance' },
@@ -59,12 +84,20 @@ function Tick() {
 /** The home page, laid out like the announcement it replaced: the hero, the kinds of search,
  * inside the engine, the name, and where to start. */
 function Home() {
+  const [latest] = posts
   return (
     <>
       <section {...stylex.props(frame.page, styles.hero)}>
         <span {...stylex.props(motion.pop)}>
           <Hinny size={96} coat="iris" follow />
         </span>
+        {latest && (
+          <Link to="/news/$slug" params={{ slug: latest.slug }} {...stylex.props(styles.announce, focus.ringOnly)}>
+            <span {...stylex.props(styles.tag)}>News</span>
+            <span {...stylex.props(styles.announceTitle)}>{latest.title}</span>
+            <Chevron />
+          </Link>
+        )}
         <h1 {...stylex.props(text.display, styles.heroTitle)}>
           {HEADLINE.split(' ').map((word, i) => (
             <Fragment key={i}>
@@ -96,7 +129,7 @@ function Home() {
             </h2>
             <p {...stylex.props(text.lede)}>How a query runs, how a write is kept, and what each choice measured.</p>
           </div>
-          <Link to="/docs" hash="how" {...stylex.props(link.more, focus.ring)}>
+          <Link to="/docs/$slug" params={{ slug: 'architecture' }} hash="how" {...stylex.props(link.more, focus.ring)}>
             How it works
             <Chevron />
           </Link>
@@ -123,10 +156,17 @@ function Home() {
         </h2>
         <div {...stylex.props(styles.startCards)}>
           <div {...stylex.props(styles.card)}>
-            <h3 {...stylex.props(text.h3)}>Build from source</h3>
-            <p {...stylex.props(text.body)}>Clone the repo, run a query in five lines, and read how the storage engine works.</p>
+            <h3 {...stylex.props(text.h3)}>Use Hinny in your project</h3>
+            <p {...stylex.props(text.body)}>
+              Choose your language, open a local database, and run your first query.
+            </p>
             <ul {...stylex.props(styles.checks)}>
-              {['In-process on memory-mapped local files', 'Rust, Python, Node.js, C, plus optional HTTP server', 'Dual-licensed MIT / Apache-2.0', UNRELEASED].map((c) => (
+              {[
+                'In-process on memory-mapped local files',
+                'Rust, Python, Node.js, C, plus optional HTTP server',
+                'Dual-licensed MIT / Apache-2.0',
+                'Python wheels for macOS and Linux',
+              ].map((c) => (
                 <li key={c} {...stylex.props(styles.check)}>
                   <Tick />
                   {c}

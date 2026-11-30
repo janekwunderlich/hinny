@@ -30,7 +30,7 @@ const styles = stylex.create({
     borderBottomStyle: 'solid',
     borderBottomColor: colors.line,
   },
-  tabs: { display: 'flex', gap: space.x1 },
+  tabs: { display: 'flex', flexWrap: 'wrap', gap: space.x1 },
   title: { paddingInline: space.x2, fontSize: type.meta, lineHeight: '20px', color: colors.muted },
   note: { marginLeft: 'auto', fontSize: type.meta, lineHeight: '20px', color: colors.muted },
   copy: {
@@ -80,9 +80,9 @@ const show = (code: ReactNode, lang: Lang) => (typeof code === 'string' ? highli
 
 /** Code samples in tabs (Python, Rust, C) under a bar with a copy button. A tab's language is
  * its name's, unless it says otherwise. */
-export function CodeTabs({ tabs, note, label = 'Language' }: { tabs: { name: string; code: ReactNode; lang?: Lang }[]; note?: string; label?: string }) {
+export function CodeTabs({ tabs, note, label = 'Language' }: { tabs: { name: string; code: ReactNode; lang?: Lang; beforeCode?: ReactNode }[]; note?: string; label?: string }) {
   const body = useRef<HTMLDivElement>(null)
-  if (tabs.length === 1) {
+  if (tabs.length === 1 && !tabs[0]?.beforeCode) {
     return (
       <Code title={tabs[0]!.name} note={note} lang={tabs[0]!.lang ?? LANGS[tabs[0]!.name] ?? 'shell'}>
         {tabs[0]!.code}
@@ -105,6 +105,7 @@ export function CodeTabs({ tabs, note, label = 'Language' }: { tabs: { name: str
       <div ref={body}>
         {tabs.map((t) => (
           <TabPanel key={t.name} id={t.name} {...stylex.props(styles.panelFocus)}>
+            {t.beforeCode}
             <pre {...stylex.props(styles.pre)} tabIndex={0}>
               {show(t.code, t.lang ?? LANGS[t.name] ?? 'shell')}
             </pre>

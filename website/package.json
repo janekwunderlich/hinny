@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "vite dev --port 3100",
     "data": "BEIR_PROTOCOL=beir-v2 node scripts/beir-data.mjs",
-    "build": "BEIR_PROTOCOL=beir-v2 node scripts/beir-data.mjs && vite build",
+    "build": "BEIR_PROTOCOL=beir-v2 node scripts/beir-data.mjs && vite build && node scripts/check-page-styles.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit"
   },
