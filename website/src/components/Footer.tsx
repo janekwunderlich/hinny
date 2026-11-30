@@ -59,7 +59,7 @@ export function Footer() {
             <div key={column.label} {...stylex.props(styles.column)}>
               <h2 {...stylex.props(styles.heading)}>{column.label}</h2>
               {column.items.map((l) => (
-                <Link key={l.label} to={l.to} hash={l.hash} {...stylex.props(link.quiet, styles.item, focus.ring)}>
+                <Link key={l.label} to={l.to} params={l.params} hash={l.hash} {...stylex.props(link.quiet, styles.item, focus.ring)}>
                   {l.label}
                 </Link>
               ))}

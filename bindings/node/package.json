@@ -28,15 +28,10 @@
     "index.js",
     "index.d.ts",
     "native.js",
+    "*.node",
     "LICENSE-MIT",
     "LICENSE-APACHE"
   ],
-  "optionalDependencies": {
-    "hinny-darwin-arm64": "0.4.0",
-    "hinny-darwin-x64": "0.4.0",
-    "hinny-linux-x64-gnu": "0.4.0",
-    "hinny-linux-arm64-gnu": "0.4.0"
-  },
   "napi": {
     "binaryName": "hinny",
     "packageName": "hinny",

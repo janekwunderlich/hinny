@@ -64,7 +64,7 @@ function Hl({ children }: { children: ReactNode }) {
 }
 
 /** What Hinny searches by. Each card shows the piece of a query that asks for it. */
-const KINDS: { name: string; text: string; snippet: ReactNode; hash: string; coats: Coat[]; wide?: boolean }[] = [
+const KINDS: { name: string; text: string; snippet: ReactNode; slug: string; hash?: string; coats: Coat[]; wide?: boolean }[] = [
   {
     name: 'Full text',
     coats: ['sun'],
@@ -76,6 +76,7 @@ const KINDS: { name: string; text: string; snippet: ReactNode; hash: string; coa
         {'\n'})
       </>
     ),
+    slug: 'architecture',
     hash: 'parts',
   },
   {
@@ -89,6 +90,7 @@ const KINDS: { name: string; text: string; snippet: ReactNode; hash: string; coa
         {'\n'})
       </>
     ),
+    slug: 'architecture',
     hash: 'parts',
   },
   {
@@ -102,6 +104,7 @@ const KINDS: { name: string; text: string; snippet: ReactNode; hash: string; coa
         {'\n'})
       </>
     ),
+    slug: 'hybrid-search',
     hash: 'sparse',
   },
   {
@@ -115,7 +118,7 @@ const KINDS: { name: string; text: string; snippet: ReactNode; hash: string; coa
         {'\n'})
       </>
     ),
-    hash: 'api',
+    slug: 'filtering',
   },
   {
     name: 'Hybrid',
@@ -132,6 +135,7 @@ const KINDS: { name: string; text: string; snippet: ReactNode; hash: string; coa
         {'\n'}){'  '}# one ranking
       </>
     ),
+    slug: 'hybrid-search',
     hash: 'why',
     wide: true,
   },
@@ -171,7 +175,7 @@ export function Kinds({ linked = true }: { linked?: boolean }) {
           </>
         )
         return linked ? (
-          <Link key={k.name} to="/docs" hash={k.hash} {...stylex.props(styles.kind, styles.kindLink, k.wide && styles.kindWide, focus.ringOnly, reveal(phase, 'rise'))} style={stagger(i, 80, 700)}>
+          <Link key={k.name} to="/docs/$slug" params={{ slug: k.slug }} hash={k.hash} {...stylex.props(styles.kind, styles.kindLink, k.wide && styles.kindWide, focus.ringOnly, reveal(phase, 'rise'))} style={stagger(i, 80, 700)}>
             {inside}
           </Link>
         ) : (

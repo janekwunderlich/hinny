@@ -11,7 +11,7 @@ import { frame, text } from '#/components/styles'
 import { ANNOUNCE, NAME, SITE_URL } from '#/data/site'
 import { colors, fonts, radii, space, type } from '../tokens.stylex'
 
-import appCss from '../styles.css?url'
+import '../styles.css'
 
 const title = `${NAME}: embedded hybrid search`
 const description = `${ANNOUNCE ? 'Alpha. ' : ''}BM25 full text, dense vectors, learned sparse terms, and attribute filters in one embedded Rust database. Local memory-mapped files, instant writes, Rust/Python/Node.js/C bindings.`
@@ -38,7 +38,6 @@ export const Route = createRootRoute({
       { name: 'twitter:card', content: 'summary_large_image' },
     ],
     links: [
-      { rel: 'stylesheet', href: appCss },
       { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' },
       { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/favicon-32.png' },
       { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' },

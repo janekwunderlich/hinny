@@ -11,8 +11,9 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as BenchmarksRouteImport } from './routes/benchmarks'
-import { Route as DocsRouteImport } from './routes/docs'
 import { Route as LogRouteImport } from './routes/log'
+import { Route as DocsIndexRouteImport } from './routes/docs/index'
+import { Route as DocsSlugRouteImport } from './routes/docs/$slug'
 import { Route as NewsIndexRouteImport } from './routes/news/index'
 import { Route as NewsSlugRouteImport } from './routes/news/$slug'
 
@@ -26,14 +27,19 @@ const BenchmarksRoute = BenchmarksRouteImport.update({
   path: '/benchmarks',
   getParentRoute: () => rootRouteImport,
 } as any)
-const DocsRoute = DocsRouteImport.update({
-  id: '/docs',
-  path: '/docs',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const LogRoute = LogRouteImport.update({
   id: '/log',
   path: '/log',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DocsIndexRoute = DocsIndexRouteImport.update({
+  id: '/docs/',
+  path: '/docs/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DocsSlugRoute = DocsSlugRouteImport.update({
+  id: '/docs/$slug',
+  path: '/docs/$slug',
   getParentRoute: () => rootRouteImport,
 } as any)
 const NewsIndexRoute = NewsIndexRouteImport.update({
@@ -50,49 +56,68 @@ const NewsSlugRoute = NewsSlugRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/benchmarks': typeof BenchmarksRoute
-  '/docs': typeof DocsRoute
   '/log': typeof LogRoute
+  '/docs/$slug': typeof DocsSlugRoute
   '/news/$slug': typeof NewsSlugRoute
+  '/docs/': typeof DocsIndexRoute
   '/news/': typeof NewsIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/benchmarks': typeof BenchmarksRoute
-  '/docs': typeof DocsRoute
   '/log': typeof LogRoute
+  '/docs/$slug': typeof DocsSlugRoute
   '/news/$slug': typeof NewsSlugRoute
+  '/docs': typeof DocsIndexRoute
   '/news': typeof NewsIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/benchmarks': typeof BenchmarksRoute
-  '/docs': typeof DocsRoute
   '/log': typeof LogRoute
+  '/docs/$slug': typeof DocsSlugRoute
   '/news/$slug': typeof NewsSlugRoute
+  '/docs/': typeof DocsIndexRoute
   '/news/': typeof NewsIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/benchmarks' | '/docs' | '/log' | '/news/$slug' | '/news/'
+  fullPaths:
+    | '/'
+    | '/benchmarks'
+    | '/log'
+    | '/docs/$slug'
+    | '/news/$slug'
+    | '/docs/'
+    | '/news/'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/benchmarks' | '/docs' | '/log' | '/news/$slug' | '/news'
+  to:
+    | '/'
+    | '/benchmarks'
+    | '/log'
+    | '/docs/$slug'
+    | '/news/$slug'
+    | '/docs'
+    | '/news'
   id:
     | '__root__'
     | '/'
     | '/benchmarks'
-    | '/docs'
     | '/log'
+    | '/docs/$slug'
     | '/news/$slug'
+    | '/docs/'
     | '/news/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   BenchmarksRoute: typeof BenchmarksRoute
-  DocsRoute: typeof DocsRoute
   LogRoute: typeof LogRoute
+  DocsSlugRoute: typeof DocsSlugRoute
   NewsSlugRoute: typeof NewsSlugRoute
+  DocsIndexRoute: typeof DocsIndexRoute
   NewsIndexRoute: typeof NewsIndexRoute
 }
 
@@ -112,18 +137,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof BenchmarksRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/docs': {
-      id: '/docs'
-      path: '/docs'
-      fullPath: '/docs'
-      preLoaderRoute: typeof DocsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/log': {
       id: '/log'
       path: '/log'
       fullPath: '/log'
       preLoaderRoute: typeof LogRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/docs/': {
+      id: '/docs/'
+      path: '/docs'
+      fullPath: '/docs/'
+      preLoaderRoute: typeof DocsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/docs/$slug': {
+      id: '/docs/$slug'
+      path: '/docs/$slug'
+      fullPath: '/docs/$slug'
+      preLoaderRoute: typeof DocsSlugRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/news/': {
@@ -146,9 +178,10 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   BenchmarksRoute: BenchmarksRoute,
-  DocsRoute: DocsRoute,
   LogRoute: LogRoute,
+  DocsSlugRoute: DocsSlugRoute,
   NewsSlugRoute: NewsSlugRoute,
+  DocsIndexRoute: DocsIndexRoute,
   NewsIndexRoute: NewsIndexRoute,
 }
 export const routeTree = rootRouteImport

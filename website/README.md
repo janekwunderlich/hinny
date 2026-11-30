@@ -12,7 +12,8 @@ in Vercel's format when it builds on Vercel.
 | `/news` | the latest post large, then every post as a row |
 | `/news/<slug>` | a post: one reading column under a centred title, with figures, tables and charts |
 | `/benchmarks` | hybrid query time and ranking, the chart, every BEIR result (sortable), the mailbox, vector recall, build time and size, method |
-| `/docs` | install, a first query, what's in it, the Python API, RAG, sparse fields, batches and snapshots, how it works, the Mac app |
+| `/docs` | runnable Python quickstart with uv and pip |
+| `/docs/$slug` | task guides and searchable Python reference, defined in `src/docs/content.tsx` |
 | `/log` | how the benchmarks moved, commit by commit |
 
 ## The design system
@@ -80,8 +81,8 @@ accent, pills for actions, hairlines instead of shadows, a lot of space.
 ### How StyleX is wired
 
 `@stylexjs/unplugin` in `vite.config.ts`, before the framework plugins. It compiles the
-`stylex.create` calls to atomic CSS and appends it to the one stylesheet the app imports,
-`src/styles.css`, which holds only what StyleX has no place for: the `@font-face` rules and a
+`stylex.create` calls to atomic CSS and appends it to the root route’s shared CSS bundle. Its source,
+`src/styles.css`, holds the `@font-face` rules and a
 reset. The reset is in a cascade layer (`reset`) declared before StyleX's layers, so component
 styles always win. In development, `components/DevStyles.tsx` links the plugin's virtual
 stylesheet, as StyleX's Vite guide describes for apps whose entry is a component.
@@ -116,7 +117,7 @@ Everything the site says about availability comes from three constants in `src/d
 
 | Constant | Now | What it does |
 |---|---|---|
-| `RELEASED` | `false` | While false (the alpha), the home page, the docs and every post say "Alpha: builds from source", and the docs show how to build it from the repository. Set it to `true` once packages are published and they show `pip install hinny` and `cargo add hinny`. |
+| `RELEASED` | `true` | Python packages are available on PyPI. The homepage and docs share install commands for Python (uv and pip), Rust, Node.js, C, and the HTTP server. |
 | `GITHUB_URL` | `https://github.com/janekwunderlich/hinny` | The link in the top bar, the footer and the docs. Empty hides every GitHub link. |
 | `DOMAIN` | `hinny.dev` | Used for absolute URLs (the share image). |
 
