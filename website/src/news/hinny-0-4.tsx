@@ -1,12 +1,13 @@
 import * as stylex from '@stylexjs/stylex'
 import { CodeTabs, InlineCode } from '#/components/CodeBlock'
 import { Figure } from '#/components/Figure'
-import { Link } from '#/components/Link'
+import { ExternalLink, Link } from '#/components/Link'
 import { H2, Item, List, P, Strong } from '#/components/Prose'
 import { DataTable } from '#/components/Table'
 import { focus, link } from '#/components/styles'
+import { FROM_SOURCE, GITHUB_URL } from '#/data/site'
 import type { Post } from './index'
-import { Blocks, Cover, InDevelopment } from './parts'
+import { Blocks, Cover } from './parts'
 
 const NAMED_VECTORS = [
   {
@@ -99,19 +100,11 @@ const hits = docs.query({
   },
 ]
 
-const INSTALL_SNIPPETS = [
-  { name: 'Python', lang: 'shell' as const, code: 'pip install hinny' },
-  { name: 'Rust', lang: 'shell' as const, code: 'cargo add hinny' },
-  { name: 'Node.js', lang: 'shell' as const, code: 'npm install hinny' },
-  { name: 'Server', lang: 'shell' as const, code: 'cargo install hinny-server' },
-]
-
 function Body() {
   return (
     <>
-      <InDevelopment />
       <P>
-        Hinny 0.4 is out. It adds named multi-vector fields per document, offset pagination, full-document reads, operational controls for <InlineCode>hinny-server</InlineCode>, and the first published packages on crates.io, PyPI, and npm.
+        Hinny 0.4 is out. It adds named multi-vector fields per document, offset pagination, full-document reads, and operational controls for <InlineCode>hinny-server</InlineCode>.
       </P>
 
       <H2 id="named-vectors">Several named vectors per document</H2>
@@ -177,12 +170,16 @@ function Body() {
         />
       </Figure>
 
-      <H2 id="packages">Published packages</H2>
+      <H2 id="packages">Installing 0.4.0</H2>
       <P>
-        Starting with 0.4.0, Hinny publishes directly to crates.io (<InlineCode>hinny</InlineCode>, <InlineCode>hinny-json</InlineCode>, <InlineCode>hinny-replica</InlineCode>, <InlineCode>hinny-server</InlineCode>), PyPI (<InlineCode>cp311-abi3</InlineCode> wheels for macOS arm64/x86_64 and Linux x86_64/aarch64 plus sdist), and npm (prebuilt N-API 6 native addons for the same four platforms), with prebuilt <InlineCode>hinny-server</InlineCode> and <InlineCode>hinny-c</InlineCode> archives attached to GitHub Releases.
+        Build the language bindings from the release tag with Rust 1.89 or later. Python users can use uv or pip with Python 3.11 or later.
+        For the standalone server or C library, download the archive for your platform from the{' '}
+        <ExternalLink href={`${GITHUB_URL}/releases/tag/v0.4.0`} {...stylex.props(link.inline, focus.ring)}>
+          GitHub release
+        </ExternalLink>.
       </P>
-      <Figure wide caption="Installing Hinny 0.4.0.">
-        <CodeTabs tabs={INSTALL_SNIPPETS} />
+      <Figure wide caption="Building Hinny from the v0.4.0 tag.">
+        <CodeTabs tabs={FROM_SOURCE} />
       </Figure>
 
       <H2 id="upgrading">Compatibility and upgrading</H2>
@@ -211,13 +208,13 @@ function Body() {
 
 export const release04: Post = {
   slug: 'hinny-0-4',
-  title: 'Hinny 0.4: named vectors, server ops, and published packages',
+  title: 'Hinny 0.4: named vectors, pagination, and server metrics',
   short: 'Hinny 0.4',
   date: '2026-11-29',
   category: 'Product',
   coat: 'sun',
-  summary: 'Named multi-vector documents (Segment v10), offset pagination, full-document fetches, hinny-server eviction/CORS/metrics, and the first published packages on crates.io, PyPI, and npm.',
-  lede: 'Hinny 0.4 brings multiple named vector fields per document, operational controls for hinny-server, dozens of correctness fixes, and prebuilt packages across Rust, Python, and Node.js.',
+  summary: 'Named multi-vector documents (Segment v10), offset pagination, full-document fetches, and new controls for monitoring and limiting open namespaces.',
+  lede: 'Hinny 0.4 brings multiple named vector fields per document, operational controls for hinny-server, and prebuilt server and C library downloads for macOS and Linux.',
   Cover: () => (
     <Cover
       coat="sun"
@@ -225,7 +222,7 @@ export const release04: Post = {
         ['release', '0.4.0'],
         ['vector fields', 'up to 255 / doc'],
         ['segment format', 'v10 (EXTS + VECS)'],
-        ['packages', 'crates.io · PyPI · npm'],
+        ['downloads', 'server · C library'],
         ['0.3 namespaces', 'read & evolve in place'],
       ]}
     />

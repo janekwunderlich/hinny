@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex'
 import { useRef, useState } from 'react'
-import { GITHUB_URL, INSTALL, RELEASED, UNRELEASED } from '#/data/site'
+import { FROM_SOURCE, GITHUB_URL, INSTALL, RELEASED, UNRELEASED } from '#/data/site'
 import { colors, fonts, radii, sizes, space, type } from '../tokens.stylex'
 import { Chevron, button } from './Button'
 import { CodeTabs, Copy, InlineCode } from './CodeBlock'
@@ -93,13 +93,6 @@ function InstallCommand() {
     </div>
   )
 }
-
-/** How to get the alpha from the repository, until packages are published. */
-const FROM_SOURCE = [
-  { name: 'Python', lang: 'shell' as const, code: `git clone ${GITHUB_URL}\npip install ./hinny/bindings/python   # builds the wheel with Rust 1.89+` },
-  { name: 'Rust', lang: 'shell' as const, code: `# Cargo.toml\n[dependencies]\nhinny = { git = "${GITHUB_URL}", tag = "v0.4.0" }` },
-  { name: 'Node.js', lang: 'shell' as const, code: `git clone ${GITHUB_URL}\ncd hinny/bindings/node && npm ci && npm run build` },
-]
 
 /** The docs' install section: the commands once released, the state of things until then. */
 export function InstallNotes() {

@@ -9,7 +9,7 @@ export const DOMAIN = 'hinny.dev'
 export const SITE_URL = `https://${DOMAIN}`
 
 /** True once packages are published to crates.io, PyPI, and npm. */
-export const RELEASED: boolean = true
+export const RELEASED: boolean = false
 
 /** The public source repository: linked from the header, footer and docs. Empty hides every
  * GitHub link. */
@@ -21,6 +21,13 @@ export const INSTALL = [
   { name: 'Rust', command: 'cargo add hinny' },
   { name: 'Node.js', command: 'npm install hinny' },
 ] as const
+
+const pythonSource = `hinny @ git+${GITHUB_URL}.git@v0.4.0#subdirectory=bindings/python`
+export const FROM_SOURCE = [
+  { name: 'Python', lang: 'shell' as const, code: `# In a uv project\nuv add '${pythonSource}'\n\n# Or with pip in a virtual environment\npython -m pip install '${pythonSource}'` },
+  { name: 'Rust', lang: 'shell' as const, code: `cargo add hinny --git ${GITHUB_URL} --tag v0.4.0` },
+  { name: 'Node.js', lang: 'shell' as const, code: `git clone --branch v0.4.0 --depth 1 ${GITHUB_URL}\ncd hinny/bindings/node && npm ci && npm run build` },
+]
 
 /** The state every install slot shows while RELEASED is false. */
 export const UNRELEASED = 'Alpha: builds from source'
