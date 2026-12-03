@@ -14,14 +14,13 @@ from urllib.request import urlretrieve
 
 import faiss
 import numpy as np
+from paths import DATA, HERE, RESULTS
 from scipy import sparse
 from threadpoolctl import threadpool_limits
 
-HERE = Path(__file__).resolve().parent
-DATA = HERE / "data"
-RESULTS = HERE / "results"
 SEED = 20261202
-NQ = 200
+# The queries of protocol 1. They stay the first of the tuning queries, so nothing is tested on them.
+FIRST = 200
 CONTROL = ["base", "vector10", "vector100", "topic10", "topic100"]
 DATASETS = ["movies", "glove", *CONTROL]
 SOURCES = {
@@ -56,7 +55,23 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def movies():
+def extend_choice(first, population, total, taken=()):
+    """`first`, then further distinct rows up to `total`, from a generator of their own: how many
+    queries there are changes neither the indexed rows nor the queries before."""
+    if total <= len(first):
+        return first[:total]
+    used = np.zeros(population, bool)
+    used[first] = True
+    used[np.asarray(taken, dtype=np.int64)] = True
+    rest = np.flatnonzero(~used)
+    more = total - len(first)
+    if more > len(rest):
+        raise ValueError(f"{total} queries asked for, {len(first) + len(rest)} rows available")
+    extra = np.random.default_rng(SEED + 1).choice(rest, more, replace=False)
+    return np.concatenate([first, extra])
+
+
+def movies(nq):
     # Only observed item and user IDs become rows. Missing ratings enter SVD as zeros.
     with zipfile.ZipFile(source("ml-20m.zip")) as z, z.open("ml-20m/ratings.csv") as f:
         next(f)
@@ -83,15 +98,17 @@ def movies():
         basis, _ = np.linalg.qr(a @ v, mode="reduced")
     u, s, vt = np.linalg.svd((a.T @ basis).T, full_matrices=False)
     scale = np.sqrt(s[:128])
-    user_ids = rng.choice(a.shape[0], NQ, replace=False)
+    user_ids = extend_choice(rng.choice(a.shape[0], FIRST, replace=False), a.shape[0], nq)
     return vt[:128].T * scale, (basis[user_ids] @ u[:, :128]) * scale, None, None
 
 
-def glove():
+def glove(nq):
     with gzip.open(source("glove-wiki-gigaword-200.gz"), "rb") as f:
         count, dims = map(int, next(f).split())
         rng = np.random.default_rng(SEED)
-        chosen = rng.choice(count, 100_000 + NQ, replace=False)
+        chosen = rng.choice(count, 100_000 + FIRST, replace=False)
+        documents, first = chosen[:100_000], chosen[100_000:]
+        chosen = np.concatenate([documents, extend_choice(first, count, nq, documents)])
         ids = {int(source_id): i for i, source_id in enumerate(chosen)}
         data = np.empty((len(chosen), dims), np.float32)
         found = 0
@@ -102,17 +119,18 @@ def glove():
                 )
                 found += 1
         assert found == len(chosen)
-    return data[:-NQ], data[-NQ:], None, None
+    return data[:-nq], data[-nq:], None, None
 
 
-def controlled(name):
+def controlled(name, documents, nq):
     scale = 1 if name == "base" else int(name.removeprefix("topic").removeprefix("vector"))
     env = {**os.environ, "SPREAD_BY": "topic" if name.startswith("topic") else "vector"}
     with tempfile.TemporaryDirectory(dir=DATA) as tmp:
-        subprocess.run([DATA / "export", tmp, str(scale)], env=env, check=True)
+        rows = str(documents + nq)
+        subprocess.run([DATA / "export", tmp, str(scale), rows], env=env, check=True)
         data = np.fromfile(Path(tmp) / "vectors.f32", "<f4").reshape(-1, 256)
         topics = np.fromfile(Path(tmp) / "topics.u32", "<u4")
-    return data[:-NQ], data[-NQ:], topics[:-NQ], topics[-NQ:]
+    return data[:-nq], data[-nq:], topics[:-nq], topics[-nq:]
 
 
 def assign_clusters(x, q):
@@ -159,11 +177,16 @@ def norm_stats(x, group):
     }
 
 
-def prepare(name):
+def prepare(name, tune, test, documents):
     dest = DATA / name
     dest.mkdir(exist_ok=True)
+    nq = tune + test
     x, q, group, query_group = (
-        movies() if name == "movies" else glove() if name == "glove" else controlled(name)
+        movies(nq)
+        if name == "movies"
+        else glove(nq)
+        if name == "glove"
+        else controlled(name, documents, nq)
     )
     x, q = (np.ascontiguousarray(a, dtype=np.float32) for a in (x, q))
     if group is None:
@@ -184,6 +207,8 @@ def prepare(name):
         "queries": norm_stats(q, query_group),
         "partition": "generator topics" if name in CONTROL else "database spherical k-means",
         "boundary_ties": ties,
+        # The first rows of q are the tuning queries, the rest the test queries.
+        "split": {"tune": tune, "test": test},
         "sha256": {},
     }
     for key, array in {
@@ -203,8 +228,15 @@ def prepare(name):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("datasets", nargs="*", default=DATASETS)
+    p.add_argument("--queries", type=int, default=1000, help="held-out test queries")
+    p.add_argument("--tune-queries", type=int, default=1000, help="disjoint tuning queries")
+    p.add_argument(
+        "--documents", type=int, default=200_000, help="indexed rows of each controlled dataset"
+    )
     args = p.parse_args()
-    DATA.mkdir(exist_ok=True)
+    if min(args.queries, args.tune_queries) < 1 or args.documents < 101:
+        p.error("at least one query of each kind and 101 documents")
+    DATA.mkdir(parents=True, exist_ok=True)
     RESULTS.mkdir(exist_ok=True)
     if set(args.datasets) & set(CONTROL):
         subprocess.run(
@@ -215,4 +247,4 @@ if __name__ == "__main__":
         for ds in args.datasets:
             if ds not in DATASETS:
                 p.error(ds)
-            prepare(ds)
+            prepare(ds, args.tune_queries, args.queries, args.documents)
