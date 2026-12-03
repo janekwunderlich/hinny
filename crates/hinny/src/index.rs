@@ -2031,7 +2031,7 @@ impl View {
                 let mut ids: Vec<u64> = self.segments.iter().filter_map(|s| s.segment.vector_generation(f).map(|g| g.id)).collect();
                 ids.sort_unstable();
                 ids.dedup();
-                let clusters = self.segments.iter().filter_map(|s| s.segment.vector_generation(f)).max_by_key(|g| (g.trained_on, g.id)).map_or(0, |g| g.centroids.len() / dims.next_power_of_two().max(64));
+                let clusters = self.segments.iter().filter_map(|s| s.segment.vector_generation(f)).max_by_key(|g| (g.trained_on, g.id)).map_or(0, |g| g.centroids.len() / g.padded);
                 crate::api::VectorFieldStats { name: String::new(), dims, metric, generations: ids.len(), clusters }
             })
             .collect();
@@ -2895,12 +2895,14 @@ impl View {
         let fresh = || if trace { crate::vector::Nearest::traced(k) } else { crate::vector::Nearest::new(k) };
         let mut top = fresh();
         let with_vectors: Vec<(usize, &SegEntry)> = self.segments.iter().enumerate().filter(|(_, s)| s.segment.vector_count(f) > 0).map(|(o, s)| (o, &**s)).collect();
-        // The query rotated once per rotation (segments of a namespace share one a field).
-        let mut rotated: Vec<(u64, Vec<f32>)> = Vec::new();
+        // The query rotated once per rotation (segments of a namespace share one a field, or have
+        // two while some are of a generation from before widths were multiples of 64).
+        let mut rotated: Vec<((u64, usize), Vec<f32>)> = Vec::new();
         for (_, s) in &with_vectors {
             if let Some(rotation) = s.segment.rotation(f) {
-                if !rotated.iter().any(|(r, _)| *r == rotation.seed) {
-                    rotated.push((rotation.seed, rotation.apply(&q)));
+                let which = (rotation.seed, rotation.padded);
+                if !rotated.iter().any(|(r, _)| *r == which) {
+                    rotated.push((which, rotation.apply(&q)));
                 }
             }
         }
@@ -3006,17 +3008,19 @@ impl View {
                 })
                 .collect();
             let Some(first) = views.first() else { return };
-            let Some((_, qr)) = rotated.iter().find(|(r, _)| *r == first.view.rotation.seed) else { return };
+            let Some((_, qr)) = rotated.iter().find(|(r, _)| *r == (first.view.rotation.seed, first.view.rotation.padded)) else { return };
+            // (Segments searched together have the same centroids.)
+            let router = crate::segment::Segment::router(parts.iter().map(|p| &*p.s.segment), f);
             if let [only] = &views[..] {
                 // (One segment: with one cluster it's compared exactly.)
                 let passing = parts.iter().find(|p| p.ordinal as u32 == only.ordinal).map_or(1.0, |p| p.passing);
-                only.view.search_rotated_by(&q, qr, only.ordinal, only.keep, only.among, top, nprobe, passing, stop, &public_key);
+                only.view.search_rotated_by(&q, qr, router, only.ordinal, only.keep, only.among, top, nprobe, passing, stop, &public_key);
                 return;
             }
             // What the members' filters and deletions keep, of all their vectors.
             let vectors: f64 = parts.iter().map(|p| p.s.segment.vector_count(f) as f64).sum();
             let passing = parts.iter().map(|p| p.passing * p.s.segment.vector_count(f) as f64).sum::<f64>() / vectors.max(1.0);
-            crate::vector::search_lists_by(&views, &q, qr, top, nprobe, passing, stop, &public_key);
+            crate::vector::search_lists_by(&views, router, &q, qr, top, nprobe, passing, stop, &public_key);
         };
         let vectors: usize = with_vectors.iter().map(|(_, s)| s.segment.vector_count(f)).sum();
         if groups.len() > 1 && vectors >= PARALLEL_VECTORS {
