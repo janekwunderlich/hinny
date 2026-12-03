@@ -4,6 +4,24 @@
 `results.md` (tables) and `results.json` (every number). What is compared, and how, is the comment at
 the top of `crates/hinny/examples/mips_ablation.rs`. Without a directory it only prints.
 
+Measured on the Apple M1 Max, Arch Linux ARM, at b58c15d. The one-minute load was 1.44 before the run and 3.81 afterwards. All 23 vector tests passed.
+
+At the fewest probes reaching Recall@10 ≥ 0.997, the upgraded orthogonal variant measured the following.
+
+| Lengths | Probes | Recall@10 | p50 ms | p99 ms | Codes scanned | Reranked |
+|---|---:|---:|---:|---:|---:|---:|
+| as generated | 1 | 0.9977 | 0.0326 | 0.0807 | 0.23% | 0.061% |
+| 10× by vector | 1 | 0.9988 | 0.0269 | 0.0652 | 0.22% | 0.011% |
+| 100× by vector | 1 | 1.0000 | 0.0268 | 0.0549 | 0.22% | 0.008% |
+| 10× by topic | 164 | 0.9970 | 0.4843 | 0.8105 | 29.83% | 1.338% |
+| 100× by topic | 92 | 0.9973 | 0.2884 | 0.4260 | 13.93% | 1.137% |
+
+[Full matched-recall and fixed-probe comparisons, filter measurements and paired 4-bit query results](results.md)
+
+## Historical macOS measurements
+
+The following discussion and end-to-end comparison describe the earlier M5 Pro pass.
+
 Run on an Apple M5 Pro (NEON), macOS, on 2026-12-02. **The machine was not idle** (load 6 to 16, with
 another benchmark running on one core): between two whole runs a row's p50 differed by 5% at the
 median, 11% at the 90th percentile and 15% at most. Within a run variants take turns, so their

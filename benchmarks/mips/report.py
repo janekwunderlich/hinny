@@ -25,6 +25,7 @@ NAMES = {
     "topic100": "Per-topic 100×",
 }
 LABELS = {
+    "scann": "ScaNN tree-AH",
     "hinny": "Hinny",
     "rabitq-f16": "RaBitQ FP16",
     "rabitq-f32": "RaBitQ FP32",
@@ -37,6 +38,7 @@ LABELS = {
     "flat": "FlatIP",
 }
 COLORS = {
+    "scann": "#008b91",
     "hinny": "#15141b",
     "rabitq-budget": "#b33232",
     "rabitq-f16": "#d87424",
@@ -201,7 +203,7 @@ def report():
             "with the same topic and noise draws."
         ),
         (
-            f"The reference host was an 18-core Apple M5 Pro with 48 GB. One-minute system load "
+            f"The reference host was a 10-core Apple M1 Max with 31 GiB running Arch Linux ARM. One-minute system load "
             f"at timing boundaries ranged from {min(load):.1f} to {max(load):.1f}. "
             "Small throughput differences on this shared host warrant replication."
         ),
@@ -428,9 +430,21 @@ def report():
                 rows,
             ),
         ]
+        summary.append("Recall@10 ≥ 0.99")
+        summary.append(table(["Engine", "B/vector", "R@10", "QPS", "p50 ms", "p99 ms"], [
+            [LABELS[kind], format(runs[ds, kind]["bytes_per_vector"], ".2f"),
+             *metrics(summaries([r for r in runs[ds, kind]["rows"] if r["k"] == 10], 0.99))]
+            for kind in ENGINES
+        ]))
         all_rows.append(
             table(["Engine", "Setting", "k", "Recall", "QPS", "p50 ms", "p99 ms"], detail)
         )
+    summary.append("## Full-precision norm statistics")
+    keys = ("min", "p50", "p95", "p99", "max", "max_over_p50", "p99_over_p50", "clusters", "within", "between", "total")
+    summary.append(table(["Dataset", "Population", *keys], [
+        [NAMES[ds], pop, *(dataset_stats[ds][pop][key] for key in keys)]
+        for ds in DATASETS for pop in ("database", "queries")
+    ]))
     (HERE / "SUMMARY.md").write_text("\n\n".join(summary) + "\n")
     (HERE / "CURVES.md").write_text("\n\n".join(all_rows) + "\n")
     plot(runs)

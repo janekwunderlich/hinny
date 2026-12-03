@@ -11,9 +11,9 @@
     "max_over_p50": 11.127525781470377,
     "p99_over_p50": 9.463193561551979,
     "clusters": 1000,
-    "within": 872.0808721464923,
-    "between": 4.475885478382166,
-    "total": 876.5567576248744
+    "within": 872.080872332964,
+    "between": 4.475885484158308,
+    "total": 876.556757817122
   },
   "queries": {
     "N": 200,
@@ -27,8 +27,8 @@
     "p99_over_p50": 8.42962610829317,
     "clusters": 182,
     "within": 121.65292305321495,
-    "between": 896.6380065927198,
-    "total": 1018.2909296459346
+    "between": 896.6380068535841,
+    "total": 1018.290929906799
   },
   "partition": "generator topics",
   "boundary_ties": {
@@ -36,8 +36,8 @@
     "100": 0
   },
   "sha256": {
-    "x": "a4d74802452979af9d37402150d40e1a078dc48d58d9102dbcc906beb5d1de3a",
-    "q": "fae45a791719278c766f50417b25cfe70a86db6f68e8d0ba18a5aac0366b7ea8",
+    "x": "041ce7d2bfac12e3037248cc5577a69f51842887bdc7ed04011584a0bc54e1fb",
+    "q": "de5f786d3d660caea6cf70ccbe11d966af04a30c03c2068c7d987d6654f30e86",
     "gt": "a4b29d682ded9042c9633b5e4f064447840ff3f8f7117cccf5c871d03adf9e0b",
     "group": "1dd5cb72c885fc343eb978e84ecabe2a26a8c692daf6788634692659e776d12f",
     "query_group": "e4930d3f19c64a67aaf1d1052210f7179ea4a1173f268f4fb24c360012e93075"

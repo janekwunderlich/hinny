@@ -6,7 +6,7 @@ This suite measures retrieval of the largest unnormalized inner products on two 
 
 ## Reproduce
 
-Run from the repository root with Rust, a C toolchain, uv and Python 3.12. The dependency pins reproduce the macOS ARM64 run. Source archives, prepared arrays, temporary indexes and the venv are ignored by Git. Allow several GB of scratch storage. Serial HNSW builds dominate elapsed time on this host.
+Run from the repository root with Rust, a C toolchain, uv and Python 3.12. ScaNN uses a separate Python 3.9 environment. Source archives, prepared arrays, temporary indexes and the venv are ignored by Git. Allow several GB of scratch storage. Serial HNSW builds dominate elapsed time on this host.
 
 ```sh
 cd benchmarks/mips
@@ -15,10 +15,14 @@ uv pip install --python .venv/bin/python -r requirements.txt
 .venv/bin/maturin build --release --locked --manifest-path ../../bindings/python/Cargo.toml -i .venv/bin/python
 uv pip install --python .venv/bin/python ../../target/wheels/hinny-*.whl
 
-VECLIB_MAXIMUM_THREADS=1 .venv/bin/python prepare.py
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+.venv/bin/python prepare.py
 .venv/bin/python run.py
 .venv/bin/python budget.py
 .venv/bin/python run.py --engines rabitq-budget
+uv venv --python 3.9 .venv-scann
+uv pip install --python .venv-scann/bin/python scann==1.4.2 numpy==2.0.2
+.venv/bin/python run.py --engines scann
 .venv/bin/python report.py
 ```
 
@@ -26,7 +30,7 @@ On a compatible rerun, the saved `*-budget.json` files supply the measured list 
 
 ## Data and exact answers
 
-- **MovieLens-20M.** Use every observed rating in the stable release. Build the sparse user × movie matrix with original rating values and zero for unseen pairs. Fit a rank-128 randomized SVD with 16 oversampling dimensions, three power iterations and intermediate QR factorizations. Use balanced factors U√Σ for users and V√Σ for movies, so dot products approximate the rating matrix. Include all 26,744 rated movies, and sample 200 distinct users as queries. Those users participate in the fit. They are distinct from every indexed entity. This is a retrieval workload, with no held-out ratings or exclusion of already-rated items. Different allocations of singular values between factors preserve rankings but change item norms, so the factor convention matters. The runner verifies the source ZIP against the SHA-256 in TensorFlow Datasets. On the reference machine, GroupLens TLS certificate validation failed. The retrieved ZIP passed the independently published SHA-256 before extraction. [GroupLens](https://grouplens.org/datasets/movielens/20m/) · [Checksum manifest](https://github.com/tensorflow/datasets/blob/master/tensorflow_datasets/url_checksums/movielens.txt)
+- **MovieLens-20M.** Use every observed rating in the stable release. Build the sparse user × movie matrix with original rating values and zero for unseen pairs. Fit a rank-128 randomized SVD with 16 oversampling dimensions, three power iterations and intermediate QR factorizations. Use balanced factors U√Σ for users and V√Σ for movies, so dot products approximate the rating matrix. Include all 26,744 rated movies, and sample 200 distinct users as queries. Those users participate in the fit. They are distinct from every indexed entity. This is a retrieval workload, with no held-out ratings or exclusion of already-rated items. Different allocations of singular values between factors preserve rankings but change item norms, so the factor convention matters. The runner verifies the source ZIP against the SHA-256 in TensorFlow Datasets. [GroupLens](https://grouplens.org/datasets/movielens/20m/) · [Checksum manifest](https://github.com/tensorflow/datasets/blob/master/tensorflow_datasets/url_checksums/movielens.txt)
 - **GloVe-200.** Sample 100,200 distinct rows uniformly without replacement from the original 400,000-word Wikipedia 2014 + Gigaword 5 GloVe embeddings. Index the first 100,000 sampled words and query with the other 200. Preserve the supplied 200-dimensional values and their lengths. This workload covers the vocabulary, including rare words. [Stanford GloVe](https://nlp.stanford.edu/projects/glove/) · [Gensim distribution](https://github.com/piskvorky/gensim-data/releases/tag/glove-wiki-gigaword-200)
 - **Controlled.** The Rust exporter imports the same generator as the native `vector_bench` example used by `DESIGN.md`. Generate 200,200 rows of dimension 256 and keep the last 200 as queries, leaving exactly 200,000 documents. Each row draws one of 1,000 topic centers and adds 0.8 times independent noise. The base vectors retain their original lengths. At spread S, the multiplier is `S^(u − ½)`, with u uniform on the generator’s discrete grid. Share one multiplier per topic or draw one per vector. Queries follow the same rule. Paired conditions share the underlying coordinates, topic IDs, and random draws. The stated 10× and 100× refer to the multiplier range. Measured extrema also include natural length variation.
 - **Norm statistics.** Compute every row’s L2 norm in float64. Report population variance within groups as the average squared deviation from the group mean, and across groups as the size-weighted variance of group means. Their sum equals total population variance. For the two real datasets, fit seeded spherical k-means to **database directions only** with `round(√N)` clusters, then assign documents and queries to their nearest direction. Normalization here only defines the diagnostic groups. The controlled datasets use the generator’s known topics. The JSON includes unrounded statistics, occupied group counts and total variance for each population.
@@ -43,7 +47,7 @@ On a compatible rerun, the saved `*-budget.json` files supply the measured list 
 | FAISS PQ FP32 | `IndexIVFPQFastScan`, four bits per subquantizer and D/4 subquantizers, followed by `IndexRefineFlat`. This gives one code bit per input dimension. |
 | FAISS IVFFlat / HNSWFlat / FlatIP | FP32 vectors. IVFFlat sweeps nprobe. HNSW uses M=16, efConstruction=80, efSearch ∈ {16,64,256,1024}. FlatIP searches every vector. |
 | USearch | Inner product, FP16 vectors, connectivity 16, expansion_add 80, expansion_search ∈ {16,64,256,1024}, one build and search thread. |
-| ScaNN | The wheel resolver found no CPython 3.12 macOS ARM64 build. Its 1.4.2 ARM64 and x86-64 wheels target Linux. USearch supplies the additional graph baseline. |
+| ScaNN | Dot product, square-root leaf count, two dimensions per AH block and exact reordering. Sweep 1, 4, 16, 64 and all leaves, with shortlists of k, 4k, 16k and 64k. |
 
 All IVF variants score inner products directly. FAISS’s native IP RaBitQ includes its centroid contribution for the translated residual x − c. The primary comparison retains that correction. No MIPS-to-L2 augmentation was applied. Ordinary IVF builds use `round(sqrt(N))` lists, a seeded sample of at most 32,768 training documents, and refinement factors 4 and 16 where applicable. The larger matched-budget index trains on up to `max(32768, 39*nlist)` documents, capped by the corpus size. MovieLens and GloVe exhaust their training sets below FAISS’s suggested 39 points per centroid at the matched size. The JSON records actual training counts. The rotated coordinates, training sample and list count differ from the direct constructors. The under-ceiling comparison selects among the measured list counts and refinement settings. Other feasible list counts could give different throughput. The curves measure complete engines and cannot isolate the causal contribution of the direction/magnitude decomposition. [FAISS 1.16.0 residual encoding and native IP centroid term](https://github.com/facebookresearch/faiss/blob/v1.16.0/faiss/IndexIVFRaBitQFastScan.cpp#L380-L401)
 
@@ -53,6 +57,18 @@ Each FAISS search and build uses one OpenMP thread. BLAS/Accelerate and global R
 
 ## Reference machine
 
-Apple MacBook Pro (Mac17,9), M5 Pro, 18 CPU cores (6 Super and 12 Performance as reported by macOS), 48 GB unified memory, ARM64. macOS 27.3 (26C5056a), Darwin 27.3.0. CPython 3.12.15, Rust 1.99.1, Hinny 0.4.0 at `b25167506f0bf39986fd57da34361483f44477fe`, NumPy 2.5.5, SciPy 1.18.1, faiss-cpu 1.16.0, USearch 2.26.6. The FAISS wheel reports `OPTIMIZE DD ARM_NEON MAC_METAL`. The suite uses CPU indexes. Core placement and frequency follow the macOS scheduler on a shared laptop. Per-engine start/end load averages appear in the raw output. These timings characterize this ARM64 host; SIMD kernels, threading libraries and relative throughput can differ on x86-64.
+Apple M1 Max with 2 Icestorm and 8 Firestorm cores, 31 GiB RAM, Arch Linux ARM, kernel 7.2.11-14-1-ARCH aarch64. Rust 1.100.1, CPython 3.12.16, FAISS 1.16.0 and USearch 2.26.6. Hinny 0.4.0 was built from b58c15dc860c63754d49c5bb49900f1a8e7028d9. ScaNN 1.4.2 ran on CPython 3.9.25 with NumPy 2.0.2. Its Python 3.12 import failed with the following error.
 
-Branch `t3/mips-external-baseline-benchmarks` in `/Users/janek/.t3/worktrees/hinny/t3-ce7915e1-2eb36dd4e6e23ecd`.
+```text
+ImportError: Python version mismatch: module was compiled for Python 3.9, but the interpreter version is incompatible: 3.12.16 (main, Nov 11 2026, 00:17:04) [Clang 23.1.3 ].
+```
+
+| Phase | Starting one-minute load | Ending one-minute load |
+|---|---:|---:|
+| Rust ablation | 1.44 | 3.81 |
+| Default engine sweep | 1.43 | 1.53 |
+| Byte calibration | 1.30 | 1.42 |
+| Matched-byte RaBitQ | 1.40 | 1.41 |
+| ScaNN | 1.34 | 1.56 |
+
+Each phase started after a host-wide process check. These observations sample the phase boundaries. The raw engine files also record load at the boundaries of their query sweeps.

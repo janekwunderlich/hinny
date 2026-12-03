@@ -26,6 +26,7 @@ import faiss
 import hinny
 import numpy as np
 from prepare import DATA, DATASETS, HERE, RESULTS, digest
+from timing import PASSES, measure
 from threadpoolctl import threadpool_info, threadpool_limits
 from usearch.index import Index as USearch
 from usearch.index import MetricKind
@@ -41,9 +42,10 @@ ENGINES = [
     "flat",
     "rabitq-rot",
     "rabitq-budget",
+    "scann",
 ]
 BUILDER_THREADS = 1
-PASSES = 2
+
 
 
 def grid(nlist):
@@ -164,29 +166,6 @@ def usearch_index(x, directory):
         lambda v, k: index.search(v, k, threads=1).keys,
         {"dtype": "f16", "connectivity": 16, "expansion_add": 80},
     )
-
-
-def measure(search, qs, gt, k):
-    correct = 0
-    for v, truth in zip(qs, gt):
-        ids = set(search(v, k))
-        correct += len(ids.intersection(truth[:k]))
-    durations = []
-    for _ in range(PASSES):
-        for v in qs:
-            start = time.perf_counter_ns()
-            search(v, k)
-            durations.append(time.perf_counter_ns() - start)
-    t = np.array(durations) / 1e6
-    return {
-        "k": k,
-        "recall": correct / (len(qs) * k),
-        "correct": correct,
-        "qps": 1000 / t.mean(),
-        "p50_ms": np.median(t),
-        "p99_ms": np.percentile(t, 99),
-        "latency_ns": durations,
-    }
 
 
 def extend_refinement(rows, configure, search, qs, gt, n, nlist):
@@ -317,7 +296,7 @@ if __name__ == "__main__":
         "--engines",
         nargs="+",
         choices=ENGINES,
-        default=[e for e in ENGINES if e != "rabitq-budget"],
+        default=[e for e in ENGINES if e not in ("rabitq-budget", "scann")],
     )
     p.add_argument("--resume", action="store_true", help="skip complete dataset/engine files")
     args = p.parse_args()
@@ -327,4 +306,7 @@ if __name__ == "__main__":
             for kind in args.engines:
                 if args.resume and (RESULTS / f"{name}--{kind}.json").exists():
                     continue
-                run(name, kind)
+                if kind == "scann":
+                    subprocess.run([HERE / ".venv-scann/bin/python", HERE / "scann_engine.py", name], check=True)
+                else:
+                    run(name, kind)
