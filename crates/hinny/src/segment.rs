@@ -60,7 +60,8 @@ const MAGIC: u32 = u32::from_le_bytes(*b"HNYS");
 /// number.
 /// 9: vectors compared by another metric than cosine (`vector::Metric`), which the vector header
 /// then names; for dot product with what its search keeps per vector and per list (`along`,
-/// `longest`). Only such a segment is written as 9: one whose vectors are cosine's, or that
+/// `longest`), and where a flag says so what each list and block can hold at most
+/// (`HAS_SPANS`). Only such a segment is written as 9: one whose vectors are cosine's, or that
 /// has none, is version 8 to the byte, and a build from before metrics reads it as it always
 /// did and refuses the others by number.
 /// 8: the vectors as a search reads them (blocked codes, estimate factors, rows in code order),
@@ -91,9 +92,14 @@ const VECS: &[u8; 4] = b"VECS";
 /// The bytes before a version 8 segment's centroids: what earlier versions had (32), the
 /// generation, what it was trained on and measured on (16), and a probe budget per depth.
 const VECTOR_HEADER: usize = 48 + 4 * vector::DEPTHS;
-/// What version 9 adds to them: the metric (u32), and 12 bytes of zeros that keep the arrays
-/// after it where they are aligned.
+/// What version 9 adds to them: the metric (u32), flags (u32, `HAS_SPANS`), and 8 bytes of zeros
+/// that keep the arrays after it where they are aligned.
 const METRIC_HEADER: usize = 16;
+/// After the rows of a section of dot product's are what its lists and blocks can hold at most
+/// (`vector::Span`: one a list, one a block). A build from before there were any wrote 0 here and
+/// reads no flags and nothing after the rows, so it reads a segment with them as it did, and this
+/// one reads a segment without them and only skips less.
+const HAS_SPANS: u32 = 1;
 /// The bytes one checksum covers.
 const SUM_CHUNK: usize = 1 << 20;
 const SUMS_MAGIC: u32 = 0x534d_5553; // "SUMS"
@@ -361,6 +367,9 @@ struct VectorSection {
     metric: vector::Metric,
     along: usize,
     longest: usize,
+    /// Where `vector::Built`'s spans are (0: a segment without them).
+    list_spans: usize,
+    block_spans: usize,
     rows: usize,
     full: usize,
     /// Full-precision rows as f16 (else f32).
@@ -457,6 +466,7 @@ fn vector_section(map: &[u8], vat: usize, version: u32, docs: usize, body_end: u
     }
     let mut budgets = vector::Budgets::default();
     let mut metric = vector::Metric::Cosine;
+    let mut flags = 0;
     let (mut generation, mut trained_on) = (0, 0);
     if summed {
         (generation, trained_on) = (u64_at(body, vat + 32), u32_at(body, vat + 40));
@@ -466,6 +476,7 @@ fn vector_section(map: &[u8], vat: usize, version: u32, docs: usize, body_end: u
         }
         if with_metric {
             metric = vector::Metric::from_code(u32_at(body, vat + VECTOR_HEADER)).ok_or_else(|| Error::new(ErrorKind::InvalidData, format!("segment {} is damaged: its vectors are of a metric this hinny doesn't know", path.display())))?;
+            flags = u32_at(body, vat + VECTOR_HEADER + 4);
         }
     }
     let mut at = vat + head;
@@ -503,6 +514,8 @@ fn vector_section(map: &[u8], vat: usize, version: u32, docs: usize, body_end: u
     let (along, longest) = if metric == vector::Metric::Dot { (take(mul(count, 4))?, take(mul(clusters, 4))?) } else { (0, 0) };
     let rows = take(mul(docs, 4))?;
     let full = take(mul(count, dims).and_then(|n| mul(n, if half { 2 } else { 4 })))?;
+    let spans = |n: usize| mul(n, std::mem::size_of::<vector::Span>());
+    let (list_spans, block_spans) = if metric == vector::Metric::Dot && flags & HAS_SPANS != 0 { (take(spans(clusters))?, take(spans(block_count))?) } else { (0, 0) };
     if u32_at(body, offsets) != 0 || u32_at(body, offsets + clusters * 4) as usize != count || (summed && u32_at(body, starts) != 0) {
         return Err(damaged("has invalid list boundaries"));
     }
@@ -523,7 +536,7 @@ fn vector_section(map: &[u8], vat: usize, version: u32, docs: usize, body_end: u
         let row = u32_at(body, rows + d * 4);
         if row != u32::MAX && row as usize >= count { return Err(damaged("has an invalid vector row")); }
     }
-    Ok(VectorSection { dims, padded, clusters, count, seed, nprobe, centroids, radius, offsets, docs: docs_at, codes, norms: norms_at, ips, starts, blocks, block_count, pre, by_code: summed, generation, trained_on, budgets, metric, along, longest, rows, full, half })
+    Ok(VectorSection { dims, padded, clusters, count, seed, nprobe, centroids, radius, offsets, docs: docs_at, codes, norms: norms_at, ips, starts, blocks, block_count, pre, by_code: summed, generation, trained_on, budgets, metric, along, longest, list_spans, block_spans, rows, full, half })
 }
 
 impl Segment {
@@ -839,6 +852,8 @@ impl Segment {
             metric: v.metric,
             along: if v.along != 0 { self.slice(v.along, v.count) } else { &[] },
             longest: if v.longest != 0 { self.slice(v.longest, v.clusters) } else { &[] },
+            list_spans: if v.list_spans != 0 { self.slice(v.list_spans, v.clusters) } else { &[] },
+            block_spans: if v.block_spans != 0 { self.slice(v.block_spans, v.block_count) } else { &[] },
         })
     }
 
@@ -2078,6 +2093,7 @@ fn write_vectors(out: &mut Summed, pos: &mut u64, docs: usize, vectors: &[Option
     // The metric, in a segment of a version that has it (another than cosine, or several fields).
     if with_metric {
         head.extend_from_slice(&built.metric.code().to_le_bytes());
+        head.extend_from_slice(&if built.metric == vector::Metric::Dot { HAS_SPANS } else { 0 }.to_le_bytes());
         head.resize(VECTOR_HEADER + METRIC_HEADER, 0);
     }
     let at = put(out, pos, &head)?;
@@ -2120,6 +2136,12 @@ fn write_vectors(out: &mut Summed, pos: &mut u64, docs: usize, vectors: &[Option
         put(out, pos, &v.to_f16().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
     }
     align(out, pos)?;
+    if built.metric == vector::Metric::Dot {
+        for spans in [&built.list_spans, &built.block_spans] {
+            put(out, pos, &spans.iter().flat_map(|s| [s.min_along, s.max_along, s.radius]).flat_map(f32::to_le_bytes).collect::<Vec<u8>>())?;
+            align(out, pos)?;
+        }
+    }
     Ok(at)
 }
 

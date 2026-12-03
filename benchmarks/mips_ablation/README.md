@@ -1,0 +1,69 @@
+# What each part of dot-product search is worth
+
+`cargo run --release -p hinny --example mips_ablation -- benchmarks/mips_ablation` writes
+`results.md` (tables) and `results.json` (every number). What is compared, and how, is the comment at
+the top of `crates/hinny/examples/mips_ablation.rs`. Without a directory it only prints.
+
+Run on an Apple M5 Pro (NEON), macOS, on 2026-12-02. **The machine was not idle** (load 6 to 16, with
+another benchmark running on one core): between two whole runs a row's p50 differed by 5% at the
+median, 11% at the 90th percentile and 15% at most. Within a run variants take turns, so their
+differences are better than that, but those under 5% are not results. Recall, misses, codes scanned,
+reranks and everything about quantization came out identical in both runs.
+
+## What it says
+
+200,000 × 256, recall@10 ≥ 0.997, p50 in ms (the rest is in `results.md`):
+
+| Lengths | Distance residual | Lifted | Same lists, translated (as FAISS) | Same lists, translated by the list's mean | Orthogonal, before | Orthogonal, upgraded |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| as generated | 0.190 | 0.051 | 0.024 | 0.022 | 0.022 | 0.022 |
+| 10× by vector | 0.358 | 0.599 | 0.021 | 0.021 | 0.021 | 0.020 |
+| 100× by vector | 0.579 | 1.885 | 0.019 | 0.019 | 0.019 | 0.019 |
+| 10× by topic | 0.813 | 2.281 | 0.446 | 0.353 | 0.366 | 0.333 |
+| 100× by topic | 0.963 | 3.135 | 0.335 | 0.249 | 0.254 | 0.207 |
+
+- **Most of it is the lists.** By direction, probed by what they promise, any of the encodings is
+  within reach; by distance, the lifted one is while lengths are much alike (4 probes as
+  generated, at twice the code), and neither is when they aren't.
+- **The orthogonal encoding beats the translated one as FAISS has it only where topics differ in
+  length**: 1.3× less time at 100× (reranks 1.14% against 1.88%), and no difference where one list
+  answers the query.
+- **It does not beat the best translated one.** With the list's own mean, and the query's multiple of
+  it that leaves the least, reranks are fewer (1.02% against 1.14% at 100× by topic) and the time the
+  same. That one needs a second vector a list (3.2 bytes a vector here) and its lists would
+  have to be encoded again when merged, as the mean moves (reasoned, not built); the orthogonal one is of the shared centroid.
+- **Signed list bounds** do nearly nothing: 39.97% → 39.72% and 25.01% → 24.93% of codes by topic,
+  none elsewhere, and no time that can be told from noise, for 12 bytes a list.
+- **The product's own bound** takes 2% to 11% off the time, by arithmetic: it rules out nothing more
+  here that matters (the slack it removes is only where the cosine's bound passes 1), and reranks are
+  the same to 0.001%.
+- **Blocks by λ** are the one that saves codes: 39.97% → 29.83% and 25.01% → 13.93% by topic at
+  matched recall, and 13.5% → 5.5% and 3.3% by vector at 32 probes, for 0.4 bytes a vector. Skipping
+  blocks in documents' order saves next to nothing: it is the order that does it.
+- **What that order costs:** a masked filter whose documents have neighbouring numbers is slower, by
+  up to 54% at p50 (as generated, 5% passing: 0.234 → 0.362 ms), which is what scattered documents
+  cost in either order. Scattered filters are unchanged or up to 38% faster. Recall is the same.
+- **The query to 4 bits**: over all pairs, rounding to the nearest level breaks the bound less often
+  than rounding at random, and is nearer by RMS error, at every ε and distribution. Against the float
+  query, violations are 7% to 9% more at ε = 1.9, 12% to 14% at 2.5 and 11% to 21% at 3.0; at random,
+  14% to 17%, 25% to 28% and 29% to 49%. (Of true neighbours alone there are too few violations to
+  order them.) ε decides far more than rounding does: 2.5% to 3.0% of bounds are wrong at 1.9, 0.5% to
+  0.7% at 2.5 and 0.10% to 0.15% at 3.0, for 1.1× to 2.4× the reranks of 1.9.
+
+Synthetic data only, where every topic is a ball of the same width: nothing here says what real
+embeddings do. One probe answers the first three distributions, so their matched rows compare little
+but the cost of one list; the rows at 8 and 32 probes say more.
+
+## Before and after, end to end
+
+`vector_bench synthetic 200000 256 dot SPREAD` (`SPREAD_BY=topic` for the last two), the commit
+before (b251675) and after, alternating, three runs each, the median p50 in ms at the calibrated
+budget and at 64 probes. Recall and reranks are the same in every pair.
+
+| Lengths | Calibrated: before | after | Codes scanned | 64 probes: before | after | Codes scanned |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| as generated | 0.040 | 0.037 | 2.1% → 2.1% | 0.136 | 0.122 | 23.2% → 23.2% |
+| 10× by vector | 0.034 | 0.030 | 2.1% → 1.1% | 0.117 | 0.074 | 23.0% → 9.2% |
+| 100× by vector | 0.033 | 0.027 | 2.2% → 0.8% | 0.121 | 0.064 | 23.1% → 5.4% |
+| 10× by topic | 0.498 | 0.415 | 51.3% → 38.5% | 0.237 | 0.215 | 20.8% → 15.8% |
+| 100× by topic | 0.331 | 0.253 | 25.6% → 15.5% | 0.282 | 0.208 | 19.5% → 11.6% |

@@ -7,6 +7,15 @@ All notable changes to Hinny are documented in this file.
 ### Breaking changes
 - The engine uses new on-disk identifiers. Reindex data written by Hinny 0.4.0 or earlier into a new directory before upgrading, and rebuild read replicas from the new primary. Regenerate the macOS file-name index as well.
 
+### Changed
+- **Dot-product search:** lists are bounded by the least and greatest `λ` in them, codes by the product's own bound instead of a distance's, and within a list vectors go by `λ` so that blocks of 32 codes that can't hold a result are passed over. Segments keep 12 more bytes a list and a block, after everything earlier builds read and flagged in reserved header bytes: the segment version is unchanged and either build reads the other's. Filtered searches whose matches have neighbouring document numbers lose the advantage they had over scattered ones: up to 54% slower at p50, measured at 5% passing (`benchmarks/mips_ablation`).
+
+### Added
+- `examples/mips_ablation.rs`: each part of dot-product search against lifted, distance-residual and translated-residual codes in one search loop.
+
+### Fixed
+- A dot-product list could be skipped by a bound that rounding had made too low (the query's part across the centroid came out up to 2.4e-4 of its length too short) when the query was nearly along its centroid.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added

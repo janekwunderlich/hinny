@@ -311,7 +311,9 @@ Namespaces select a metric once at creation (`cosine` default, `euclidean`, or `
 * **Dot Product:** Standard distance reductions degrade when vector lengths vary widely (scanning 93% of codes at 100× length spread). Hinny decouples direction and magnitude:
   * Centroids cluster unit-normalized **directions**, grouping long and short vectors of the same topic together.
   * Each vector decomposes orthogonally as `x = λc + r` (`r ⊥ c`), storing exact `λ` (4 bytes) and RaBitQ-encoding only `r`. Thus `⟨q, x⟩ = λ⟨q, c⟩ + ⟨q', r⟩` stays invariant to vector magnitude.
-  * Lists probe in descending order of direction similarity × max vector norm in that list, skipping lists whose upper bound falls below the `k`-th hit.
+  * Lists probe in descending order of direction similarity × max vector norm in that list, skipping lists whose upper bound falls below the `k`-th hit: `min(‖q‖·longest, max(λ_max⟨q, c⟩, λ_min⟨q, c⟩) + ‖q'‖·radius)`.
+  * Codes are bounded as the product itself, `λ⟨q, c⟩ + ‖q'‖‖r‖·min(1, est + bound)`, not by way of a distance.
+  * Within a list, vectors go by descending `λ`, and each block of 32 codes keeps its least and greatest `λ` and longest `r` (12 bytes a block) so a search passes over blocks that can't hold a result. Segments without these spans still read (and older builds read segments with them); a merge adds them. Ablation and costs: `benchmarks/mips_ablation`.
 
 <details>
 <summary>Vector engine benchmarks, filtered recall, metrics & experiments that didn't help</summary>
