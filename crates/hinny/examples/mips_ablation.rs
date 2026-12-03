@@ -29,11 +29,13 @@
 
 use std::cell::OnceCell;
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
 use hinny::Metric;
 use hinny::bitmap::Bitmap;
+use hinny::mips_bounds::{self, Across, Approach, Clustering, Lists, MAX_AXES, Summaries, WORTH_ASKING, Weighting};
 use hinny::stop::Stop;
 use hinny::vector::{self, Among, Blocked, Nearest, Pre, QueryCode, Rotation, Rows, Span, VectorRef, View};
 use rayon::prelude::*;
@@ -76,15 +78,55 @@ struct Spread {
     name: &'static str,
     factor: f32,
     by_topic: bool,
+    /// Items and users instead of topics (`recommended`).
+    recommended: bool,
 }
 
-const SPREADS: [Spread; 5] = [
-    Spread { name: "as generated", factor: 1.0, by_topic: false },
-    Spread { name: "10× by vector", factor: 10.0, by_topic: false },
-    Spread { name: "100× by vector", factor: 100.0, by_topic: false },
-    Spread { name: "10× by topic", factor: 10.0, by_topic: true },
-    Spread { name: "100× by topic", factor: 100.0, by_topic: true },
+const SPREADS: [Spread; 6] = [
+    Spread { name: "as generated", factor: 1.0, by_topic: false, recommended: false },
+    Spread { name: "10× by vector", factor: 10.0, by_topic: false, recommended: false },
+    Spread { name: "100× by vector", factor: 100.0, by_topic: false, recommended: false },
+    Spread { name: "10× by topic", factor: 10.0, by_topic: true, recommended: false },
+    Spread { name: "100× by topic", factor: 100.0, by_topic: true, recommended: false },
+    Spread { name: "heavy-tailed, 1e-4 to 30, queries of another population", factor: 1.0, by_topic: false, recommended: true },
 ];
+
+/// What matrix factorization makes of ratings, roughly: `n` items whose lengths go from 1e-4 (never
+/// rated) to 30 (by everyone), most of them short, each a few of 40 genres in factors that matter less
+/// and less, and the more popular the more of one direction all of them share; then `queries` users, who
+/// hold that direction, a few genres and a taste of their own, and are none of them items.
+/// (Synthetic: it has the shape and the lengths of such data, not its recall.)
+fn recommended(n: usize, queries: usize) -> Vec<f32> {
+    const GENRES: usize = 40;
+    let mut rng = Rng(0x6A09_E667_F3BC_C909);
+    let factor: Vec<f32> = (0..DIMS).map(|d| 1.0 / (1.0 + d as f32 / 8.0).sqrt()).collect();
+    let of_factors = |rng: &mut Rng| -> Vec<f32> { unit_length(factor.iter().map(|f| f * rng.normal()).collect()) };
+    let common = of_factors(&mut rng);
+    let genres: Vec<Vec<f32>> = (0..GENRES).map(|_| of_factors(&mut rng)).collect();
+    let mut out = Vec::with_capacity((n + queries) * DIMS);
+    for i in 0..n + queries {
+        let item = i < n;
+        let popularity = rng.unit();
+        let mut v = of_factors(&mut rng);
+        let shared = if item { 0.2 + popularity } else { 0.8 };
+        v.iter_mut().zip(&common).for_each(|(x, c)| *x += shared * c);
+        for _ in 0..3 {
+            let (genre, by) = (&genres[(rng.next() % GENRES as u64) as usize], 0.4 + 0.6 * rng.unit());
+            v.iter_mut().zip(genre).for_each(|(x, g)| *x += by * g);
+        }
+        // 1e-4 to 30 evenly on a logarithmic scale would be as many of 30 as of 1e-4: the square
+        // root makes the tail the long ones'.
+        let length = if item { 1e-4 * 3e5f32.powf(1.0 - (1.0 - popularity).sqrt()) } else { 0.5 + rng.unit() };
+        out.extend(unit_length(v).into_iter().map(|x| length * x));
+    }
+    out
+}
+
+fn unit_length(mut v: Vec<f32>) -> Vec<f32> {
+    let length = vector::dot(&v, &v).sqrt();
+    v.iter_mut().for_each(|x| *x /= length);
+    v
+}
 
 /// `vector_bench`'s synthetic vectors: each a topic's centre and noise, then made 1/√factor to
 /// √factor times as long (evenly on a logarithmic scale).
@@ -118,7 +160,7 @@ struct Data {
 
 impl Data {
     fn new(n: usize, queries: usize, spread: Spread) -> Data {
-        let all = generate(n + queries, spread);
+        let all = if spread.recommended { recommended(n, queries) } else { generate(n + queries, spread) };
         let half: Vec<u16> = vector::to_f16(&all[..n * DIMS]);
         let rotation = Rotation::new(DIMS, SEED);
         let rotated = half.par_chunks(DIMS).flat_map_iter(|h| rotation.apply_ref(VectorRef::F16(h))).collect();
@@ -172,6 +214,8 @@ enum Route {
     Product,
     /// The centroid's distance from the query (among lifted vectors).
     Distance,
+    /// One of the library's, worked out from ⟨q, c⟩ (`Upgrades::fused`).
+    Library(mips_bounds::Route),
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -182,10 +226,18 @@ struct Upgrades {
     direct: bool,
     /// Blocks of 32 passed over by their spans.
     blocks: bool,
+    /// Lists ordered, bounded and skipped by the one product ⟨q, c⟩ each, before anything else of
+    /// them is read, and the search done when none that are left can hold a result.
+    fused: bool,
+    /// Lists and blocks bounded by the directions the list's rests lie along.
+    axes: bool,
 }
 
-const NONE: Upgrades = Upgrades { lists: false, direct: false, blocks: false };
-const ALL: Upgrades = Upgrades { lists: true, direct: true, blocks: true };
+const NONE: Upgrades = Upgrades { lists: false, direct: false, blocks: false, fused: false, axes: false };
+const ALL: Upgrades = Upgrades { lists: true, direct: true, blocks: true, fused: false, axes: false };
+const FUSED: Upgrades = Upgrades { fused: true, ..ALL };
+/// What the library does.
+const LIBRARY: Upgrades = Upgrades { axes: true, ..FUSED };
 
 /// Vectors in lists, coded, as a search reads them.
 struct Layout {
@@ -203,6 +255,8 @@ struct Layout {
     longest: Vec<f32>,
     list_spans: Vec<Span>,
     block_spans: Vec<Span>,
+    /// (Orthogonal, in the library's order: none otherwise.)
+    summaries: Summaries,
     /// Rows in half precision, in the codes' order.
     full: Vec<u16>,
 }
@@ -213,6 +267,9 @@ struct Trace {
     /// The lists it reached within its budget, scanned or skipped.
     reached: Vec<u32>,
     lists_skipped: usize,
+    /// Those it scanned codes of, and whether it was done before its budget was.
+    lists_scanned: usize,
+    stopped: bool,
 }
 
 impl Layout {
@@ -281,7 +338,16 @@ impl Layout {
             longest,
             list_spans,
             block_spans,
+            summaries: Summaries::default(),
         }
+    }
+
+    /// With up to `axes` axes a list, and probed in the order of `route`.
+    fn with_axes(mut self, data: &Data, axes: usize, route: mips_bounds::Route) -> Layout {
+        let lists = Lists { centroids: &self.centroids, padded: self.p, offsets: &self.offsets, along: &self.term, rest: &|j| self.pre[j].norm, rotated: &|j| data.rotated(self.docs[j] as usize).to_vec() };
+        self.summaries = Summaries::build(&lists, axes);
+        self.route = Route::Library(route);
+        self
     }
 
     /// Bytes a vector a search keeps besides its row: what `with` needs, every array counted.
@@ -299,6 +365,11 @@ impl Layout {
         if with.blocks {
             bytes += size_of_val(&self.block_spans[..]);
         }
+        if with.axes {
+            bytes += self.summaries.bytes();
+        } else if with.fused {
+            bytes += f32s(self.summaries.centroid_sq.len());
+        }
         bytes as f64 / self.docs.len() as f64
     }
 
@@ -309,7 +380,20 @@ impl Layout {
         let qq = vector::dot(qr, qr);
         let length = qq.sqrt();
         let centroid = |c: usize| &self.centroids[c * p..(c + 1) * p];
+        // (The library's routes and bounds, of one product a list.)
+        let mut approaches: Vec<Approach> = Vec::new();
+        let mut uppers: Vec<f32> = Vec::new();
+        if with.fused {
+            for c in 0..lists {
+                let a = Approach::new(vector::dot(qr, centroid(c)), self.summaries.centroid_sq[c], qq);
+                let lengths = self.longest[c] * length;
+                approaches.push(a);
+                uppers.push(if self.offsets[c] == self.offsets[c + 1] { f32::NEG_INFINITY } else { (lengths.min(self.list_spans[c].most(a.product, a.across)) + ROUNDING * lengths).next_up() });
+            }
+        }
+        let mut onwards: Vec<f32> = Vec::new();
         let mut order: Vec<(f32, usize)> = match self.route {
+            Route::Library(route) => (0..lists).map(|c| (route.key(&approaches[c], self.list_spans[c], self.longest[c], uppers[c], length, p), c)).collect(),
             Route::Promise => {
                 let unit: Vec<f32> = qr.iter().map(|x| x / length).collect();
                 (0..lists).map(|c| (-self.longest[c] * (1.0 - vector::dist2(&unit, centroid(c)) / 2.0), c)).collect()
@@ -323,6 +407,7 @@ impl Layout {
         let mut qc: Option<QueryCode> = None;
         let mut weighted = [0u32; 32];
         let mut part = vec![0f32; p];
+        let mut beside = Across::new(p);
         let rows = Rows::F16(&self.full);
         for probed in 0..lists {
             if probed == sorted {
@@ -331,9 +416,23 @@ impl Layout {
                     order[sorted..].select_nth_unstable_by(stretch - 1, nearer);
                 }
                 order[sorted..sorted + stretch].sort_unstable_by(nearer);
+                if with.fused {
+                    let mut most = order[sorted + stretch..].iter().fold(f32::NEG_INFINITY, |most, o| most.max(uppers[o.1]));
+                    onwards.resize(sorted + stretch, most);
+                    for at in (sorted..sorted + stretch).rev() {
+                        most = most.max(uppers[order[at].1]);
+                        onwards[at] = most;
+                    }
+                }
                 sorted += stretch;
             }
             if probed >= nprobe && top.len() >= top.k {
+                break;
+            }
+            if with.fused && -onwards[probed] > top.threshold() {
+                if let Some(t) = &mut trace {
+                    t.stopped = true;
+                }
                 break;
             }
             let c = order[probed].1;
@@ -341,9 +440,18 @@ impl Layout {
             if let Some(t) = &mut trace {
                 t.reached.push(c as u32);
             }
+            if with.fused && -uppers[c] > top.threshold() {
+                if let Some(t) = &mut trace {
+                    t.lists_skipped += 1;
+                }
+                continue;
+            }
             // The list's terms: ⟨q, x⟩ = `constant` + `times` · term + ⟨q − part, r⟩.
             let anchor = &self.anchors[c * p..(c + 1) * p];
-            let (square, product) = (vector::dot(anchor, anchor), vector::dot(qr, anchor));
+            let (square, product) = match approaches.get(c) {
+                Some(a) => (a.centroid_sq, a.product),
+                None => (vector::dot(anchor, anchor), vector::dot(qr, anchor)),
+            };
             let share = if square > 0.0 { product / square } else { 0.0 };
             let (constant, times, taken) = match self.encoding {
                 Encoding::Orthogonal => (0.0, product, share),
@@ -357,7 +465,8 @@ impl Layout {
             if n == 0 {
                 continue;
             }
-            let skip = if with.lists || self.encoding != Encoding::Orthogonal {
+            let mut most = None;
+            let mut skip = if with.lists || self.encoding != Encoding::Orthogonal {
                 !reaches(top, lengths.min(constant + self.list_spans[c].most(times, across)))
             } else {
                 // As it was: the longest vector's length along the centroid, whatever its sign.
@@ -365,24 +474,43 @@ impl Layout {
                 let across = (qq - share * product).max(0.0).sqrt();
                 top.len() >= top.k && -(self.longest[c] * reach + across * self.list_spans[c].radius) > top.threshold()
             };
+            let hopeful = self.summaries.as_ref().at_best(c, across).is_some_and(|rest| with.axes && !reaches(top, self.list_spans[c].along(product) + rest));
+            let left = || self.block_spans[self.blocked.starts[c] as usize..self.blocked.starts[c + 1] as usize].iter().filter(|s| reaches(top, s.most(product, across))).take(WORTH_ASKING).count();
+            if !skip && hopeful && left() >= WORTH_ASKING {
+                beside.set(qr, &part);
+                most = beside.most(&self.summaries.as_ref(), c, |rest| !reaches(top, self.list_spans[c].along(product) + rest));
+                skip = most.is_some_and(|m| !reaches(top, self.list_spans[c].along(product) + m.of(self.list_spans[c].radius)));
+            }
+            if let Some(t) = &mut trace {
+                t.lists_skipped += skip as usize;
+                t.lists_scanned += !skip as usize;
+            }
             if skip {
-                if let Some(t) = &mut trace {
-                    t.lists_skipped += 1;
-                }
                 continue;
             }
-            match &mut qc {
-                Some(qc) => qc.set(qr, &part),
-                None => qc = Some(QueryCode::new(qr, &part)),
-            }
-            let Some(qc) = &qc else { continue };
             candidates.clear();
+            // (Fused: not before there is a block to score.)
+            let mut tables = false;
+            let set = |qc: &mut Option<QueryCode>| match qc {
+                Some(qc) => qc.set(qr, &part),
+                None => *qc = Some(QueryCode::new(qr, &part)),
+            };
+            if !with.fused {
+                set(&mut qc);
+                tables = true;
+            }
             for (b, block) in (self.blocked.starts[c] as usize..self.blocked.starts[c + 1] as usize).enumerate() {
                 let j = start + b * 32;
                 let end = (j + 32).min(start + n);
-                if with.blocks && !reaches(top, constant + self.block_spans[block].most(times, across)) {
+                let span = &self.block_spans[block];
+                if with.blocks && !reaches(top, constant + span.along(times) + most.map_or(f32::INFINITY, |m| m.of(span.radius)).min(across * span.radius)) {
                     continue;
                 }
+                if !tables {
+                    set(&mut qc);
+                    tables = true;
+                }
+                let Some(qc) = &qc else { break };
                 qc.weighted_block(&self.blocked.bytes[block * self.blocked.block..(block + 1) * self.blocked.block], &mut weighted);
                 top.estimated += end - j;
                 let (pre, term) = (&self.pre[j..end], &self.term[j..end]);
@@ -429,7 +557,11 @@ struct Counts {
     bound_misses: f64,
     scanned: f64,
     reranked: f64,
+    lists_reached: f64,
     lists_skipped: f64,
+    lists_scanned: f64,
+    /// The share of queries that were done before their budget was.
+    stopped: f64,
 }
 
 struct Variant<'a> {
@@ -452,12 +584,16 @@ impl<'a> Variant<'a> {
     }
 
     fn count(&self, data: &Data, nprobe: usize) -> Counts {
-        let m = data.queries.len() as f64;
-        let each: Vec<[usize; 6]> = data
-            .queries
+        self.count_of(data, nprobe, 0..data.queries.len())
+    }
+
+    /// Of some of the queries.
+    fn count_of(&self, data: &Data, nprobe: usize, queries: Range<usize>) -> Counts {
+        let m = queries.len() as f64;
+        let each: Vec<[usize; 9]> = data.queries[queries.clone()]
             .par_iter()
-            .zip(self.queries)
-            .zip(&data.truth)
+            .zip(&self.queries[queries.clone()])
+            .zip(&data.truth[queries])
             .map(|((q, qr), want)| {
                 let (mut top, mut trace) = (Nearest::new(K), Trace::default());
                 self.layout.search(q, qr, nprobe, self.with, &mut top, Some(&mut trace));
@@ -465,27 +601,32 @@ impl<'a> Variant<'a> {
                 let got: Vec<u32> = top.into_sorted().into_iter().map(|(_, id)| id as u32).collect();
                 let missed: Vec<u32> = want.iter().copied().filter(|d| !got.contains(d)).collect();
                 let reached = missed.iter().filter(|&&d| trace.reached.contains(&self.list_of[d as usize])).count();
-                [want.len() - missed.len(), missed.len() - reached, reached, estimated, reranked, trace.lists_skipped]
+                [want.len() - missed.len(), missed.len() - reached, reached, estimated, reranked, trace.lists_skipped, trace.lists_scanned, trace.reached.len(), trace.stopped as usize]
             })
             .collect();
         let mean = |i: usize| each.iter().map(|e| e[i]).sum::<usize>() as f64 / m;
-        Counts { recall: mean(0) / K as f64, probe_misses: mean(1), bound_misses: mean(2), scanned: mean(3) / data.n as f64, reranked: mean(4) / data.n as f64, lists_skipped: mean(5) }
+        Counts { recall: mean(0) / K as f64, probe_misses: mean(1), bound_misses: mean(2), scanned: mean(3) / data.n as f64, reranked: mean(4) / data.n as f64, lists_skipped: mean(5), lists_scanned: mean(6), lists_reached: mean(7), stopped: mean(8) }
     }
 
     /// The fewest probes that reach `TARGET`, or if none does, the fewest that reach as much as
     /// every list does.
     fn matched(&self, data: &Data) -> (usize, bool) {
+        self.matched_of(data, 0..data.queries.len())
+    }
+
+    fn matched_of(&self, data: &Data, queries: Range<usize>) -> (usize, bool) {
         let lists = self.layout.longest.len();
-        let most = self.count(data, lists).recall;
+        let recall = |nprobe: usize| self.count_of(data, nprobe, queries.clone()).recall;
+        let most = recall(lists);
         let target = TARGET.min(most);
         // (Recall grows with the probes, but for a threshold that tightens otherwise now and
         // then: bisected, then walked down while fewer do.)
         let (mut low, mut high) = (1, lists);
         while low < high {
             let middle = (low + high) / 2;
-            if self.count(data, middle).recall >= target { high = middle } else { low = middle + 1 }
+            if recall(middle) >= target { high = middle } else { low = middle + 1 }
         }
-        while high > 1 && self.count(data, high - 1).recall >= target {
+        while high > 1 && recall(high - 1) >= target {
             high -= 1;
         }
         (high, most >= TARGET)
@@ -547,6 +688,7 @@ fn library<'a>(data: &'a Data, built: &'a vector::Built, layout: &'a Layout, row
         longest: &layout.longest,
         list_spans: &layout.list_spans,
         block_spans: &layout.block_spans,
+        summaries: layout.summaries.as_ref(),
     }
 }
 
@@ -561,11 +703,12 @@ fn places(layout: &Layout) -> Vec<u32> {
 fn check_against_library(data: &Data, built: &vector::Built, upgraded: &Layout, view: &View<'_>, nprobe: usize) {
     assert_eq!((&built.docs, &built.along, &built.longest), (&upgraded.docs, &upgraded.term, &upgraded.longest), "the library's lists");
     assert_eq!((&built.list_spans, &built.block_spans), (&upgraded.list_spans, &upgraded.block_spans), "the library's spans");
+    assert_eq!(built.summaries, upgraded.summaries, "the library's axes");
     assert_eq!(Blocked::new(&built.codes, &built.offsets, upgraded.p / 64).bytes, upgraded.blocked.bytes, "the library's codes");
     for (i, (q, qr)) in data.queries.iter().zip(&data.queries_rotated).enumerate() {
         let (mut theirs, mut mine) = (Nearest::new(K), Nearest::new(K));
         view.search_rotated(q, qr, 0, &|_| true, None, &mut theirs, nprobe, 1.0, &Stop::NEVER);
-        upgraded.search(q, qr, nprobe, ALL, &mut mine, None);
+        upgraded.search(q, qr, nprobe, LIBRARY, &mut mine, None);
         assert_eq!((theirs.estimated, theirs.reranked), (mine.estimated, mine.reranked), "query {i}: what the library's search did and this one's");
         assert_eq!(theirs.into_sorted(), mine.into_sorted(), "query {i}: the library's results and this one's");
     }
@@ -776,8 +919,15 @@ fn main() {
     let mut report = Report { markdown: String::new(), json: Vec::new() };
     report.line(&format!("{n} vectors × {DIMS} dimensions, {TOPICS} topics, {queries} queries, the {K} greatest products. One thread, in memory; a query's time is the median of {rounds} rounds. {} {}.", std::env::consts::ARCH, std::env::consts::OS));
     report.line("");
+    // ONLY=bounds leaves out the encodings, the filters and the query's quantization.
+    let only_bounds = std::env::var("ONLY").is_ok_and(|only| only == "bounds");
     for spread in SPREADS {
-        run(n, queries, rounds, spread, &mut report);
+        let data = Data::new(n, queries, spread);
+        report.line(&format!("## Lengths {}", spread.name));
+        bounds(&data, rounds, spread, &mut report);
+        if !only_bounds {
+            run(&data, rounds, spread, &mut report);
+        }
         // (As it goes: a run takes minutes.)
         if let Some(dir) = &out_dir {
             std::fs::create_dir_all(dir).expect("make the directory for results");
@@ -788,9 +938,151 @@ fn main() {
     }
 }
 
-fn run(n: usize, queries: usize, rounds: usize, spread: Spread, report: &mut Report) {
+/// What each part of the bounds, the order of lists and their clustering is worth, over the same codes
+/// (a clustering's own, for each) and by the same search.
+fn bounds(data: &Data, rounds: usize, spread: Spread, report: &mut Report) {
+    use mips_bounds::Route::{Optimistic, Promise, Upper};
+    let rows = data.rows();
+    let own = &data.queries_rotated[..];
+    let space = |d: usize| data.rotated(d);
+    let build = |clustering: Clustering| {
+        let started = Instant::now();
+        let built = vector::build_by(&rows, DIMS, SEED, 1, None, None, data.n, Metric::Dot, clustering);
+        (built, started.elapsed().as_secs_f64())
+    };
+    let layout = |built: &vector::Built, axes: usize, route: mips_bounds::Route| Layout::new(data, built, &space, Encoding::Orthogonal, Route::Promise, true).with_axes(data, axes, route);
+    let (even, _) = build(Clustering::default());
+    let mut seconds = build(Clustering::default()).1;
+    // (How long the axes take by themselves: the build above has them.)
+    let axes_seconds = {
+        let lists = layout(&even, 0, Promise);
+        let started = Instant::now();
+        std::hint::black_box(lists.with_axes(data, MAX_AXES, Promise));
+        started.elapsed().as_secs_f64()
+    };
+    let mut layouts: Vec<(String, Layout, Upgrades, f64)> = vec![
+        ("before: 4".into(), Layout::new(data, &even, &space, Encoding::Orthogonal, Route::Promise, true), ALL, seconds - axes_seconds),
+        ("fused, stops early".into(), layout(&even, 0, Promise), FUSED, seconds - axes_seconds),
+    ];
+    for axes in [1, 2, 4] {
+        layouts.push((format!("fused + {axes} axes"), layout(&even, axes, Promise), LIBRARY, seconds));
+    }
+    for (name, route) in [("upper bound", Upper), ("optimistic, 0 deviations", Optimistic(0.0)), ("optimistic, 2", Optimistic(2.0)), ("optimistic, 3", Optimistic(3.0)), ("optimistic, 4 (the library's)", Optimistic(4.0)), ("optimistic, 6", Optimistic(6.0))] {
+        layouts.push((format!("fused + 4 axes, by {name}"), layout(&even, 4, route), LIBRARY, seconds));
+    }
+    for (name, weighting, iterations) in [
+        ("even, 16 rounds", Weighting::Even, 16),
+        ("by length² to the mean, 8", Weighting::Mean, 8),
+        ("by length² to the mean, 16", Weighting::Mean, 16),
+        ("by length² to the axis, 8", Weighting::Axis, 8),
+        ("by length² to the axis, 16", Weighting::Axis, 16),
+    ] {
+        let built;
+        (built, seconds) = build(Clustering { weighting, iterations });
+        layouts.push((format!("fused + 4 axes, clustered {name}"), layout(&built, 4, Promise), LIBRARY, seconds));
+        layouts.push(("the same, by optimistic, 4".into(), layout(&built, 4, Optimistic(4.0)), LIBRARY, seconds));
+    }
+    let variants: Vec<Variant<'_>> = layouts.iter().map(|(name, layout, with, _)| Variant::new(name, layout, own, *with)).collect();
+    let matched: Vec<(usize, bool)> = variants.iter().map(|v| v.matched(data)).collect();
+    let mut runs: Vec<(usize, usize)> = matched.iter().map(|m| m.0).enumerate().collect();
+    // And with every list in its budget: what the bounds alone leave.
+    for nprobe in [FIXED[1], usize::MAX] {
+        runs.extend((0..variants.len()).map(|v| (v, nprobe)));
+    }
+    let timed: Vec<Run<'_>> = runs
+        .iter()
+        .map(|&(v, nprobe)| -> Run<'_> {
+            let v = &variants[v];
+            Box::new(move |i| {
+                let mut top = Nearest::new(K);
+                v.layout.search(&data.queries[i], &v.queries[i], nprobe, v.with, &mut top, None);
+                std::hint::black_box(top.into_sorted());
+            })
+        })
+        .collect();
+    let times = time(data.queries.len(), &timed, rounds);
+    // Stopping early and the axes only save work: in one order of lists, every query finds what it finds
+    // without either, at every budget.
+    for nprobe in [matched[0].0, FIXED[1], usize::MAX] {
+        let found = |v: &Variant<'_>| -> Vec<Vec<(f32, u64)>> {
+            (0..data.queries.len())
+                .into_par_iter()
+                .map(|i| {
+                    let mut top = Nearest::new(K);
+                    v.layout.search(&data.queries[i], &v.queries[i], nprobe, v.with, &mut top, None);
+                    top.into_sorted()
+                })
+                .collect()
+        };
+        let before = found(&variants[0]);
+        for v in &variants[1..5] {
+            assert!(found(v) == before, "{}: not what was found before, at {nprobe} probes", v.name);
+        }
+    }
+    let mut results = Vec::new();
+    for (part, chunk) in runs.chunks(variants.len()).enumerate() {
+        report.line("");
+        report.line(&["Bounds, orders and clusterings, at the fewest probes with recall@10 ≥ 0.997 (*: no number of probes reaches it):", "At 32 probes:", "At every list:"][part].to_string());
+        report.line("");
+        report.line("| Variant | Probes | Recall@10 | Lists reached | Skipped | Scanned | Stopped early | Codes scanned | Reranked | p50 ms | p99 ms | Bytes a vector | Build s |");
+        report.line("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        for (i, &(v, nprobe)) in chunk.iter().enumerate() {
+            let c = variants[v].count(data, nprobe);
+            let (p50, p99) = times[part * variants.len() + i];
+            let (name, layout, with, seconds) = &layouts[v];
+            let probes = nprobe.min(layout.longest.len());
+            let star = if part > 0 || matched[i].1 { "" } else { "*" };
+            let bytes = layout.bytes(*with);
+            report.line(&format!(
+                "| {name} | {probes}{star} | {:.4} | {:.1} | {:.1} | {:.1} | {} | {} | {:.3}% | {p50:.4} | {p99:.4} | {bytes:.2} | {seconds:.2} |",
+                c.recall, c.lists_reached, c.lists_skipped, c.lists_scanned, percent(c.stopped), percent(c.scanned), 100.0 * c.reranked
+            ));
+            results.push(json!({
+                "variant": name, "at": (["matched recall", "32 probes", "every list"][part]), "reached_target": part > 0 || matched[i].1, "nprobe": probes, "recall_at_10": c.recall,
+                "lists_reached": c.lists_reached, "lists_skipped": c.lists_skipped, "lists_scanned": c.lists_scanned, "stopped_early_share": c.stopped,
+                "codes_scanned_share": c.scanned, "reranked_share": c.reranked, "p50_ms": p50, "p99_ms": p99, "index_bytes_per_vector": bytes, "build_seconds": seconds,
+            }));
+        }
+    }
+    report.line("");
+    report.line(&format!("Stopped early or by axes, every query found what it did without, at {}, {} and every probe. The axes took {axes_seconds:.3} s of the build.", matched[0].0, FIXED[1]));
+
+    // The budget a build measures with its own vectors, and one measured with queries like those asked
+    // (half of them; what either finds is of the other half).
+    let half = data.queries.len() / 2;
+    let library = layout(&even, MAX_AXES, vector::ROUTE);
+    let library = Variant::new("library", &library, own, LIBRARY);
+    let budgets = [("the segment's own vectors (the default)", even.nprobe as usize), ("half of the queries, held apart", library.matched_of(data, 0..half).0)];
+    let runs: Vec<Run<'_>> = budgets
+        .iter()
+        .map(|&(_, nprobe)| -> Run<'_> {
+            let library = &library;
+            Box::new(move |i| {
+                let mut top = Nearest::new(K);
+                library.layout.search(&data.queries[half + i], &own[half + i], nprobe, LIBRARY, &mut top, None);
+                std::hint::black_box(top.into_sorted());
+            })
+        })
+        .collect();
+    let times = time(data.queries.len() - half, &runs, rounds);
+    report.line("");
+    report.line("The library's lists at a budget calibrated with:");
+    report.line("");
+    report.line("| Calibrated with | Probes | Recall@10 | Codes scanned | p50 ms | p99 ms |");
+    report.line("| :--- | ---: | ---: | ---: | ---: | ---: |");
+    let mut calibrated = Vec::new();
+    for ((name, nprobe), (p50, p99)) in budgets.into_iter().zip(times) {
+        let c = library.count_of(data, nprobe, half..data.queries.len());
+        report.line(&format!("| {name} | {nprobe} | {:.4} | {} | {p50:.4} | {p99:.4} |", c.recall, percent(c.scanned)));
+        calibrated.push(json!({ "calibrated_with": name, "nprobe": nprobe, "recall_at_10": c.recall, "codes_scanned_share": c.scanned, "p50_ms": p50, "p99_ms": p99 }));
+    }
+    report.line("");
+    report.json.push(json!({ "lengths": spread.name, "bounds": results, "axes_seconds": axes_seconds, "calibrated": calibrated }));
+}
+
+fn run(data: &Data, rounds: usize, spread: Spread, report: &mut Report) {
     let started = Instant::now();
-    let data = Data::new(n, queries, spread);
+    let (n, queries) = (data.n, data.queries.len());
     let rows = data.rows();
     let directions = vector::build(&rows, DIMS, SEED, 1, None, None, n, Metric::Dot);
     let near = vector::build(&rows, DIMS, SEED, 1, None, None, n, Metric::Euclidean);
@@ -804,15 +1096,16 @@ fn run(n: usize, queries: usize, rounds: usize, spread: Spread, report: &mut Rep
     let lifted_rotated: Vec<f32> = lifted.par_chunks(DIMS + 1).flat_map_iter(|v| lifted_rotation.apply(v)).collect();
     let lifted_p = lifted_rotation.padded;
     let lifted_queries: Vec<Vec<f32>> = data.queries.iter().map(|q| lifted_rotation.apply(&q.iter().copied().chain([0.0]).collect::<Vec<f32>>())).collect();
-    let lifted_layout = Layout::new(&data, &lifted_built, &|d| &lifted_rotated[d * lifted_p..(d + 1) * lifted_p], Encoding::Translated, Route::Distance, false);
+    let lifted_layout = Layout::new(data, &lifted_built, &|d| &lifted_rotated[d * lifted_p..(d + 1) * lifted_p], Encoding::Translated, Route::Distance, false);
 
-    let near_layout = Layout::new(&data, &near, &space, Encoding::Translated, Route::Product, false);
-    let translated = Layout::new(&data, &directions, &space, Encoding::Translated, Route::Promise, false);
-    let translated_sorted = Layout::new(&data, &directions, &space, Encoding::Translated, Route::Promise, true);
-    let best = Layout::new(&data, &directions, &space, Encoding::TranslatedBest, Route::Promise, false);
-    let best_sorted = Layout::new(&data, &directions, &space, Encoding::TranslatedBest, Route::Promise, true);
-    let original = Layout::new(&data, &directions, &space, Encoding::Orthogonal, Route::Promise, false);
-    let upgraded = Layout::new(&data, &directions, &space, Encoding::Orthogonal, Route::Promise, true);
+    let near_layout = Layout::new(data, &near, &space, Encoding::Translated, Route::Product, false);
+    let translated = Layout::new(data, &directions, &space, Encoding::Translated, Route::Promise, false);
+    let translated_sorted = Layout::new(data, &directions, &space, Encoding::Translated, Route::Promise, true);
+    let best = Layout::new(data, &directions, &space, Encoding::TranslatedBest, Route::Promise, false);
+    let best_sorted = Layout::new(data, &directions, &space, Encoding::TranslatedBest, Route::Promise, true);
+    let original = Layout::new(data, &directions, &space, Encoding::Orthogonal, Route::Promise, false);
+    let upgraded = Layout::new(data, &directions, &space, Encoding::Orthogonal, Route::Promise, true);
+    let theirs = Layout::new(data, &directions, &space, Encoding::Orthogonal, Route::Promise, true).with_axes(data, MAX_AXES, vector::ROUTE);
 
     let own = &data.queries_rotated[..];
     let (lists, direct, blocks) = (Upgrades { lists: true, ..NONE }, Upgrades { direct: true, ..NONE }, Upgrades { blocks: true, ..NONE });
@@ -830,8 +1123,9 @@ fn run(n: usize, queries: usize, rounds: usize, spread: Spread, report: &mut Rep
         Variant::new("4d 3 + signed lists + direct", &original, own, Upgrades { direct: true, ..lists }),
         Variant::new("4e 3 + all, blocks in document order", &original, own, ALL),
         Variant::new("4 upgraded: all", &upgraded, own, ALL),
+        Variant::new("5 the library's: 4 + fused bounds, axes", &theirs, own, LIBRARY),
     ];
-    let matched: Vec<(usize, bool)> = variants.iter().map(|v| v.matched(&data)).collect();
+    let matched: Vec<(usize, bool)> = variants.iter().map(|v| v.matched(data)).collect();
     let mut runs: Vec<(&Variant<'_>, usize)> = variants.iter().zip(&matched).map(|(v, m)| (v, m.0)).collect();
     for nprobe in FIXED {
         runs.extend(variants.iter().map(|v| (v, nprobe)));
@@ -840,12 +1134,11 @@ fn run(n: usize, queries: usize, rounds: usize, spread: Spread, report: &mut Rep
     // calibrated: timed among the others.
     let last = matched.last().map_or(1, |m| m.0);
     let (places_by_along, places_by_document) = (places(&upgraded), places(&original));
-    let view = library(&data, &directions, &upgraded, &places_by_along);
+    let view = library(data, &directions, &theirs, &places_by_along);
     let budgets = [("matched", last), ("calibrated", directions.nprobe as usize)];
     let timed: Vec<Run<'_>> = runs
         .iter()
         .map(|&(v, nprobe)| -> Run<'_> {
-            let data = &data;
             Box::new(move |i| {
                 let mut top = Nearest::new(K);
                 v.layout.search(&data.queries[i], &v.queries[i], nprobe, v.with, &mut top, None);
@@ -853,7 +1146,7 @@ fn run(n: usize, queries: usize, rounds: usize, spread: Spread, report: &mut Rep
             })
         })
         .chain(budgets.iter().map(|&(_, nprobe)| -> Run<'_> {
-            let (data, view) = (&data, &view);
+            let (data, view) = (data, &view);
             Box::new(move |i| {
                 let mut top = Nearest::new(K);
                 view.search_rotated(&data.queries[i], &data.queries_rotated[i], 0, &|_| true, None, &mut top, nprobe, 1.0, &Stop::NEVER);
@@ -863,7 +1156,6 @@ fn run(n: usize, queries: usize, rounds: usize, spread: Spread, report: &mut Rep
         .collect();
     let times = time(queries, &timed, rounds);
 
-    report.line(&format!("## Lengths {}", spread.name));
     let mut results = Vec::new();
     for (part, chunk) in runs.chunks(variants.len()).enumerate() {
         report.line("");
@@ -872,7 +1164,7 @@ fn run(n: usize, queries: usize, rounds: usize, spread: Spread, report: &mut Rep
         report.line("| Variant | Probes | Recall@10 | Missed: not probed | Missed: by a bound | p50 ms | p99 ms | Codes scanned | Reranked | Bytes a vector + row |");
         report.line("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
         for (i, (v, nprobe)) in chunk.iter().enumerate() {
-            let c = v.count(&data, *nprobe);
+            let c = v.count(data, *nprobe);
             let (p50, p99) = times[part * variants.len() + i];
             let reached = part > 0 || matched[i].1;
             let bytes = v.layout.bytes(v.with);
@@ -891,14 +1183,14 @@ fn run(n: usize, queries: usize, rounds: usize, spread: Spread, report: &mut Rep
     report.line("");
     let mut library_rows = Vec::new();
     for (i, (what, nprobe)) in budgets.into_iter().enumerate() {
-        check_against_library(&data, &directions, &upgraded, &view, nprobe);
+        check_against_library(data, &directions, &theirs, &view, nprobe);
         let (p50, p99) = times[runs.len() + i];
-        let c = variants[variants.len() - 1].count(&data, nprobe);
-        report.line(&format!("The library's `search_lists`, {what} ({nprobe} probes): recall {:.4}, p50 {p50:.4} ms, p99 {p99:.4} ms, {} of codes scanned; the same results, codes scanned and reranks as variant 4 for every query.", c.recall, percent(c.scanned)));
+        let c = variants[variants.len() - 1].count(data, nprobe);
+        report.line(&format!("The library's `search_lists`, {what} ({nprobe} probes): recall {:.4}, p50 {p50:.4} ms, p99 {p99:.4} ms, {} of codes scanned; the same results, codes scanned and reranks as variant 5 for every query.", c.recall, percent(c.scanned)));
         library_rows.push(json!({ "at": what, "nprobe": nprobe, "recall_at_10": c.recall, "p50_ms": p50, "p99_ms": p99, "codes_scanned_share": c.scanned, "reranked_share": c.reranked }));
     }
 
-    let filters = filtered(&data, &[("document", library(&data, &directions, &original, &places_by_document)), ("λ", library(&data, &directions, &upgraded, &places_by_along))], rounds, report);
+    let filters = filtered(data, &[("document", library(data, &directions, &original, &places_by_document)), ("λ", view)], rounds, report);
 
     // The query's quantization, at the upgraded variant's matched probes.
     let codes: Vec<u64> = {
@@ -920,7 +1212,7 @@ fn run(n: usize, queries: usize, rounds: usize, spread: Spread, report: &mut Rep
     let mut quantized = Vec::new();
     for epsilon in [1.9f32, 2.5, 3.0] {
         for (name, how) in [("exact float", Quantized::Exact), ("4 bits, to the nearest", Quantized::Nearest), ("4 bits, at random", Quantized::Random)] {
-            let each: Vec<Paired> = (0..queries).into_par_iter().map(|q| paired(&data, &upgraded, &codes, q, last, how, epsilon)).collect();
+            let each: Vec<Paired> = (0..queries).into_par_iter().map(|q| paired(data, &upgraded, &codes, q, last, how, epsilon)).collect();
             let sum = |f: &dyn Fn(&Paired) -> usize| each.iter().map(f).sum::<usize>() as f64;
             let pairs = sum(&|p| p.pairs);
             let (all, of_true) = (sum(&|p| p.violations) / pairs, sum(&|p| p.neighbour_violations) / sum(&|p| p.neighbour_pairs).max(1.0));

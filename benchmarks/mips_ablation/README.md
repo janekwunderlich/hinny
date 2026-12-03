@@ -18,6 +18,68 @@ At the fewest probes reaching Recall@10 ≥ 0.997, the upgraded orthogonal varia
 
 [Full matched-recall and fixed-probe comparisons, filter measurements and paired 4-bit query results](results.md)
 
+## List bounds, the order of lists, clustering and calibration
+
+`list_bounds/results.md` and `results.json`: the whole run on the Apple M5 Pro, macOS, 2026-12-02, of
+the harness with its "Bounds, orders and clusterings" tables (`ONLY=bounds` prints those alone).
+200,000 × 256, 1,000 queries, 632 lists, recall@10 ≥ 0.997 unless said. **The machine was busy** (load
+10 to 21, with other benchmarks and builds): arms that do the same work differ by up to 17% in p50, so
+take counts as results and times under that as none.
+
+A sixth distribution is new: 200,000 items of lengths 1e-4 to 30, queries ("users") of another
+population. It is synthetic, with the shape of matrix factorization's output. It is not MovieLens, and
+no real data was measured here.
+
+**Before and after**, at matched recall (before: variant 4, after: the library):
+
+| Lengths | Probes | Lists skipped + scanned | Codes scanned | Reranked | p50 ms | p99 ms | Bytes a vector |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| as generated | 1 → 3 | 0 + 1.0 → 0 + 3.0 | 0.23% → 0.71% | 0.061% → 0.062% | 0.0252 → 0.0286 | 0.0616 → 0.0653 | 61.34 → 61.88 |
+| 10× by vector | 1 → 2 | 0 + 1.0 → 0 + 2.0 | 0.22% → 0.31% | 0.011% → 0.011% | 0.0220 → 0.0224 | 0.0523 → 0.0489 | 61.28 → 62.39 |
+| 100× by vector | 1 → 1 | 0 + 1.0 → 0 + 1.0 | 0.22% → 0.22% | 0.008% → 0.008% | 0.0317 → 0.0292 | 0.0660 → 0.0622 | 61.33 → 62.90 |
+| 10× by topic | 164 → 139 | 6.0 + 158.0 → 8.2 + 130.4 | 29.83% → 23.97% | 1.338% → 0.855% | 0.4124 → 0.2563 | 0.7092 → 0.5196 | 61.25 → 61.78 |
+| 100× by topic | 92 → 82 | 1.6 + 90.4 → 2.5 + 79.2 | 13.93% → 11.68% | 1.137% → 0.809% | 0.3037 → 0.2048 | 0.4555 → 0.3343 | 61.29 → 61.76 |
+| heavy-tailed | 135 → 144 | 0 + 135.0 → 0.1 + 143.9 | 2.38% → 2.53% | 0.030% → 0.030% | 0.0815 → 0.0818 | 0.1059 → 0.1166 | 61.27 → 63.83 |
+
+- **Nearly all of it is the order of lists**, `Optimistic(4.0)`: the most λ⟨q, c⟩ in a list and 4/√p of
+  ‖q'‖ times its longest rest. At 32 probes recall goes 0.700 → 0.937 and 0.757 → 0.955 by topic. It is a
+  compromise: 2 deviations take half the probes of 4 by topic (72 against 139) and 27% more heavy-tailed
+  (183 against 144), 6 the reverse (208 and 126). It costs a probe or two where one list answers the query.
+- **By the upper bound itself is the worst order** there is of these (37 to 366 probes where the old order
+  takes 1 to 164): it puts the widest lists first.
+- **The axes rule out little on these data, and save no time that can be told from noise.** In one order,
+  at matched recall: 29.83% → 28.62% and 13.93% → 13.60% of codes by topic, nothing elsewhere; with every
+  list in the budget 81.5% → 74.9%, 52.6% → 49.9% and 32.2% → 30.3%. A list of one topic has rests that
+  point everywhere (four axes leave 95% to 97% of the longest), so it keeps none; one of several keeps
+  one or two (they leave 69% to 75%). For 0.5 to 2.6 bytes a vector and 0.03 to 0.04 s of a build of
+  0.5 to 0.7 s.
+- **Heavy-tailed, the axes rule out half the codes and were slower** (measured while choosing when to ask,
+  200 queries, not in `results.md`): asked of every list they may rule out, 6.1% → 3.2% of codes with every
+  list in the budget, at 7% more time, as a scanned list there has about one block left,
+  which costs what asking does. So a list's axes are asked only when two blocks or more are left
+  (`WORTH_ASKING`), which here is never: the 2.6 bytes a vector buy nothing on that distribution.
+- **Fused bounds and stopping early** find what was found before, query by query (asserted at the matched
+  number of probes, 32 and all of them). Within a calibrated budget few queries stop early (0% to 1%);
+  with every list in the budget 12% to 100% do, and p50 goes down 4% to 18%.
+- **Clustering by length² isn't the default.** To the mean, 16 rounds, against even and in the old order:
+  codes 13.60% → 5.89% at 100× by topic (p50 0.296 → 0.128 ms), but 0.22% → 0.78% and 0.22% → 1.79% by
+  vector, 2.38% → 2.64% heavy-tailed, and p99 twice as long at 10× by topic. To the axis is worse
+  (lists grow very uneven: 17% to 46% of codes everywhere but heavy-tailed). Twice the rounds
+  alone change nothing. It is `vector::build_by` with `Clustering { weighting, iterations }`.
+- **Calibrating with queries of their own** (half of them, judged by the other half):
+
+| Lengths | Own vectors (default): probes, recall, codes | 500 queries: probes, recall, codes | p50 ms |
+| :--- | ---: | ---: | ---: |
+| as generated | 4, 0.9950, 0.98% | 2, 0.9926, 0.48% | 0.0424 → 0.0389 |
+| 10× by vector | 4, 1.0000, 0.50% | 1, 0.9920, 0.23% | 0.0373 → 0.0337 |
+| 100× by vector | 4, 1.0000, 0.38% | 2, 1.0000, 0.28% | 0.0371 → 0.0344 |
+| 10× by topic | 192, 0.9990, 30.31% | 127, 0.9948, 22.54% | 0.5338 → 0.4020 |
+| 100× by topic | 128, 0.9996, 16.75% | 74, 0.9946, 10.80% | 0.2316 → 0.1910 |
+| heavy-tailed | 192, 0.9988, 3.29% | 137, 0.9948, 2.42% | 0.1066 → 0.0797 |
+
+  The smallest budget that reaches a target on some queries falls short of it on others, here by 0.2 to
+  0.5 points (of 0.997): ask for a little more than is needed.
+
 ## Historical macOS measurements
 
 The following discussion and end-to-end comparison describe the earlier M5 Pro pass.

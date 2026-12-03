@@ -100,6 +100,7 @@ fn main() {
             longest: &built.longest,
             list_spans: &built.list_spans,
             block_spans: &built.block_spans,
+            summaries: built.summaries.as_ref(),
         };
         let t = Instant::now();
         let router = Router::new(&built.centroids, p);

@@ -131,6 +131,7 @@ impl Lists {
             longest: &b.longest,
             list_spans: &b.list_spans,
             block_spans: &b.block_spans,
+            summaries: b.summaries.as_ref(),
         }
     }
 
