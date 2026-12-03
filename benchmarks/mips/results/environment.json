@@ -1,0 +1,36 @@
+{
+  "hardware": {
+    "machine_name": "MacBook Pro",
+    "machine_model": "Mac17,9",
+    "chip_type": "Apple M5 Pro",
+    "number_processors": "proc 18:6:12:0",
+    "physical_memory": "48 GB"
+  },
+  "cpu_topology": "18 (6 Super and 12 Performance)",
+  "machine": "arm64",
+  "kernel": "27.3.0",
+  "os_version": "27.3",
+  "os_build": "26C5056a",
+  "git": "b25167506f0bf39986fd57da34361483f44477fe",
+  "branch": "t3/mips-external-baseline-benchmarks",
+  "worktree": "/Users/janek/.t3/worktrees/hinny/t3-ce7915e1-2eb36dd4e6e23ecd",
+  "python": "3.12.15",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+  "faiss_options": "OPTIMIZE DD ARM_NEON MAC_METAL",
+  "wheel": "hinny-0.4.0-cp311-abi3-macosx_11_0_arm64.whl",
+  "wheel_sha256": "9e9bb5711f7c15ba4bc14d85706e544ab3093b8b52d4fc57bffcfccdae2e10c2",
+  "packages": {
+    "faiss-cpu": "1.16.0",
+    "usearch": "2.26.6",
+    "hinny": "0.4.0",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "matplotlib": "3.11.2",
+    "threadpoolctl": "3.8.0",
+    "maturin": "1.16.0"
+  },
+  "scann": "Resolver found no wheel matching cp312 macosx_arm64; 1.4.2 ships manylinux_2_27_aarch64 and manylinux_2_27_x86_64",
+  "rust_available_parallelism": 18,
+  "hinny_flush_pool_workers": 9
+}

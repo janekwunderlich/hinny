@@ -1,0 +1,20 @@
+{
+  "target_bytes": 120765559,
+  "size_bytes": 120599743,
+  "nlist": 4835,
+  "tuning_s": 20.40758179200202,
+  "trials": [
+    {
+      "nlist": 447,
+      "size_bytes": 112748088
+    },
+    {
+      "nlist": 5109,
+      "size_bytes": 121010143
+    },
+    {
+      "nlist": 4835,
+      "size_bytes": 120599743
+    }
+  ]
+}
