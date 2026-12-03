@@ -289,6 +289,16 @@ pub struct Misses {
     pub reranked: usize,
 }
 
+/// How many clusters queries like some given ones take (`View::calibrate_with_queries`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Calibration {
+    /// The fewest clusters that find the target's share of their nearest (what `nprobe` takes), or if
+    /// no number does, the fewest that find as many as every cluster does.
+    pub nprobe: usize,
+    /// The share of their nearest that finds.
+    pub recall: f64,
+}
+
 /// `Misses`' mark for a segment compared exactly (its filter's matches, not clusters).
 const EXACT: u32 = u32::MAX;
 
@@ -2837,6 +2847,50 @@ impl View {
     fn nearest_stopping(&self, field: u16, q: &[f32], k: usize, filter: Option<&Filter>, nprobe: usize, stop: &crate::stop::Stop) -> (Vec<Found>, usize, usize) {
         let (found, estimated, reranked, _) = self.nearest_traced(field, q, k, filter, nprobe, stop, false);
         (found, estimated, reranked)
+    }
+
+    /// How many clusters searches for the `k` nearest have to probe to find `target` of them (a share:
+    /// 0.997 is what segments' own budgets aim for), measured with `queries` against the index as it is.
+    ///
+    /// A segment's own budget is measured with its own vectors, for the ten nearest: right where queries
+    /// are like what is searched, and off where they aren't, as where users look for items by dot
+    /// product. This measures with the queries there are: a few hundred, and a `target` a little over what
+    /// is needed, as the fewest clusters that reach it on these fall a little short on others (of 0.997
+    /// with 500 queries, by 0.2 to 0.5 points: `benchmarks/mips_ablation`). It compares every vector with every query and changes nothing: what it returns is for
+    /// `nprobe`, of unfiltered searches of this field this deep, and stays about right while the
+    /// clusters do (a merge keeps them until there are four times as many vectors).
+    pub fn calibrate_with_queries(&self, field: u16, queries: &[Vec<f32>], k: usize, target: f64) -> std::io::Result<Calibration> {
+        let invalid = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
+        let &(dims, metric) = self.vectors.get(field as usize).filter(|(dims, _)| *dims > 0).ok_or_else(|| invalid("a vector field without vectors has nothing to be calibrated with".into()))?;
+        if queries.is_empty() || k == 0 || !(target > 0.0 && target <= 1.0) {
+            return Err(invalid("calibrating takes queries, results to look for and a share of them between 0 and 1".into()));
+        }
+        if let Some(q) = queries.iter().find(|q| q.len() != dims || !metric.prepare(&mut q.to_vec())) {
+            return Err(invalid(format!("a query of {} dimensions that can't be compared; the field's vectors have {dims}", q.len())));
+        }
+        // As good as the last of the nearest is as good as one of them.
+        let truth: Vec<(usize, f32)> = queries.par_iter().map(|q| self.nearest_exact_in(field, q, k, None)).map(|found| (found.len(), found.last().map_or(0.0, |f| f.score))).collect();
+        let of: usize = truth.iter().map(|t| t.0).sum();
+        let recall = |nprobe: usize| -> f64 {
+            let found: usize = queries.par_iter().zip(&truth).map(|(q, &(_, last))| self.nearest_in(field, q, k, None, nprobe).iter().filter(|f| f.score >= last).count()).sum();
+            if of == 0 { 1.0 } else { found as f64 / of as f64 }
+        };
+        let clusters = self.segments.iter().filter_map(|s| s.segment.vector_budgets(field as usize)).map(|(_, _, clusters, _)| clusters).max().unwrap_or(1);
+        let all = recall(clusters);
+        let target = target.min(all);
+        // Doubled until it is enough, then halved between that and what wasn't.
+        let (mut short, mut enough) = (0, (1, recall(1)));
+        while enough.1 < target && enough.0 < clusters {
+            short = enough.0;
+            let next = (2 * enough.0).min(clusters);
+            enough = (next, if next == clusters { all } else { recall(next) });
+        }
+        while enough.0 - short > 1 {
+            let middle = (short + enough.0) / 2;
+            let found = recall(middle);
+            if found >= target { enough = (middle, found) } else { short = middle }
+        }
+        Ok(Calibration { nprobe: enough.0, recall: enough.1 })
     }
 
     /// Why `nearest` missed what it missed: of `truth` (a reference ranking's top k keys), those

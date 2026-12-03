@@ -1327,6 +1327,21 @@ impl Namespace {
         s
     }
 
+    /// How many clusters searches of the default vector have to probe (`Query::nprobe`) to find `target`
+    /// of their `k` nearest, measured with `queries`: for queries that aren't like the vectors searched,
+    /// which the budgets segments have by default are measured with (users who look for items by dot
+    /// product, questions that look for answers). It compares every vector with every query, and
+    /// changes nothing (`View::calibrate_with_queries`).
+    pub fn calibrate_with_queries(&self, queries: &[Vec<f32>], k: usize, target: f64) -> Result<crate::index::Calibration> {
+        self.calibrate_named_with_queries("", queries, k, target)
+    }
+
+    /// `calibrate_with_queries`, for a named vector field.
+    pub fn calibrate_named_with_queries(&self, name: &str, queries: &[Vec<f32>], k: usize, target: f64) -> Result<crate::index::Calibration> {
+        let (field, _) = self.schema.vector_field(name).ok_or_else(|| Error::new(ErrorKind::InvalidInput, format!("no vector field {name:?} in the schema")))?;
+        self.index.view().calibrate_with_queries(field, queries, k, target)
+    }
+
     /// Reads every file on disk against the checksums written with it and says what it read; an
     /// error names the first damaged file. Slow (it reads everything); queries and writes go on
     /// meanwhile. Files from before there were checksums are counted as unchecked: `optimize`

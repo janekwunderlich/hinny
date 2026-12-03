@@ -779,3 +779,72 @@ fn an_index_without_explicit_metric_is_cosine() {
     drop(ns);
     std::fs::remove_dir_all(&to).unwrap();
 }
+
+/// Calibrated with queries of another population than the vectors (what users look for, in what there
+/// is): the fewest clusters that find what was asked for, of any number of results, in several segments
+/// and by any metric; and nothing that was there changes.
+#[test]
+fn calibrated_with_queries_of_its_own() {
+    for metric in [Metric::Dot, Metric::Cosine] {
+        let d = dir(&format!("queries-{}", metric.name()));
+        let db = Database::open(&d).unwrap();
+        let ns = db.namespace("items", Schema::new().vector_with(32, metric).vector_named_with("other", 8, metric)).unwrap();
+        let mut vectors = clustered(8000, 32, 60, 5);
+        spread(&mut vectors, 100.0, 6);
+        for half in vectors.chunks(4000).enumerate() {
+            ns.upsert_many(half.1.iter().enumerate().map(|(i, v)| Document::new((half.0 * 4000 + i) as u64).vector(v.clone()))).unwrap();
+            ns.flush().unwrap();
+        }
+        ns.optimize().unwrap();
+        // Between topics, where none of the vectors are.
+        let users = |seed: u64| -> Vec<Vec<f32>> {
+            let (a, b) = (clustered(100, 32, 60, seed), clustered(100, 32, 60, seed + 1));
+            a.iter().zip(&b).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a + b).collect()).collect()
+        };
+        let queries = users(11);
+        let recall = |queries: &[Vec<f32>], k: usize, nprobe: usize| -> f64 {
+            let found: usize = queries
+                .iter()
+                .map(|q| {
+                    let got: Vec<u64> = ns.query().vector(q.clone()).limit(k).nprobe(nprobe).run().unwrap().iter().map(|h| h.key).collect();
+                    let mut unit = q.clone();
+                    if metric == Metric::Cosine {
+                        hinny::vector::normalize(&mut unit);
+                    }
+                    let mut all: Vec<(f64, u64)> = vectors
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let mut v = v.clone();
+                            if metric == Metric::Cosine {
+                                hinny::vector::normalize(&mut v);
+                            }
+                            (score(Metric::Dot, &unit, &kept(&v)), i as u64)
+                        })
+                        .collect();
+                    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    all.iter().take(k).filter(|(_, key)| got.contains(key)).count()
+                })
+                .sum();
+            found as f64 / (queries.len() * k) as f64
+        };
+        let mut before = 0;
+        for (k, target) in [(10, 0.8), (10, 0.99), (50, 0.99)] {
+            let c = ns.calibrate_with_queries(&queries, k, target).unwrap();
+            assert!(c.recall >= target && (recall(&queries, k, c.nprobe) - c.recall).abs() < 0.005, "{metric:?}, {k} of {target}: {c:?}");
+            assert!(c.nprobe == 1 || recall(&queries, k, c.nprobe - 1) < target, "{c:?}: one fewer finds as many");
+            assert!(recall(&users(21), k, c.nprobe) > target - 0.05, "queries held apart");
+            assert!(c.nprobe >= before, "more for a higher share, and for more results");
+            before = c.nprobe;
+        }
+        // As many as there are to be found: every cluster is no more than that.
+        assert!(ns.calibrate_with_queries(&queries, 10, 1.0).unwrap().recall > 0.99);
+        assert!(ns.calibrate_named_with_queries("other", &[vec![1.0; 8]], 10, 0.9).unwrap_err().to_string().contains("without vectors"));
+        for (wrong, k, target) in [(vec![], 10, 0.9), (vec![vec![1.0; 31]], 10, 0.9), (vec![vec![f32::NAN; 32]], 10, 0.9), (queries.clone(), 0, 0.9), (queries.clone(), 10, 0.0), (queries.clone(), 10, 1.5), (queries.clone(), 10, f64::NAN)] {
+            assert_eq!(ns.calibrate_with_queries(&wrong, k, target).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(ns.calibrate_named_with_queries("none", &queries, 10, 0.9).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        drop(ns);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

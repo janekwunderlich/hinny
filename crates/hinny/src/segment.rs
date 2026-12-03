@@ -46,6 +46,7 @@ use crate::attrs::{Bound, Column, Kind, NO_INT, Row, Value};
 use crate::bitmap::Bitmap;
 use crate::bitpack::{self, BLOCK};
 use crate::blob::{self, Blob, TextRef};
+use crate::mips_bounds::{self, SummariesRef};
 use crate::vector;
 use crate::norms;
 use crate::analysis::Analyzer;
@@ -100,6 +101,10 @@ const METRIC_HEADER: usize = 16;
 /// reads no flags and nothing after the rows, so it reads a segment with them as it did, and this
 /// one reads a segment without them and only skips less.
 const HAS_SPANS: u32 = 1;
+/// And after those, the directions its lists' rests lie along (`mips_bounds::Summaries`: where each
+/// list's axes start, the axes, their bytes, then per list a radius and its centroid's squared
+/// length), read and passed by in the same way.
+const HAS_SUMMARIES: u32 = 2;
 /// The bytes one checksum covers.
 const SUM_CHUNK: usize = 1 << 20;
 const SUMS_MAGIC: u32 = 0x534d_5553; // "SUMS"
@@ -370,10 +375,24 @@ struct VectorSection {
     /// Where `vector::Built`'s spans are (0: a segment without them).
     list_spans: usize,
     block_spans: usize,
+    /// Where `vector::Built`'s summaries are, if it has them.
+    summaries: Option<SummariesAt>,
     rows: usize,
     full: usize,
     /// Full-precision rows as f16 (else f32).
     half: bool,
+}
+
+/// Where the arrays of a vector section's summaries are (`mips_bounds::Summaries`).
+#[derive(Clone, Copy, Debug)]
+struct SummariesAt {
+    starts: usize,
+    /// How many axes there are, over all lists.
+    count: usize,
+    axes: usize,
+    directions: usize,
+    radius: usize,
+    centroid_sq: usize,
 }
 
 /// A bit per little-endian i64 of `col`: whether it's in [lo, hi]. One comparison per value, a
@@ -516,6 +535,17 @@ fn vector_section(map: &[u8], vat: usize, version: u32, docs: usize, body_end: u
     let full = take(mul(count, dims).and_then(|n| mul(n, if half { 2 } else { 4 })))?;
     let spans = |n: usize| mul(n, std::mem::size_of::<vector::Span>());
     let (list_spans, block_spans) = if metric == vector::Metric::Dot && flags & HAS_SPANS != 0 { (take(spans(clusters))?, take(spans(block_count))?) } else { (0, 0) };
+    let summaries = if metric == vector::Metric::Dot && flags & HAS_SPANS != 0 && flags & HAS_SUMMARIES != 0 {
+        let starts = take(lists.and_then(|n| mul(n, 4)))?;
+        let axes_before = |c: usize| u32_at(body, starts + c * 4);
+        if axes_before(0) != 0 || (0..clusters).any(|c| axes_before(c + 1).checked_sub(axes_before(c)).is_none_or(|n| n as usize > mips_bounds::MAX_AXES)) {
+            return Err(damaged("has invalid axes"));
+        }
+        let count = axes_before(clusters) as usize;
+        Some(SummariesAt { starts, count, axes: take(mul(count, std::mem::size_of::<mips_bounds::Axis>()))?, directions: take(mul(count, padded))?, radius: take(mul(clusters, 4))?, centroid_sq: take(mul(clusters, 4))? })
+    } else {
+        None
+    };
     if u32_at(body, offsets) != 0 || u32_at(body, offsets + clusters * 4) as usize != count || (summed && u32_at(body, starts) != 0) {
         return Err(damaged("has invalid list boundaries"));
     }
@@ -536,7 +566,7 @@ fn vector_section(map: &[u8], vat: usize, version: u32, docs: usize, body_end: u
         let row = u32_at(body, rows + d * 4);
         if row != u32::MAX && row as usize >= count { return Err(damaged("has an invalid vector row")); }
     }
-    Ok(VectorSection { dims, padded, clusters, count, seed, nprobe, centroids, radius, offsets, docs: docs_at, codes, norms: norms_at, ips, starts, blocks, block_count, pre, by_code: summed, generation, trained_on, budgets, metric, along, longest, list_spans, block_spans, rows, full, half })
+    Ok(VectorSection { dims, padded, clusters, count, seed, nprobe, centroids, radius, offsets, docs: docs_at, codes, norms: norms_at, ips, starts, blocks, block_count, pre, by_code: summed, generation, trained_on, budgets, metric, along, longest, list_spans, block_spans, summaries, rows, full, half })
 }
 
 impl Segment {
@@ -854,6 +884,13 @@ impl Segment {
             longest: if v.longest != 0 { self.slice(v.longest, v.clusters) } else { &[] },
             list_spans: if v.list_spans != 0 { self.slice(v.list_spans, v.clusters) } else { &[] },
             block_spans: if v.block_spans != 0 { self.slice(v.block_spans, v.block_count) } else { &[] },
+            summaries: v.summaries.map_or_else(SummariesRef::default, |s| SummariesRef {
+                starts: self.slice(s.starts, v.clusters + 1),
+                axes: self.slice(s.axes, s.count),
+                directions: self.slice(s.directions, s.count * v.padded),
+                radius: self.slice(s.radius, v.clusters),
+                centroid_sq: self.slice(s.centroid_sq, v.clusters),
+            }),
         })
     }
 
@@ -2093,7 +2130,9 @@ fn write_vectors(out: &mut Summed, pos: &mut u64, docs: usize, vectors: &[Option
     // The metric, in a segment of a version that has it (another than cosine, or several fields).
     if with_metric {
         head.extend_from_slice(&built.metric.code().to_le_bytes());
-        head.extend_from_slice(&if built.metric == vector::Metric::Dot { HAS_SPANS } else { 0 }.to_le_bytes());
+        // (Nothing is said of one cluster: it is compared exactly.)
+        let summaries = if built.summaries.starts.is_empty() { 0 } else { HAS_SUMMARIES };
+        head.extend_from_slice(&if built.metric == vector::Metric::Dot { HAS_SPANS | summaries } else { 0 }.to_le_bytes());
         head.resize(VECTOR_HEADER + METRIC_HEADER, 0);
     }
     let at = put(out, pos, &head)?;
@@ -2140,6 +2179,15 @@ fn write_vectors(out: &mut Summed, pos: &mut u64, docs: usize, vectors: &[Option
         for spans in [&built.list_spans, &built.block_spans] {
             put(out, pos, &spans.iter().flat_map(|s| [s.min_along, s.max_along, s.radius]).flat_map(f32::to_le_bytes).collect::<Vec<u8>>())?;
             align(out, pos)?;
+        }
+        if !built.summaries.starts.is_empty() {
+            let s = &built.summaries;
+            let axes: Vec<f32> = s.axes.iter().flat_map(|a| [a.scale, a.min, a.max]).collect();
+            let directions: Vec<u8> = s.directions.iter().map(|&d| d as u8).collect();
+            for array in [u32s(&s.starts), f32s(&axes), directions, f32s(&s.radius), f32s(&s.centroid_sq)] {
+                put(out, pos, &array)?;
+                align(out, pos)?;
+            }
         }
     }
     Ok(at)
