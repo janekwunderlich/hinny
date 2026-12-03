@@ -1,5 +1,9 @@
 # Unnormalized inner product search
 
+> **Superseded protocol.** These results are from protocol 1. Its 200 queries both chose settings and reported them. ScaNN ran without its anisotropic threshold on a coarse leaf grid with capped shortlists, FAISS PQ with FP16 refinement was not measured, and the graph indexes had four settings each. Ratios against FAISS RaBitQ and ScaNN here should not be quoted. [README.md](README.md) describes the protocol the scripts now run. The full rerun is pending.
+>
+> At Recall@10 ≥ 0.95, these were slower than exhaustive FlatIP: on GloVe-200 (FlatIP 338 QPS), IVFFlat (297) and RaBitQ FP16, matched bytes (187). At ≥ 0.99: on GloVe-200, IVFFlat (297) and RaBitQ FP16, matched bytes (107), and on MovieLens-20M (FlatIP 2,055 QPS), RaBitQ FP16, matched bytes (426) and RaBitQ FP16, rotated (341).
+
 Seven distributions, 200 query vectors distinct from the indexed rows per distribution and two timed passes per setting. All thresholds select among measured points on these queries. See [protocol and limitations](README.md) and [all operating points](CURVES.md).
 
 At Recall@10 ≥ 0.95, Hinny’s throughput relative to the fastest measured native FAISS RaBitQ index under the same byte ceiling was 6.66× on MovieLens and 2.64× on GloVe. The ratio was 1.08× with 100× per-vector scaling and 4.76× with 100× whole-topic scaling.

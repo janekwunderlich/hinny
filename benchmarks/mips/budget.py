@@ -6,7 +6,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from run import DATA, DATASETS, HERE, RESULTS, faiss, faiss_index, np, threadpool_limits
+from paths import DATA, RESULTS, SCRATCH
+from run import DATASETS, faiss, faiss_index, np, threadpool_limits
 
 
 def calibrate(name):
@@ -27,7 +28,7 @@ def calibrate(name):
         guess = max(1, min(len(x), round(previous + (aim - size) / slope)))
         if any(nlist == guess for nlist, _ in trials):
             break
-        with tempfile.TemporaryDirectory(dir=HERE / "scratch") as tmp:
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as tmp:
             folder = Path(tmp)
             faiss_index("rabitq-budget", x, folder, guess)
             size = (folder / "index.faiss").stat().st_size
@@ -55,7 +56,7 @@ if __name__ == "__main__":
     p.add_argument("datasets", nargs="*", default=DATASETS)
     args = p.parse_args()
     faiss.omp_set_num_threads(1)
-    (HERE / "scratch").mkdir(exist_ok=True)
+    SCRATCH.mkdir(exist_ok=True)
     with threadpool_limits(limits=1):
         for name in args.datasets:
             if name not in DATASETS:
