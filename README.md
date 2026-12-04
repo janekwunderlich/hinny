@@ -7,13 +7,48 @@
 
 # Hinny
 
-**Hinny** is an open-source, embedded hybrid search engine and retrieval research testbed written in Rust. It executes lexical search (BM25), 1-bit quantized dense vector search (RaBitQ), learned sparse retrieval, and typed attribute filtering in-process, with interfaces for Rust, Python, Node.js, C, and HTTP.
+<p align="center">
+  <a href="https://hinny.dev">Website</a> ·
+  <a href="https://hinny.dev/docs">Docs</a> ·
+  <a href="https://hinny.dev/benchmarks">Benchmarks</a> ·
+  <a href="DESIGN.md">Design</a>
+</p>
 
-> **Status:** Development branch following `0.4.0`. To upgrade from 0.4.0 or earlier, reindex into a fresh directory. Index layouts, pruning bounds, and public APIs are actively evolving alongside ongoing retrieval experiments.
+**Hinny** is an open-source, embedded hybrid search engine and retrieval research testbed written in Rust. It has interfaces for Rust, Python, Node.js, C, and HTTP.
+
+Hinny stores its index in memory-mapped local files. Writes are searchable as soon as they return, and a single query can combine BM25, dense vectors, learned sparse terms, and a typed filter.
+
+## Quick start
+
+```bash
+pip install hinny
+```
+
+Try a filtered hybrid query with two documents and three-dimensional vectors.
+
+```python
+import hinny
+from hinny import attr
+
+db = hinny.Database("hinny-demo")
+docs = db.namespace("leases", text="body", ints=["year"], vector=3)
+
+docs.upsert(1, text="Apartment lease renewal", attrs={"year": 2025}, vector=[1, 0, 0])
+docs.upsert(2, text="Apartment lease archive", attrs={"year": 2023}, vector=[0.9, 0.1, 0])
+
+hits = docs.query(
+    text="apartment lease",
+    vector=[1, 0, 0],
+    filter=attr("year") >= 2025,
+)
+print([hit.key for hit in hits])  # [1]
+```
 
 ---
 
 ## Research Focus
+
+> **Status:** Development branch following `0.4.0`. To upgrade from 0.4.0 or earlier, reindex into a fresh directory. Index layouts, pruning bounds, and public APIs are actively evolving alongside ongoing retrieval experiments.
 
 Modern retrieval systems combine lexical, dense, and sparse signals, yet core questions in approximate nearest neighbor (ANN) and maximum inner product search (MIPS) remain sensitive to data geometry—particularly when item norms vary widely.
 
