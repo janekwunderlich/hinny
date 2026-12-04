@@ -20,7 +20,7 @@
 
 ---
 
-Hinny runs inside your process on memory-mapped local files—no server to deploy or manage. A single query combines full-text search (BM25), dense vectors, learned sparse terms, and typed attribute filters, fused into one ranking. Every write is searchable the moment the call returns.
+Hinny is an open-source hybrid search database written in Rust. It runs inside your process on memory-mapped local files—no server to deploy or manage. A single query combines full-text search (BM25), dense vectors, learned sparse terms, and typed attribute filters, fused into one ranking. Every write is searchable the moment the call returns.
 
 Built for local RAG, AI agents, desktop apps, and CLI tools where search belongs in-process rather than behind a network call.
 
@@ -29,7 +29,7 @@ Built for local RAG, AI agents, desktop apps, and CLI tools where search belongs
 ## Why Hinny
 
 * **True hybrid in one pass** — Runs BM25, dense vectors, and learned sparse terms together under one filter and fuses scores in-engine (50/50 min-max scaling by default, or RRF).
-* **Sub-millisecond on one machine** — Immutable memory-mapped segments, SIMD block-max BM25, and 1-bit RaBitQ vectors that rerank <0.5% of candidates at half precision.
+* **Sub-millisecond on one machine** — Immutable memory-mapped segments, SIMD block-max BM25, and 1-bit RaBitQ vectors with half-precision reranking.
 * **Live and crash-safe** — Atomic batches through a checksummed WAL, lock-free MVCC reads, explicit `sync()`/`flush()` boundaries, and background merges.
 * **Millisecond namespace forks** — Copy-on-write forks via hard links with zero extra disk until they diverge—built for agent sandboxes and safe migrations.
 * **Embedded first, server optional** — Native Rust, Python, Node.js, and C interfaces, plus an optional HTTP server (`hinny-server`) with read replicas.
@@ -187,6 +187,27 @@ char *hits = hinny_query(docs, "{\"text\": \"apartment lease\", "
 | Freshness / Index size | **~50 ms** / 722 MB | — / 1.49 GB |
 
 </details>
+
+### Maximum inner product search (development branch)
+
+Hinny clusters unit directions and scores items at their original lengths. For a list with centroid $c$, each item is decomposed as $x = \lambda c + r$, with $r$ perpendicular to $c$. Hinny stores the signed coefficient $\lambda$ in FP32 and encodes the residual direction with one RaBitQ bit per dimension. Sorting items by $\lambda$ lets the scan skip blocks of 32 codes using per-block bounds. A list can also retain up to four residual axes to tighten its list-level bound.
+
+The default clustering gives each direction equal weight. The [ablation harness](crates/hinny/examples/mips_ablation.rs) tests weighting directions by squared item norm during clustering. It also compares two list orders. The original order scores directional alignment scaled by the longest item in the list. The score-based order estimates the best inner product from the axial coefficients and residual radius. Search uses a separate upper bound to decide whether it can skip a list.
+
+| Length multipliers | List order | Codes scanned, equal weights | Codes scanned, squared-norm weights |
+| :--- | :--- | ---: | ---: |
+| Shared within each topic | Original | 13.57% | **5.89%** |
+| Independent per vector | Original | **0.22%** | 1.79% |
+| Shared within each topic | Score-based | 11.58% | **10.36%** |
+| Independent per vector | Score-based | **0.22%** | 1.53% |
+
+The multipliers span the same 100-fold range in both synthetic workloads. Each arm used 200,000 items, 256 dimensions, 632 lists and 16 Lloyd iterations. Probe budgets were chosen on the same 1,000 queries to reach mean Recall@10 ≥ 0.997. Percentages report the share of all item codes scanned. Under the score-based order on topic-scaled data, weighting reduced that share but raised the probe budget from 81 to 261 lists.
+
+See the [full tables](benchmarks/mips_ablation/list_bounds/results.md) and [raw JSON](benchmarks/mips_ablation/list_bounds/results.json). To reproduce the list-bound and clustering comparison from this branch, run the following command at the repository root.
+
+```bash
+ONLY=bounds cargo run --release -p hinny --example mips_ablation -- /tmp/hinny-bounds-results
+```
 
 ## Features
 
