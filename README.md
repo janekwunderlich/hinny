@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-# Hinny
+<h1 align="center">Hinny</h1>
 
 <p align="center">
   <a href="https://hinny.dev">Website</a> ·
