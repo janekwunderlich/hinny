@@ -24,13 +24,17 @@
 //! product is the same scan with one exact term per vector, over lists that are of directions
 //! (`search_lists`).
 //!
-//! The rotation is a randomized Hadamard transform (three rounds of random signs and a fast
-//! Walsh–Hadamard transform over the dimensions padded to a power of two): a random orthogonal
-//! rotation in O(D log D), as RaBitQ implementations use, instead of a dense D×D matrix.
+//! The rotation is a randomized Hadamard transform (rounds of random signs and a fast
+//! Walsh–Hadamard transform, over the dimensions padded to a multiple of 64: `rotation`): a random
+//! orthogonal rotation in O(D log D), as RaBitQ implementations use, instead of a dense D×D matrix.
 
 use std::collections::BinaryHeap;
 
 use rayon::prelude::*;
+
+use crate::mips_bounds::{Across, Approach, Clustering, Lists, MAX_AXES, Route, Summaries, SummariesRef, WORTH_ASKING};
+pub use crate::rotation::Rotation;
+use crate::router::{Keys, Order, ROUTED, Router};
 
 /// Error-bound constant. RaBitQ's paper uses 1.9 for an exact query; the query here is quantized
 /// to 4 bits, which adds a little error: at 1.9, 1.8% of bounds fell below the true distance in
@@ -463,96 +467,7 @@ pub fn f32_to_f16(x: f32) -> u16 {
     sign | (half + up as u32) as u16
 }
 
-// MARK: Rotation
-
-#[derive(Clone, Debug)]
-pub struct Rotation {
-    pub dims: usize,
-    pub padded: usize,
-    pub seed: u64,
-    /// Per round, each dimension's random sign times 1/√padded (so each round keeps lengths).
-    /// Drawn dimension by dimension, three at a time: the order segments were built with.
-    signs: [Vec<f32>; 3],
-}
-
-impl Rotation {
-    pub fn new(dims: usize, seed: u64) -> Rotation {
-        let padded = dims.next_power_of_two().max(64);
-        let mut s = seed | 1;
-        let mut next = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
-        let scale = 1.0 / (padded as f32).sqrt();
-        let mut signs: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0f32; padded]);
-        for i in 0..padded {
-            for round in &mut signs {
-                round[i] = if next() & 1 == 0 { scale } else { -scale };
-            }
-        }
-        Rotation { dims, padded, seed, signs }
-    }
-
-    /// The rotated vector (length `padded`).
-    pub fn apply(&self, v: &[f32]) -> Vec<f32> {
-        self.apply_ref(VectorRef::F32(v))
-    }
-
-    /// `apply`, decoding a half-precision vector straight into the transform's buffer.
-    pub fn apply_ref(&self, v: VectorRef<'_>) -> Vec<f32> {
-        #[cfg(target_arch = "x86_64")]
-        if x86::avx2() {
-            // SAFETY: the processor has AVX2 and FMA.
-            return unsafe { x86::apply_ref(self, v) };
-        }
-        self.apply_ref_portable(v)
-    }
-
-    #[inline(always)]
-    fn apply_ref_portable(&self, v: VectorRef<'_>) -> Vec<f32> {
-        let mut x = vec![0f32; self.padded];
-        let n = v.len().min(self.dims);
-        match v {
-            VectorRef::F32(f) => x[..n].copy_from_slice(&f[..n]),
-            VectorRef::F16(h) => x[..n].iter_mut().zip(h).for_each(|(x, &h)| *x = f16_to_f32(h)),
-        }
-        for signs in &self.signs {
-            for (xi, s) in x.iter_mut().zip(signs) {
-                *xi *= s;
-            }
-            fwht(&mut x);
-        }
-        x
-    }
-}
-
-/// The fast Walsh–Hadamard transform, in place (`x.len()` a power of two, at least 4). The first
-/// two stages on groups of four, the rest on halves of blocks as slices, which vectorize: with an
-/// index per element they didn't, and rotating was a fifth of building a segment.
-#[inline(always)]
-fn fwht(x: &mut [f32]) {
-    for c in x.chunks_exact_mut(4) {
-        let (s0, s1, s2, s3) = (c[0] + c[1], c[0] - c[1], c[2] + c[3], c[2] - c[3]);
-        c[0] = s0 + s2;
-        c[1] = s1 + s3;
-        c[2] = s0 - s2;
-        c[3] = s1 - s3;
-    }
-    let mut h = 4;
-    while h < x.len() {
-        for block in x.chunks_exact_mut(2 * h) {
-            let (lo, hi) = block.split_at_mut(h);
-            for (a, b) in lo.iter_mut().zip(hi) {
-                let (p, q) = (*a, *b);
-                *a = p + q;
-                *b = p - q;
-            }
-        }
-        h *= 2;
-    }
-}
+// MARK: Codes
 
 /// A vector's 1-bit code and RaBitQ's factors: its residual's length from the centroid, and
 /// ⟨ō, o⟩ (how well the code represents its direction).
@@ -654,6 +569,65 @@ impl Pre {
     }
 }
 
+/// For dot product: what some vectors of one list (all of them, or a block's 32) are at most, so
+/// that a search can pass them over together. Each is x = λc + r with r across the centroid c:
+/// the least and the greatest λ among them, and the length of the longest r.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Span {
+    pub min_along: f32,
+    pub max_along: f32,
+    pub radius: f32,
+}
+
+impl Span {
+    /// Of the vectors with these lengths along the centroid and factors (of none: all zeros).
+    pub fn of(along: &[f32], pre: &[Pre]) -> Span {
+        if along.is_empty() {
+            return Span::default();
+        }
+        Span {
+            min_along: along.iter().copied().fold(f32::INFINITY, f32::min),
+            max_along: along.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            radius: pre.iter().map(|p| p.norm).fold(0.0, f32::max),
+        }
+    }
+
+    /// One for each list, and one for each block of 32 codes (in `Blocked`'s order, each list's
+    /// from its first code on), of codes in lists at `offsets`.
+    pub fn all(along: &[f32], pre: &[Pre], offsets: &[u32]) -> (Vec<Span>, Vec<Span>) {
+        let ranges = || offsets.windows(2).map(|w| w[0] as usize..w[1] as usize);
+        let lists = ranges().map(|l| Span::of(&along[l.clone()], &pre[l])).collect();
+        let blocks = ranges().flat_map(|l| along[l.clone()].chunks(32).zip(pre[l].chunks(32)).map(|(along, pre)| Span::of(along, pre))).collect();
+        (lists, blocks)
+    }
+
+    /// Of the vectors of both.
+    fn union(self, other: Span) -> Span {
+        Span { min_along: self.min_along.min(other.min_along), max_along: self.max_along.max(other.max_along), radius: self.radius.max(other.radius) }
+    }
+
+    /// The most ⟨q, x⟩ = λ⟨q, c⟩ + ⟨q', r⟩ can be for any of them: `product` is ⟨q, c⟩, of either
+    /// sign (the greatest λ is the best for a query along the centroid, the least for one against
+    /// it), and `across` the length of q', the query's part across the centroid.
+    #[inline]
+    pub fn most(&self, product: f32, across: f32) -> f32 {
+        self.along(product) + across * self.radius
+    }
+
+    /// The most λ⟨q, c⟩ alone can be.
+    #[inline]
+    pub fn along(&self, product: f32) -> f32 {
+        (self.max_along * product).max(self.min_along * product)
+    }
+}
+
+/// What rounding can take off an upper bound on a product, as a share of the lengths of its two
+/// vectors: bounds are worked out from rotated vectors (24 additions deep at 256 dimensions) and
+/// compared with products of the vectors as stored. 35 times the most it was measured to be at 256
+/// dimensions (2.1e-7, `spans_bound_every_product`).
+pub const ROUNDING: f32 = 64.0 * f32::EPSILON;
+
 /// Encodes `x − c` (both rotated) into `words` u64s of sign bits.
 pub fn encode(x: &[f32], c: &[f32], code: &mut [u64]) -> Factors {
     #[cfg(target_arch = "x86_64")]
@@ -699,12 +673,17 @@ pub struct QueryCode {
     pub norm: f32,
     sqrt_p: f32,
     bound_scale: f32,
+    /// ⟨ō, q⟩ = `per_weight` · (a code's weighted sum) + `per_one` · (its set bits) − `shift`: the
+    /// numbers above, with everything that is the same for every code done once (`share`).
+    per_weight: f32,
+    per_one: f32,
+    shift: f32,
 }
 
 impl QueryCode {
     pub fn new(q: &[f32], c: &[f32]) -> QueryCode {
         let p = q.len();
-        let mut qc = QueryCode { u: vec![0; p], lut: vec![0; 4 * p], r: vec![0.0; p], low: 0.0, delta: 0.0, sum: 0.0, norm: 0.0, sqrt_p: (p as f32).sqrt(), bound_scale: EPSILON / ((p - 1) as f32).sqrt() };
+        let mut qc = QueryCode { u: vec![0; p], lut: vec![0; 4 * p], r: vec![0.0; p], low: 0.0, delta: 0.0, sum: 0.0, norm: 0.0, sqrt_p: (p as f32).sqrt(), bound_scale: EPSILON / ((p - 1) as f32).sqrt(), per_weight: 0.0, per_one: 0.0, shift: 0.0 };
         qc.set(q, c);
         qc
     }
@@ -725,19 +704,29 @@ impl QueryCode {
     #[inline(always)]
     fn set_portable(&mut self, q: &[f32], c: &[f32]) {
         let r = &mut self.r;
-        let mut norm2 = 0f32;
-        for ((r, a), b) in r.iter_mut().zip(q).zip(c) {
-            *r = a - b;
-            norm2 += *r * *r;
+        // Sixteen lanes each of the sum, the least and the greatest (the width is a multiple of
+        // 64). One running sum and one running least can't be vectorized, every step waiting on
+        // the last, and were half of this.
+        const LANES: usize = 16;
+        let mut sums = [0f32; LANES];
+        let (mut lows, mut highs) = ([f32::MAX; LANES], [f32::MIN; LANES]);
+        let (a, b) = (q.chunks_exact(LANES), c.chunks_exact(LANES));
+        assert!(r.len().is_multiple_of(LANES) && q.len() == r.len() && c.len() == r.len(), "a query and a centroid of the width they are coded in");
+        for ((r, a), b) in r.chunks_exact_mut(LANES).zip(a).zip(b) {
+            for l in 0..LANES {
+                let d = a[l] - b[l];
+                r[l] = d;
+                sums[l] += d * d;
+                lows[l] = lows[l].min(d);
+                highs[l] = highs[l].max(d);
+            }
         }
-        let norm = norm2.sqrt();
+        let norm = sums.iter().sum::<f32>().sqrt();
         let inv = if norm > 0.0 { 1.0 / norm } else { 1.0 };
-        let (mut low, mut high) = (f32::MAX, f32::MIN);
-        for v in r.iter_mut() {
-            *v *= inv;
-            low = low.min(*v);
-            high = high.max(*v);
-        }
+        // (The least times `inv` is the least of all times `inv`: rounding keeps the order.)
+        let low = lows.into_iter().fold(f32::MAX, f32::min) * inv;
+        let high = highs.into_iter().fold(f32::MIN, f32::max) * inv;
+        r.iter_mut().for_each(|v| *v *= inv);
         let delta = ((high - low) / 15.0).max(1e-12);
         let scale = 1.0 / delta;
         let mut total = 0u32;
@@ -751,6 +740,9 @@ impl QueryCode {
         self.delta = delta;
         self.sum = r.len() as f32 * low + delta * total as f32;
         self.norm = norm;
+        self.per_weight = 2.0 * self.delta / self.sqrt_p;
+        self.per_one = 2.0 * self.low / self.sqrt_p;
+        self.shift = self.sum / self.sqrt_p;
         self.build_lut();
     }
 
@@ -767,25 +759,13 @@ impl QueryCode {
         sum
     }
 
-    /// The lookup tables from `u`: entry p of group g is Σ u[4g + i] over the bits i set in p. With
-    /// NEON a group's 16 entries are four masked copies of its values added up (a scalar table,
-    /// 15 dependent additions a group, cost more than the scan it was for).
+    /// The lookup tables from `u`: entry p of group g is Σ u[4g + i] over the bits i set in p (a
+    /// scalar table, 15 dependent additions a group, cost more than the scan it was for).
     fn build_lut(&mut self) {
         #[cfg(target_arch = "aarch64")]
         {
-            use std::arch::aarch64::*;
-            // SAFETY: NEON is part of aarch64; group g reads u[4g..4g + 4] and writes
-            // lut[16g..16g + 16], within their lengths (p and 4p).
-            unsafe {
-                let m = LUT_MASKS.map(|row| vld1q_u8(row.as_ptr()));
-                for g in 0..self.u.len() / 4 {
-                    let u = self.u.as_ptr().add(4 * g);
-                    let a = vaddq_u8(vandq_u8(m[0], vld1q_dup_u8(u)), vandq_u8(m[1], vld1q_dup_u8(u.add(1))));
-                    let b = vaddq_u8(vandq_u8(m[2], vld1q_dup_u8(u.add(2))), vandq_u8(m[3], vld1q_dup_u8(u.add(3))));
-                    vst1q_u8(self.lut.as_mut_ptr().add(16 * g), vaddq_u8(a, b));
-                }
-                return;
-            }
+            crate::simd::build_lut(&self.u, &mut self.lut);
+            return;
         }
         #[cfg(target_arch = "x86_64")]
         if x86::avx2() {
@@ -806,7 +786,7 @@ impl QueryCode {
     #[inline]
     pub fn weighted_block(&self, block: &[u8], out: &mut [u32; 32]) {
         let groups = self.lut.len() / 16;
-        // The groups are a multiple of 4 (dimensions are padded to a power of two, 64 or more).
+        // The groups are a multiple of 4 (dimensions are padded to a multiple of 64).
         assert!(block.len() >= groups * 16 && groups % 4 == 0);
         #[cfg(target_arch = "aarch64")]
         {
@@ -854,6 +834,13 @@ impl QueryCode {
             }
         }
         #[cfg(target_arch = "x86_64")]
+        if groups % 16 == 0 && crate::simd::avx512() {
+            // SAFETY: the processor has AVX-512 F and BW; `block` and `self.lut` hold `groups` ×
+            // 16 bytes, sixteen groups at a time.
+            unsafe { crate::simd::x86::weighted_block_avx512(&self.lut, block, out) };
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
         if x86::avx2() {
             // SAFETY: the processor has AVX2; `block` and `self.lut` hold `groups` × 16 bytes.
             unsafe { x86::weighted_block(&self.lut, block, out) };
@@ -870,6 +857,26 @@ impl QueryCode {
                 }
             }
         }
+    }
+
+    /// What makes a code's sum a product: ⟨ō, q⟩ is the first times the weighted sum, plus the
+    /// second times the code's set bits, less the third (`examples/lut_ablation.rs`).
+    #[doc(hidden)]
+    pub fn linear(&self) -> (f32, f32, f32) {
+        (self.per_weight, self.per_one, self.shift)
+    }
+
+    /// What `simd`'s bounds on distances and on products need of the query.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn distance_terms(&self, threshold: f32) -> crate::simd::Distance {
+        crate::simd::Distance { delta: self.delta, low: self.low, sum: self.sum, sqrt_p: self.sqrt_p, bound_scale: self.bound_scale, norm: self.norm, threshold }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn product_terms(&self, product: f32, least: f32) -> crate::simd::Product {
+        crate::simd::Product { per_weight: self.per_weight, per_one: self.per_one, shift: self.shift, bound_scale: self.bound_scale, norm: self.norm, product, least }
     }
 
     /// `estimate_pre` from a weighted sum (`weighted_block`'s).
@@ -896,7 +903,21 @@ impl QueryCode {
     #[inline]
     pub fn below(&self, weighted: &[u32; 32], pre: &[Pre], threshold: f32, among: u32, mut each: impl FnMut(usize, f32, f32)) {
         let n = pre.len().min(32);
-        #[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(unused_mut))]
+        // Eight or sixteen at a time, where the processor can (`simd`); what that leaves, four.
+        #[cfg(target_arch = "x86_64")]
+        let mut i = {
+            let (mut passed, done) = crate::simd::below(&self.distance_terms(threshold), weighted, &pre[..n], among);
+            while passed != 0 {
+                let j = passed.trailing_zeros() as usize;
+                passed &= passed - 1;
+                let (est, low) = self.estimate_weighted(weighted[j], &pre[j]);
+                debug_assert!(low < threshold);
+                each(j, est, low);
+            }
+            done
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
         let mut i = 0;
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         while i + 4 <= n {
@@ -975,16 +996,138 @@ impl QueryCode {
         }
     }
 
-    /// `below` for dot product, where a code's distance is from the query's part across its
+    /// What a code says of the product of the query's part here with its vector's, as a share of
+    /// the product of their lengths (a cosine): the estimate, and the most it can be. Neither is
+    /// over 1, whatever the code says (Cauchy–Schwarz): where the error bound goes past that, the
+    /// lengths are the better bound.
+    #[inline]
+    fn share(&self, weighted: u32, pre: &Pre) -> (f32, f32) {
+        let oq = weighted as f32 * self.per_weight + pre.ones * self.per_one - self.shift;
+        let est = oq * pre.inv_ip;
+        (est.min(1.0), (est + pre.err * self.bound_scale).min(1.0))
+    }
+
+    /// ⟨q, x⟩ of a vector x = λc + r whose code is of r: λ⟨q, c⟩, which is exact (`along` is λ,
+    /// `product` ⟨q, c⟩), and ⟨q', r⟩, which the code estimates and bounds (`share`). The estimate,
+    /// and the most the product can be.
+    #[inline]
+    pub fn product_weighted(&self, weighted: u32, pre: &Pre, along: f32, product: f32) -> (f32, f32) {
+        let (est, most) = self.share(weighted, pre);
+        let (exact, lengths) = (along * product, pre.norm * self.norm);
+        (exact + lengths * est, exact + lengths * most)
+    }
+
+    /// `below` for dot product: of a block's first `pre.len()` codes (at most 32), those whose
+    /// product with the query can be over `least`: `each(place in the block, estimate, the most
+    /// the product can be)`. Bounded as the product it is (`product_weighted`), four at a time as
+    /// in `below`, with the same arithmetic in the same order, so they are exactly the codes one
+    /// at a time picks.
+    ///
+    /// The bound had been the one on distances: ‖q' − r‖² ≥ max(0, A² + B² − 2AB·u) for the
+    /// lengths A and B of the two parts and the most their cosine can be, u, with the vector's own
+    /// terms taken off again. That is looser wherever u is over 1, by min(AB(u − 1), (A − B)² / 2),
+    /// and more arithmetic (`below_along_by_distance`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn below_along(&self, weighted: &[u32; 32], pre: &[Pre], along: &[f32], product: f32, least: f32, among: u32, mut each: impl FnMut(usize, f32, f32)) {
+        let n = pre.len().min(32).min(along.len());
+        // Eight or sixteen at a time, as in `below`.
+        #[cfg(target_arch = "x86_64")]
+        let mut i = {
+            let (mut passed, done) = crate::simd::below_along(&self.product_terms(product, least), weighted, &pre[..n], &along[..n], among);
+            while passed != 0 {
+                let j = passed.trailing_zeros() as usize;
+                passed &= passed - 1;
+                let (est, most) = self.product_weighted(weighted[j], &pre[j], along[j], product);
+                debug_assert!(most > least);
+                each(j, est, most);
+            }
+            done
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
+        let mut i = 0;
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        while i + 4 <= n {
+            let four = among >> i & 0xF;
+            if four == 0 {
+                i += 4;
+                continue;
+            }
+            // SAFETY: four sums, four `Pre`s (16 floats, `repr(C)`) and four lengths from `i`,
+            // within all three.
+            let mut passed = unsafe { self.below4_along(weighted.as_ptr().add(i), pre.as_ptr().add(i), along.as_ptr().add(i), product, least) } & four;
+            while passed != 0 {
+                let j = i + passed.trailing_zeros() as usize;
+                passed &= passed - 1;
+                let (est, most) = self.product_weighted(weighted[j], &pre[j], along[j], product);
+                debug_assert!(most > least);
+                each(j, est, most);
+            }
+            i += 4;
+        }
+        for j in i..n {
+            if among >> j & 1 == 0 {
+                continue;
+            }
+            let (est, most) = self.product_weighted(weighted[j], &pre[j], along[j], product);
+            if most > least {
+                each(j, est, most);
+            }
+        }
+    }
+
+    /// A bit for each of four codes whose product can be over `least` (`product_weighted`'s
+    /// arithmetic, in its order).
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn below4_along(&self, weighted: *const u32, pre: *const Pre, along: *const f32, product: f32, least: f32) -> u32 {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is part of aarch64; the caller vouches for the four sums, `Pre`s and lengths.
+        unsafe {
+            let f = vld4q_f32(pre as *const f32);
+            let (inv_ip, err, norm, ones) = (f.0, f.1, f.2, f.3);
+            let w = vcvtq_f32_u32(vld1q_u32(weighted));
+            let oq = vsubq_f32(vaddq_f32(vmulq_n_f32(w, self.per_weight), vmulq_n_f32(ones, self.per_one)), vdupq_n_f32(self.shift));
+            let most = vminq_f32(vaddq_f32(vmulq_f32(oq, inv_ip), vmulq_n_f32(err, self.bound_scale)), vdupq_n_f32(1.0));
+            let most = vaddq_f32(vmulq_n_f32(vld1q_f32(along), product), vmulq_f32(vmulq_n_f32(norm, self.norm), most));
+            const BITS: [u32; 4] = [1, 2, 4, 8];
+            vaddvq_u32(vandq_u32(vcgtq_f32(most, vdupq_n_f32(least)), vld1q_u32(BITS.as_ptr())))
+        }
+    }
+
+    /// A bit for each of four codes whose product can be over `least` (`product_weighted`'s
+    /// arithmetic, in its order; SSE2).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn below4_along(&self, weighted: *const u32, pre: *const Pre, along: *const f32, product: f32, least: f32) -> u32 {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is part of x86-64; the caller vouches for the four sums, `Pre`s and lengths.
+        unsafe {
+            let p = pre as *const f32;
+            let (r0, r1, r2, r3) = (_mm_loadu_ps(p), _mm_loadu_ps(p.add(4)), _mm_loadu_ps(p.add(8)), _mm_loadu_ps(p.add(12)));
+            let (t0, t1, t2, t3) = (_mm_unpacklo_ps(r0, r1), _mm_unpacklo_ps(r2, r3), _mm_unpackhi_ps(r0, r1), _mm_unpackhi_ps(r2, r3));
+            let (inv_ip, err, norm, ones) = (_mm_movelh_ps(t0, t1), _mm_movehl_ps(t1, t0), _mm_movelh_ps(t2, t3), _mm_movehl_ps(t3, t2));
+            let w = _mm_cvtepi32_ps(_mm_loadu_si128(weighted as *const __m128i));
+            let oq = _mm_sub_ps(_mm_add_ps(_mm_mul_ps(w, _mm_set1_ps(self.per_weight)), _mm_mul_ps(ones, _mm_set1_ps(self.per_one))), _mm_set1_ps(self.shift));
+            let most = _mm_min_ps(_mm_add_ps(_mm_mul_ps(oq, inv_ip), _mm_mul_ps(err, _mm_set1_ps(self.bound_scale))), _mm_set1_ps(1.0));
+            let most = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(along), _mm_set1_ps(product)), _mm_mul_ps(_mm_mul_ps(norm, _mm_set1_ps(self.norm)), most));
+            _mm_movemask_ps(_mm_cmpgt_ps(most, _mm_set1_ps(least))) as u32
+        }
+    }
+
+    /// `below_along` as it was: kept to be measured against (`examples/mips_ablation.rs`) and tested
+    /// against, and used by no search. A code's distance is from the query's part across its
     /// list's centroid to the vector's (`search_lists`), and what is compared is that less two
     /// terms of the vector's own: its remainder's squared length (in `pre`) and `times` its
     /// length along the centroid (`along`). `each` for every code whose lower bound less those
     /// is under `threshold`, with the estimate and the bound as distances still (the caller
     /// takes the terms off). The bounds are `estimate_weighted`'s, four at a time as in
     /// `below`, so they pick the same codes as one at a time.
+    #[doc(hidden)]
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub fn below_along(&self, weighted: &[u32; 32], pre: &[Pre], along: &[f32], times: f32, threshold: f32, among: u32, mut each: impl FnMut(usize, f32, f32)) {
+    pub fn below_along_by_distance(&self, weighted: &[u32; 32], pre: &[Pre], along: &[f32], times: f32, threshold: f32, among: u32, mut each: impl FnMut(usize, f32, f32)) {
         let n = pre.len().min(32).min(along.len());
         #[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(unused_mut))]
         let mut i = 0;
@@ -997,7 +1140,7 @@ impl QueryCode {
             }
             // SAFETY: four sums, four `Pre`s (16 floats, `repr(C)`) and four lengths from `i`,
             // within all three.
-            let mut passed = unsafe { self.below4_along(weighted.as_ptr().add(i), pre.as_ptr().add(i), along.as_ptr().add(i), times, threshold) } & four;
+            let mut passed = unsafe { self.below4_along_by_distance(weighted.as_ptr().add(i), pre.as_ptr().add(i), along.as_ptr().add(i), times, threshold) } & four;
             while passed != 0 {
                 let j = i + passed.trailing_zeros() as usize;
                 passed &= passed - 1;
@@ -1022,7 +1165,7 @@ impl QueryCode {
     /// `threshold` (`below4`'s arithmetic, then the terms).
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    unsafe fn below4_along(&self, weighted: *const u32, pre: *const Pre, along: *const f32, times: f32, threshold: f32) -> u32 {
+    unsafe fn below4_along_by_distance(&self, weighted: *const u32, pre: *const Pre, along: *const f32, times: f32, threshold: f32) -> u32 {
         use std::arch::aarch64::*;
         // SAFETY: NEON is part of aarch64; the caller vouches for the four sums, `Pre`s and lengths.
         unsafe {
@@ -1047,7 +1190,7 @@ impl QueryCode {
     /// `threshold` (`below4`'s arithmetic, then the terms; SSE2).
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    unsafe fn below4_along(&self, weighted: *const u32, pre: *const Pre, along: *const f32, times: f32, threshold: f32) -> u32 {
+    unsafe fn below4_along_by_distance(&self, weighted: *const u32, pre: *const Pre, along: *const f32, times: f32, threshold: f32) -> u32 {
         use std::arch::x86_64::*;
         // SAFETY: SSE2 is part of x86-64; the caller vouches for the four sums, `Pre`s and lengths.
         unsafe {
@@ -1087,11 +1230,11 @@ impl QueryCode {
 
 /// Groups `weighted_block` sums in 16 bits before widening: each adds at most 60 (4 · 15), so up to
 /// 1,092 fit; a multiple of 4.
-const WIDEN: usize = 1088;
+pub(crate) const WIDEN: usize = 1088;
 
 /// For a lookup table's 16 entries at once: mask i has entry p's byte set where p has bit i, so a
 /// group's table is its four values, each under its mask, added up.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 const LUT_MASKS: [[u8; 16]; 4] = {
     let mut m = [[0u8; 16]; 4];
     let mut p = 0;
@@ -1122,11 +1265,6 @@ mod x86 {
     /// Loops written to vectorize, compiled again for AVX2 and FMA (inlined into these, they are):
     /// twice the width of the SSE2 a plain x86-64 build gives them.
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn apply_ref(r: &super::Rotation, v: super::VectorRef<'_>) -> Vec<f32> {
-        r.apply_ref_portable(v)
-    }
-
-    #[target_feature(enable = "avx2,fma")]
     pub unsafe fn encode(x: &[f32], c: &[f32], code: &mut [u64]) -> super::Factors {
         super::encode_portable(x, c, code)
     }
@@ -1141,12 +1279,8 @@ mod x86 {
         super::gemm_nt_portable(a, b, dims, out)
     }
 
-    /// Whether the processor has what these need (asked once).
-    #[inline]
-    pub fn avx2() -> bool {
-        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *HAS.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c"))
-    }
+    /// Whether the processor has what these need.
+    pub(super) use crate::simd::avx2;
 
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -1361,6 +1495,12 @@ const KMEANS_SAMPLE: usize = 60_000;
 
 /// k-means centroids for `data` (rows of `dims`), k-means++ seeding on a sample, then Lloyd.
 pub fn kmeans(data: &[f32], dims: usize, k: usize, seed: u64) -> Vec<f32> {
+    kmeans_by(data, dims, k, seed, &[], Clustering::default())
+}
+
+/// `kmeans`, as `clustering` says, with what each row counts for (`weights`; none: each the same).
+pub(crate) fn kmeans_by(data: &[f32], dims: usize, k: usize, seed: u64, weights: &[f32], clustering: Clustering) -> Vec<f32> {
+    let weight = |i: usize| weights.get(i).map_or(1.0, |&w| w as f64);
     let n = data.len() / dims;
     let row = |i: usize| &data[i * dims..(i + 1) * dims];
     let mut s = seed | 1;
@@ -1383,11 +1523,11 @@ pub fn kmeans(data: &[f32], dims: usize, k: usize, seed: u64) -> Vec<f32> {
     let seed_sq: Vec<f32> = seed_rows.chunks_exact(dims).map(|r| r.iter().map(|x| x * x).sum()).collect();
     let mut dots = vec![0f32; seeds.len()];
     while centroids.len() / dims < k {
-        let total: f64 = best.iter().map(|&d| d as f64).sum();
+        let total: f64 = best.iter().zip(&seeds).map(|(&d, &i)| d as f64 * weight(i)).sum();
         let mut pick = (rand() as f64 / u64::MAX as f64) * total;
         let mut chosen = seeds[seeds.len() - 1];
         for (j, &d) in best.iter().enumerate() {
-            pick -= d as f64;
+            pick -= d as f64 * weight(seeds[j]);
             if pick <= 0.0 {
                 chosen = seeds[j];
                 break;
@@ -1404,23 +1544,9 @@ pub fn kmeans(data: &[f32], dims: usize, k: usize, seed: u64) -> Vec<f32> {
         centroids.extend_from_slice(&c);
     }
     let rows: std::borrow::Cow<[f32]> = if sample.len() == n { data.into() } else { sample.iter().flat_map(|&i| row(i).iter().copied()).collect::<Vec<f32>>().into() };
-    for _ in 0..8 {
+    for _ in 0..clustering.iterations {
         let assign = nearest_all(&rows, &centroids, dims);
-        let mut sums = vec![0f64; k * dims];
-        let mut counts = vec![0usize; k];
-        for (&i, &a) in sample.iter().zip(&assign) {
-            counts[a] += 1;
-            for (d, v) in row(i).iter().enumerate() {
-                sums[a * dims + d] += *v as f64;
-            }
-        }
-        for c in 0..k {
-            if counts[c] > 0 {
-                for d in 0..dims {
-                    centroids[c * dims + d] = (sums[c * dims + d] / counts[c] as f64) as f32;
-                }
-            }
-        }
+        clustering.update(&rows, &assign, &weight, dims, &mut centroids);
     }
     centroids
 }
@@ -1435,13 +1561,14 @@ pub fn nearest_all(rows: &[f32], centroids: &[f32], dims: usize) -> Vec<usize> {
         return vec![0; rows.len() / dims];
     }
     let norms: Vec<f32> = centroids.chunks_exact(dims).map(|c| c.iter().map(|x| x * x).sum()).collect();
-    const BLOCK: usize = 256;
+    // Rows at a time: fewer past 4,096 centroids, where a thread's products would be over 4 MB.
+    let rows_at_once = ((1 << 20) / k).clamp(16, 256);
     // A thread's products go where its last block's went: a megabyte asked of the system and
     // given back for every block had the threads waiting on each other (six of them did the
     // work of three).
-    rows.par_chunks(BLOCK * dims)
+    rows.par_chunks(rows_at_once * dims)
         .map_init(
-            || vec![0f32; BLOCK * k],
+            || vec![0f32; rows_at_once * k],
             |dots, block| {
                 let m = block.len() / dims;
                 gemm_nt(block, centroids, dims, &mut dots[..m * k]);
@@ -1682,9 +1809,10 @@ pub fn nearest(v: &[f32], centroids: &[f32], dims: usize) -> usize {
     best.1
 }
 
-/// How many clusters for `n` vectors: about √n, between 16 and 4096 (one below `MIN_CLUSTERED`).
+/// How many clusters for `n` vectors: about √n, and 16 at least (one below `MIN_CLUSTERED`). As
+/// many as documents can be numbered need 65,536; everything that counts lists does in 32 bits.
 pub fn cluster_count(n: usize) -> usize {
-    if n < MIN_CLUSTERED { 1 } else { ((n as f64).sqrt() as usize).clamp(16, 4096) }
+    if n < MIN_CLUSTERED { 1 } else { ((n as f64).sqrt() as usize).clamp(16, 1 << 16) }
 }
 
 // MARK: The index of one segment
@@ -1709,7 +1837,10 @@ pub struct Generation<'a> {
     pub nprobe: u32,
     /// And the budgets for deeper searches, measured then.
     pub budgets: Budgets,
-    /// Its centroids, rotated: `padded` floats each.
+    /// Its centroids, rotated: `padded` floats each. (What is built into a generation is as wide as
+    /// it is: one from before widths were multiples of 64 stays a power of two wide until the
+    /// next is trained.)
+    pub padded: usize,
     pub centroids: &'a [f32],
 }
 
@@ -1785,9 +1916,9 @@ const PER_CENTROID: usize = 40;
 /// Whether a build of `n` vectors, in a namespace of `total`, goes into `generation` (assigning,
 /// not clustering): while the namespace hasn't outgrown it, and after that for as long as a build
 /// is too small to train the centroids the namespace now needs (a larger merge will).
-pub fn builds_into(generation: Option<&Generation<'_>>, padded: usize, n: usize, total: usize) -> bool {
+pub fn builds_into(generation: Option<&Generation<'_>>, dims: usize, n: usize, total: usize) -> bool {
     generation.is_some_and(|g| {
-        let whole = g.id != 0 && g.centroids.len() >= 2 * padded && g.centroids.len() % padded == 0;
+        let whole = g.id != 0 && crate::rotation::fits(dims, g.padded) && g.centroids.len() >= 2 * g.padded && g.centroids.len() % g.padded == 0;
         whole && (total.max(n) < OUTGROWN * g.trained_on as usize || n < PER_CENTROID * cluster_count(2 * total.max(n)))
     })
 }
@@ -1807,6 +1938,8 @@ pub struct Known<'a> {
 /// vectors as the metric stores them (`Metric::prepare`).
 pub struct Built {
     pub dims: usize,
+    /// How wide its vectors are coded, and its centroids are (`rotation`).
+    pub padded: usize,
     pub seed: u64,
     pub metric: Metric,
     /// Clusters to probe for recall@10 of `TARGET_RECALL` (see `calibrate`; 1 with one cluster).
@@ -1828,6 +1961,11 @@ pub struct Built {
     /// `search_lists`), and the length of the longest vector in each list.
     pub along: Vec<f32>,
     pub longest: Vec<f32>,
+    /// And what each list and each block of 32 codes can hold at most.
+    pub list_spans: Vec<Span>,
+    pub block_spans: Vec<Span>,
+    /// And the directions each list's rests lie along.
+    pub summaries: Summaries,
 }
 
 /// Builds a segment's vector index: into `generation` if there is one to build into
@@ -1843,12 +1981,31 @@ pub struct Built {
 /// metric's own nearest neighbours, in the order it probes centroids in.
 #[allow(clippy::too_many_arguments)]
 pub fn build(vectors: &[(u32, VectorRef<'_>)], dims: usize, seed: u64, id: u64, generation: Option<Generation<'_>>, known: Option<Known<'_>>, total: usize, metric: Metric) -> Built {
-    let rot = Rotation::new(dims, seed);
-    let p = rot.padded;
+    build_wide_by(vectors, dims, crate::rotation::width(dims), seed, id, generation, known, total, metric, Clustering::default())
+}
+
+/// `build`, with a generation trained here coded `padded` wide (`examples/rotation_bench.rs`
+/// compares widths).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn build_wide(vectors: &[(u32, VectorRef<'_>)], dims: usize, padded: usize, seed: u64, id: u64, generation: Option<Generation<'_>>, known: Option<Known<'_>>, total: usize, metric: Metric) -> Built {
+    build_wide_by(vectors, dims, padded, seed, id, generation, known, total, metric, Clustering::default())
+}
+
+/// `build`, its directions clustered another way (dot product's: lists by distance are the same).
+#[allow(clippy::too_many_arguments)]
+pub fn build_by(vectors: &[(u32, VectorRef<'_>)], dims: usize, seed: u64, id: u64, generation: Option<Generation<'_>>, known: Option<Known<'_>>, total: usize, metric: Metric, clustering: Clustering) -> Built {
+    build_wide_by(vectors, dims, crate::rotation::width(dims), seed, id, generation, known, total, metric, clustering)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_wide_by(vectors: &[(u32, VectorRef<'_>)], dims: usize, padded: usize, seed: u64, id: u64, generation: Option<Generation<'_>>, known: Option<Known<'_>>, total: usize, metric: Metric, clustering: Clustering) -> Built {
     let n = vectors.len();
     let total = total.max(n);
+    let into = generation.filter(|g| builds_into(Some(g), dims, n, total));
+    let rot = Rotation::of_width(dims, into.map_or(padded, |g| g.padded), seed);
+    let p = rot.padded;
     let words = p / 64;
-    let into = generation.filter(|g| builds_into(Some(g), p, n, total));
     // Clusters for twice the namespace's vectors (the generation serves until there are four
     // times as many), as far as these vectors can train: a first segment trains what it can.
     let wanted = cluster_count(2 * total);
@@ -1886,9 +2043,12 @@ pub fn build(vectors: &[(u32, VectorRef<'_>)], dims: usize, seed: u64, id: u64, 
             let sample: Vec<usize> = if n <= most { (0..n).collect() } else { (0..most).map(|_| (rand() % n as u64) as usize).collect() };
             let mut rotated: Vec<f32> = sample.par_iter().flat_map_iter(|&i| rot.apply_ref(vectors[i].1)).collect();
             if metric == Metric::Dot {
+                let weights = clustering.weights(&rotated, p);
                 rotated.par_chunks_mut(p).for_each(to_unit);
+                kmeans_by(&rotated, p, clusters, seed ^ 0x9E37_79B9, &weights, clustering)
+            } else {
+                kmeans(&rotated, p, clusters, seed ^ 0x9E37_79B9)
             }
-            kmeans(&rotated, p, clusters, seed ^ 0x9E37_79B9)
         }
     };
     let k = centroids.len() / p;
@@ -1961,7 +2121,14 @@ pub fn build(vectors: &[(u32, VectorRef<'_>)], dims: usize, seed: u64, id: u64, 
     let length: Vec<f32> = blocks.iter().flat_map(|b| b.4.iter().copied()).collect();
     let pre: Vec<Pre> = blocks.into_iter().flat_map(|b| b.2).collect();
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| (assign[i], vectors[i].0));
+    if dotted {
+        // For dot product the vectors that are the most along a centroid come first in its list:
+        // a block then holds 32 of about the same length, and a search passes over the blocks
+        // of those too short to be a result (`Span`).
+        order.sort_unstable_by(|&i, &j| assign[i].cmp(&assign[j]).then(along[j].total_cmp(&along[i])).then(vectors[i].0.cmp(&vectors[j].0)));
+    } else {
+        order.sort_by_key(|&i| (assign[i], vectors[i].0));
+    }
     let mut offsets = vec![0u32; k + 1];
     for &a in &assign {
         offsets[a as usize + 1] += 1;
@@ -1979,6 +2146,7 @@ pub fn build(vectors: &[(u32, VectorRef<'_>)], dims: usize, seed: u64, id: u64, 
     }
     let mut built = Built {
         dims,
+        padded: p,
         seed,
         metric,
         nprobe: into.map_or(1, |g| g.nprobe),
@@ -1992,10 +2160,22 @@ pub fn build(vectors: &[(u32, VectorRef<'_>)], dims: usize, seed: u64, id: u64, 
         pre: order.iter().map(|&i| pre[i]).collect(),
         along: if dotted { order.iter().map(|&i| along[i]).collect() } else { Vec::new() },
         longest,
+        list_spans: Vec::new(),
+        block_spans: Vec::new(),
+        summaries: Summaries::default(),
         centroids,
         radius,
         offsets,
     };
+    if dotted {
+        (built.list_spans, built.block_spans) = Span::all(&built.along, &built.pre, &built.offsets);
+        // Worked out again by a merge too, of the vectors it has (which it reads to write them):
+        // nothing of a list's that was is in its axes' way.
+        if k > 1 {
+            let lists = Lists { centroids: &built.centroids, padded: p, offsets: &built.offsets, along: &built.along, rest: &|j| built.pre[j].norm, rotated: &|j| rot.apply_ref(vectors[order[j]].1) };
+            built.summaries = Summaries::build(&lists, MAX_AXES);
+        }
+    }
     if into.is_none() && k > 1 {
         (built.nprobe, built.budgets) = calibrate(&built, vectors);
     }
@@ -2041,6 +2221,9 @@ const SAMPLES: usize = 256;
 /// the segment's own vectors, and queries from elsewhere find a little less than they predict
 /// (FiQA: half a point), which four lists cover for 3% of a search's time.
 const BUDGETS: [usize; 14] = [4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384];
+/// And tried after those where there are more than `ROUTED` clusters: all of them is then many
+/// times what the last of the others is.
+const MORE_BUDGETS: [usize; 8] = [512, 768, 1024, 1536, 2048, 3072, 4096, 6144];
 
 /// How many clusters this segment must probe to find the true 10 nearest neighbours of its own
 /// vectors (each left out of its own results) `TARGET_RECALL` of the time: the smallest budget
@@ -2064,10 +2247,10 @@ fn calibrate(built: &Built, vectors: &[(u32, VectorRef<'_>)]) -> (u32, Budgets) 
     for (row, (d, _)) in vectors.iter().enumerate() {
         rows[*d as usize] = row as u32;
     }
-    let words = built.codes.len() / built.pre.len().max(1);
+    let words = built.padded / 64;
     let pre = &built.pre;
     let blocked = Blocked::new(&built.codes, &built.offsets, words);
-    let rotation = Rotation::new(built.dims, built.seed);
+    let rotation = Rotation::of_width(built.dims, built.padded, built.seed);
     let view = View {
         rotation: &rotation,
         centroids: &built.centroids,
@@ -2086,7 +2269,12 @@ fn calibrate(built: &Built, vectors: &[(u32, VectorRef<'_>)]) -> (u32, Budgets) 
         metric: built.metric,
         along: &built.along,
         longest: &built.longest,
+        list_spans: &built.list_spans,
+        block_spans: &built.block_spans,
+        summaries: built.summaries.as_ref(),
     };
+    // (As searches will probe: `router`.)
+    let router = Router::new(&built.centroids, built.padded);
     // The true neighbours, by scoring every vector: ‖q − v‖² = ‖q‖² + ‖v‖² − 2⟨q, v⟩, the
     // products one matrix product per block of 4,096 vectors, gathered as they're needed: copying
     // every vector, and a distance per sample and vector at once, had been gigabytes at a million.
@@ -2167,7 +2355,7 @@ fn calibrate(built: &Built, vectors: &[(u32, VectorRef<'_>)]) -> (u32, Budgets) 
             .map(|(&s, want)| {
                 let (me, q) = (vectors[s].0, vectors[s].1.to_f32());
                 let mut top = Nearest::new(10);
-                view.search(&q, 0, &|d| d != me, &mut top, budget);
+                view.search_rotated_by(&q, &rotation.apply(&q), router.as_ref(), 0, &|d| d != me, None, &mut top, budget, 1.0, &crate::stop::Stop::NEVER, &|id| id);
                 let got: Vec<u32> = top.into_sorted().into_iter().map(|(_, id)| id as u32).collect();
                 want.iter().filter(|d| got.contains(d)).count()
             })
@@ -2181,7 +2369,8 @@ fn calibrate(built: &Built, vectors: &[(u32, VectorRef<'_>)]) -> (u32, Budgets) 
     let base = 'budget: {
         let mut plateau: Option<(usize, f64)> = None;
         let mut flat = 0;
-        for &b in BUDGETS.iter().filter(|&&b| b < clusters) {
+        let more: &[usize] = if clusters > ROUTED { &MORE_BUDGETS } else { &[] };
+        for &b in BUDGETS.iter().chain(more).filter(|&&b| b < clusters) {
             let r = recall_at(b);
             if r >= TARGET_RECALL {
                 break 'budget b as u32;
@@ -2218,17 +2407,16 @@ fn calibrate(built: &Built, vectors: &[(u32, VectorRef<'_>)]) -> (u32, Budgets) 
         for (top, &i) in deep_tops.into_iter().zip(&deep) {
             let qr = rotation.apply(&queries[i * dims..(i + 1) * dims]);
             // (In the order a search probes them: `search_lists`.)
-            let mut order: Vec<(f32, u32)> = if dotted {
-                let mut unit = qr.clone();
-                to_unit(&mut unit);
-                (0..clusters).map(|c| (promise(&unit, &built.centroids[c * p..(c + 1) * p], built.longest[c]), c as u32)).collect()
+            let mut order: Vec<(f32, usize)> = if dotted {
+                let qq = dot(&qr, &qr);
+                rank(std::iter::once(&view), &qr, qq, qq.sqrt()).order
             } else {
-                (0..clusters).map(|c| (dist2(&qr, &built.centroids[c * p..(c + 1) * p]), c as u32)).collect()
+                (0..clusters).map(|c| (dist2(&qr, &built.centroids[c * p..(c + 1) * p]), c)).collect()
             };
             order.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut place = vec![0u32; clusters];
             for (at, &(_, c)) in order.iter().enumerate() {
-                place[c as usize] = at as u32 + 1;
+                place[c] = at as u32 + 1;
             }
             let nearest = top.into_inner().unwrap().into_sorted();
             for (d, places) in places.iter_mut().enumerate().skip(1) {
@@ -2276,6 +2464,14 @@ pub struct View<'a> {
     pub metric: Metric,
     pub along: &'a [f32],
     pub longest: &'a [f32],
+    /// And what each list, and each block of 32 codes, can hold at most (`Span`; empty in a
+    /// segment from before they were kept, whose lists are bounded by `longest` and `radius`
+    /// alone and whose blocks are all scanned).
+    pub list_spans: &'a [Span],
+    pub block_spans: &'a [Span],
+    /// And the directions each list's rests lie along (empty in a segment from before those were
+    /// kept, or a list of too few vectors).
+    pub summaries: SummariesRef<'a>,
 }
 
 /// The best k by the metric's key at full precision (`Metric`: a squared distance, or a dot
@@ -2388,11 +2584,18 @@ impl View<'_> {
     /// budget (`search_lists`); an explicit `nprobe` is used as given.
     #[allow(clippy::too_many_arguments)]
     pub fn search_rotated(&self, q: &[f32], qr: &[f32], ordinal: u32, keep: &dyn Fn(u32) -> bool, among: Option<Among<'_>>, top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop) {
-        self.search_rotated_by(q, qr, ordinal, keep, among, top, nprobe, passing, stop, &|id| id)
+        self.search_rotated_by(q, qr, None, ordinal, keep, among, top, nprobe, passing, stop, &|id| id)
     }
 
+    /// `search` with the groups its centroids are in, or without (`examples/router_bench.rs`).
+    #[doc(hidden)]
+    pub fn search_routed(&self, q: &[f32], router: Option<&Router>, top: &mut Nearest, nprobe: usize) {
+        self.search_rotated_by(q, &self.rotation.apply(q), router, 0, &|_| true, None, top, nprobe, 1.0, &crate::stop::Stop::NEVER, &|id| id)
+    }
+
+    /// `router`: the groups its centroids are in, if it has so many that there are any.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn search_rotated_by(&self, q: &[f32], qr: &[f32], ordinal: u32, keep: &dyn Fn(u32) -> bool, among: Option<Among<'_>>, top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop, key: &dyn Fn(u64) -> u64) {
+    pub(crate) fn search_rotated_by(&self, q: &[f32], qr: &[f32], router: Option<&Router>, ordinal: u32, keep: &dyn Fn(u32) -> bool, among: Option<Among<'_>>, top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop, key: &dyn Fn(u64) -> u64) {
         if self.radius.len() == 1 {
             // One cluster (a segment of under 4,096 vectors): every row at full precision is both
             // exact and faster than estimating from codes first (NFCorpus: 0.05 against 0.06 ms).
@@ -2419,7 +2622,7 @@ impl View<'_> {
             }
             return;
         }
-        search_lists_by(&[Member { view: *self, ordinal, keep, among }], q, qr, top, nprobe, passing, stop, key);
+        search_lists_by(&[Member { view: *self, ordinal, keep, among }], router, q, qr, top, nprobe, passing, stop, key);
     }
 }
 
@@ -2499,24 +2702,36 @@ pub fn depth_for(k: usize, passing: f64) -> f64 {
 ///   list, and ⟨q', r⟩ is what the codes estimate, as they estimate ⟨q − c, x − c⟩ for a
 ///   distance, with the same tables, the same bound and the same scan. Neither part depends on
 ///   how long the vectors are, so it holds for lengths of any size and any spread.
-/// - **Lists are probed by what they promise** (`promise`): how near the query's direction a
-///   list is, as cosine orders them, times the length of the longest vector in it. A list is
-///   skipped when the most a product in it can be is under the k-th: its longest vector's
-///   length times the query's along the centroid, plus ‖q'‖ times the longest rest (its
-///   radius).
+/// - **Lists are probed by about what they hold** (`ROUTE`): the most λ⟨q, c⟩ in one, and a little
+///   of ‖q'‖ times the longest rest, which is what the best of its rests comes to. How near the
+///   query's direction a list is times its longest vector, as they were ordered before, says less
+///   where topics differ in length (it took a third to a half more lists), and the most a product
+///   in one can be says less still: it puts the lists first that are widest.
+/// - **A list is bounded by the one product ⟨q, c⟩ it is ordered by** (`rank`): the lesser of its
+///   longest vector's length times the query's, and the most λ⟨q, c⟩ in it plus ‖q'‖ times the
+///   longest rest (`Span`). Under the k-th it is skipped without its centroid being read again, and
+///   the search is done when no list that is left is over it, whatever is left of the budget.
+/// - **Then by the directions its rests lie along** (`mips_bounds::Summaries`), where they lie along
+///   few: those of a list of several topics do.
+/// - **Within a list, the vectors that hold the most of the centroid come first**, so each block
+///   of 32 codes is of vectors about as long, and one that can't hold a result is passed over by
+///   its own span: a list by direction holds vectors of every length, and a search is mostly
+///   after the longest. What it costs is a filter whose documents have neighbouring numbers: in
+///   documents' order they would share blocks, and are now spread over a list's as any others
+///   are, for up to half as much time again (`benchmarks/mips_ablation`).
 /// - A rerank computes the product itself.
 #[allow(clippy::too_many_arguments)]
 pub fn search_lists(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop) {
-    search_lists_by(members, q, qr, top, nprobe, passing, stop, &|id| id)
+    search_lists_by(members, None, q, qr, top, nprobe, passing, stop, &|id| id)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn search_lists_by(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop, key: &dyn Fn(u64) -> u64) {
+pub(crate) fn search_lists_by(members: &[Member<'_>], router: Option<&Router>, q: &[f32], qr: &[f32], top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop, key: &dyn Fn(u64) -> u64) {
     // Compiled twice, so that the search by distance is the code it was before there was
     // another, with nothing in its loops to ask which one it is.
     match members.first().map(|m| m.view.metric) {
-        Some(Metric::Dot) => lists::<true>(members, q, qr, top, nprobe, passing, stop, key),
-        Some(Metric::Cosine | Metric::Euclidean) => lists::<false>(members, q, qr, top, nprobe, passing, stop, key),
+        Some(Metric::Dot) => lists::<true>(members, router, q, qr, top, nprobe, passing, stop, key),
+        Some(Metric::Cosine | Metric::Euclidean) => lists::<false>(members, router, q, qr, top, nprobe, passing, stop, key),
         None => {}
     }
 }
@@ -2529,21 +2744,84 @@ fn to_unit(v: &mut [f32]) {
     }
 }
 
-/// For dot product: what a list is probed in the order of, least first. `unit` is the query
-/// at length 1, `centroid` the list's (the mean of its vectors' directions) and `longest` the
-/// length of the longest vector in it. 1 − ‖unit − centroid‖² / 2 is how near the
-/// query's direction the list is: the cosine to its centroid, more for a list whose
-/// directions are wide apart (a short centroid), which is the order cosine probes in. Times
-/// the longest, that is about the product its best vector could have; negated, so the most
-/// promising is the least.
+/// What a distance-based search probes centroids in the order of: squared distance from `from`.
+struct DistanceProbes<'a> {
+    centroids: &'a [f32],
+    padded: usize,
+    from: &'a [f32],
+}
+
+impl Keys for DistanceProbes<'_> {
+    #[inline]
+    fn key(&self, c: usize) -> f32 {
+        dist2(self.from, &self.centroids[c * self.padded..(c + 1) * self.padded])
+    }
+
+    #[inline]
+    fn at_distance(&self, _c: usize, d2: f32) -> f32 {
+        d2
+    }
+}
+
+/// The order a search by dot product probes lists in, and what its budgets are measured in
+/// (`benchmarks/mips_ablation` compares them). Where a segment keeps no `Summaries`, its budget was
+/// measured in the order there was before, `Route::Promise`, and it is searched in that.
+pub const ROUTE: Route = Route::Optimistic(4.0);
+
+/// For dot product: every list against a query, from one product a list.
+struct Ranked {
+    approaches: Vec<Approach>,
+    /// The most a product in each can be, in any member, with what rounding can take off it
+    /// (−∞: an empty list; ∞: more than f32 can say).
+    uppers: Vec<f32>,
+    /// What lists are probed in the order of (`Route`), least first, and their numbers: not sorted.
+    order: Vec<(f32, usize)>,
+}
+
+/// `views`: of one generation. `qq` and `length`: the query's squared length and its length.
+fn rank<'v>(views: impl Iterator<Item = &'v View<'v>> + Clone, qr: &[f32], qq: f32, length: f32) -> Ranked {
+    let p = qr.len();
+    let centroids = views.clone().next().map_or(&[][..], |v| v.centroids);
+    // (Of one generation they all have the same; the first may be from before they were kept.)
+    let squares = views.clone().map(|v| v.summaries.centroid_sq).find(|s| !s.is_empty()).unwrap_or_default();
+    let route = if views.clone().all(|v| !v.summaries.centroid_sq.is_empty()) { ROUTE } else { Route::Promise };
+    let lists = centroids.len() / p;
+    let mut ranked = Ranked { approaches: Vec::with_capacity(lists), uppers: Vec::with_capacity(lists), order: Vec::with_capacity(lists) };
+    for (c, centroid) in centroids.chunks_exact(p).enumerate() {
+        let a = Approach::new(dot(qr, centroid), squares.get(c).copied().unwrap_or_else(|| dot(centroid, centroid)), qq);
+        let (mut upper, mut longest, mut span) = (f32::NEG_INFINITY, 0f32, None);
+        for v in views.clone().filter(|v| v.offsets[c] < v.offsets[c + 1]) {
+            // (From before spans: the longest vector's length along the centroid, either way.)
+            let own = v.list_spans.get(c).copied().unwrap_or_else(|| {
+                let along = if a.centroid_sq > 0.0 { v.longest[c] / a.centroid_sq.sqrt() } else { 0.0 };
+                Span { min_along: -along, max_along: along, radius: v.radius[c] }
+            });
+            let lengths = v.longest[c] * length;
+            let most = (lengths.min(own.most(a.product, a.across)) + ROUNDING * lengths).next_up();
+            upper = if most.is_nan() { f32::INFINITY } else { upper.max(most) };
+            span = Some(span.map_or(own, |s: Span| s.union(own)));
+            longest = longest.max(v.longest[c]);
+        }
+        ranked.order.push((route.key(&a, span.unwrap_or_default(), longest, upper, length, p), c));
+        ranked.approaches.push(a);
+        ranked.uppers.push(upper);
+    }
+    ranked
+}
+
+/// Whether vectors whose products are `most` at most can hold a result: the top k isn't full, or
+/// its last is no better. `lengths`: the query's length times the longest vector's, which is what
+/// rounding is measured against. (A bound that isn't a number, from lengths whose product f32 can't
+/// hold, rules nothing out.)
 #[inline]
-fn promise(unit: &[f32], centroid: &[f32], longest: f32) -> f32 {
-    -longest * (1.0 - dist2(unit, centroid) / 2.0)
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+fn reaches(top: &Nearest, most: f32, lengths: f32) -> bool {
+    !(-(most + ROUNDING * lengths) > top.threshold())
 }
 
 /// `search_lists`, by distance (`DOT` false: cosine and Euclidean) or by dot product.
 #[allow(clippy::too_many_arguments)]
-fn lists<const DOT: bool>(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop, key: &dyn Fn(u64) -> u64) {
+fn lists<const DOT: bool>(members: &[Member<'_>], router: Option<&Router>, q: &[f32], qr: &[f32], top: &mut Nearest, nprobe: usize, passing: f64, stop: &crate::stop::Stop, key: &dyn Fn(u64) -> u64) {
     let Some(first) = members.first().map(|m| &m.view) else { return };
     let fixed = nprobe != 0;
     let k = top.k;
@@ -2567,48 +2845,52 @@ fn lists<const DOT: bool>(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &m
     // filter's bits, which are made now if they weren't.
     let mut loose = false;
     let (p, dims) = (first.rotation.padded, first.rotation.dims);
-    // By dot product: the query's squared length, the query at length 1 (what lists are
-    // ordered against), and against the list being scanned: its centroid's product with the
-    // query, the multiple of the centroid that the query's part across it is taken from, and
-    // the lengths of the query's two parts, along the centroid and across it.
+    // By dot product: the query's squared length and its length; and against the list being
+    // scanned, its product with the centroid, its part along it (the one the codes' tables leave
+    // out), and the length of its part across it.
     let qq = if DOT { dot(qr, qr) } else { 0.0 };
-    let unit: Vec<f32> = if DOT {
-        let mut unit = qr.to_vec();
-        to_unit(&mut unit);
-        unit
-    } else {
-        Vec::new()
-    };
+    let length = qq.sqrt();
     let mut part: Vec<f32> = if DOT { vec![0.0; p] } else { Vec::new() };
-    let (mut product, mut reach, mut across) = (0f32, 0f32, 0f32);
-    // What centroids are probed in the order of: their distance, or what their lists promise
-    // (the longest vector in a list being the longest in any member's).
-    let mut order: Vec<(f32, usize)> = if DOT {
-        (0..first.radius.len()).map(|c| (promise(&unit, &first.centroids[c * p..(c + 1) * p], members.iter().fold(0f32, |longest, m| longest.max(m.view.longest[c]))), c)).collect()
+    // (Made when a list's axes are first asked: in many searches none are.)
+    let mut beside: Option<Across> = None;
+    let (mut product, mut across) = (0f32, 0f32);
+    // What centroids are probed in the order of: for distance, routed through `Order` when
+    // `clusters > ROUTED`; for dot product, ranked by `Route` with per-list upper bounds for
+    // sound early termination.
+    let mut dist_order = (!DOT).then(|| Order::new(clusters, router, budget, qr, DistanceProbes { centroids: first.centroids, padded: p, from: qr }));
+    let Ranked { approaches, uppers, mut order } = if DOT {
+        rank(members.iter().map(|m| &m.view), qr, qq, length)
     } else {
-        (0..first.radius.len()).map(|c| (dist2(qr, &first.centroids[c * p..(c + 1) * p]), c)).collect()
+        Ranked { approaches: Vec::new(), uppers: Vec::new(), order: Vec::new() }
     };
-    // The centroids nearest first, as far as the search goes: a search probes a few of
-    // thousands, and putting all of them in order was a third of its time (a million vectors,
-    // 1,400 centroids: 0.134 → 0.095 ms). So the nearest stretch is picked out and sorted, and
-    // the next only if the search gets there. (By distance, then by number: one order, however
-    // it is arrived at.)
+    // By dot product: the most any list can hold, from each place sorted so far on.
+    let mut onwards: Vec<f32> = Vec::new();
     let nearer = |a: &(f32, usize), b: &(f32, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
     let mut sorted = 0;
     // (estimate, lower bound, member, place in its codes).
     let mut candidates: Vec<(f32, f32, u32, u32)> = Vec::new();
     let mut qc: Option<QueryCode> = None;
     let mut weighted = [0u32; 32];
-    for probed in 0..order.len() {
-        if probed == sorted {
-            let stretch = (2 * budget.min(order.len())).max(32).max(sorted).min(order.len() - sorted);
-            if stretch < order.len() - sorted {
-                order[sorted..].select_nth_unstable_by(stretch - 1, nearer);
+    for probed in 0..clusters {
+        let (cd2, c) = if DOT {
+            if probed == sorted {
+                let stretch = (2 * budget.min(order.len())).max(32).max(sorted).min(order.len() - sorted);
+                if stretch < order.len() - sorted {
+                    order[sorted..].select_nth_unstable_by(stretch - 1, nearer);
+                }
+                order[sorted..sorted + stretch].sort_unstable_by(nearer);
+                let mut most = order[sorted + stretch..].iter().fold(f32::NEG_INFINITY, |most, o| most.max(uppers[o.1]));
+                onwards.resize(sorted + stretch, most);
+                for at in (sorted..sorted + stretch).rev() {
+                    most = most.max(uppers[order[at].1]);
+                    onwards[at] = most;
+                }
+                sorted += stretch;
             }
-            order[sorted..sorted + stretch].sort_unstable_by(nearer);
-            sorted += stretch;
-        }
-        let (cd2, c) = order[probed];
+            order[probed]
+        } else {
+            dist_order.as_mut().unwrap().at(probed, budget)
+        };
         // Fewer passed than chance explains (two standard deviations under what the overall
         // share would have): the budget for the share that passes here. Counted as if 4 more
         // had passed among as many as that takes overall, so a few documents don't decide; and
@@ -2621,30 +2903,63 @@ fn lists<const DOT: bool>(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &m
         if probed >= budget && top.len() >= top.k || stop.stopped() {
             break;
         }
+        if DOT {
+            // Neither this list nor any after it can hold a result: the search is done, whatever is
+            // left of its budget.
+            if -onwards[probed] > top.threshold() {
+                break;
+            }
+            // Or this one can't. (A list no code is scored of isn't a round with a loose threshold.)
+            if -uppers[c] > top.threshold() {
+                loose = false;
+                continue;
+            }
+        }
         candidates.clear();
         let considered = top.estimated;
         let mut asked = 0usize;
         if DOT {
             // The query is so many times this centroid, and a part across it.
             let centroid = &first.centroids[c * p..(c + 1) * p];
-            let cc = dot(centroid, centroid);
-            product = dot(qr, centroid);
-            let times = if cc > 0.0 { product / cc } else { 0.0 };
+            product = approaches[c].product;
+            let times = approaches[c].times();
             part.iter_mut().zip(centroid).for_each(|(x, &c)| *x = times * c);
-            reach = if cc > 0.0 { product.abs() / cc.sqrt() } else { 0.0 };
-            across = (qq - times * product).max(0.0).sqrt();
+            // (Of the part itself: ‖q‖² less the square of the other part is off by up to
+            // 2.4e-4 ‖q‖, as measured, for a query nearly along the centroid, where the two cancel.)
+            across = dist2(qr, &part).sqrt();
         }
 
-        let mut tables = false;
+        let (mut tables, mut split) = (false, false);
         for (at, m) in members.iter().enumerate() {
             let v = &m.view;
             let (start, n) = (v.offsets[c] as usize, (v.offsets[c + 1] - v.offsets[c]) as usize);
+            // By dot product: what the list's rests are at most along its axes, and what those leave.
+            let mut most = None;
             if DOT {
-                // No product in a list is over its longest vector's length times the length
-                // of the query's part along the centroid, plus the length of the query's part
-                // across it times the longest rest (the list's radius).
-                if n == 0 || top.len() >= top.k && -(v.longest[c] * reach + across * v.radius[c]) > top.threshold() {
+                // No product in a list is over its longest vector's length times the query's, nor
+                // over what its vectors' two parts allow (`Span`; from before those were kept,
+                // the longest vector's length along the centroid instead of the most along it).
+                if n == 0 {
                     continue;
+                }
+                let lengths = v.longest[c] * length;
+                let parts = v.list_spans.get(c).map_or_else(|| v.longest[c] * approaches[c].reach() + across * v.radius[c], |s| s.most(product, across));
+                if !reaches(top, lengths.min(parts), lengths) {
+                    continue;
+                }
+                // (Asking a list's axes costs a few passes over them: only where it may pay.)
+                let hopeful = v.summaries.at_best(c, across).zip(v.list_spans.get(c)).filter(|(rest, span)| !reaches(top, span.along(product) + rest, lengths));
+                let left = || v.block_spans.get(v.starts[c] as usize..v.starts[c + 1] as usize).map_or(usize::MAX, |blocks| blocks.iter().filter(|s| reaches(top, s.most(product, across), lengths)).take(WORTH_ASKING).count());
+                if let Some((_, span)) = hopeful.filter(|_| left() >= WORTH_ASKING) {
+                    let beside = beside.get_or_insert_with(|| Across::new(p));
+                    if !split {
+                        beside.set(qr, &part);
+                        split = true;
+                    }
+                    most = beside.most(&v.summaries, c, |rest| !reaches(top, span.along(product) + rest, lengths));
+                    if most.is_some_and(|m| !reaches(top, span.along(product) + m.of(span.radius), lengths)) {
+                        continue;
+                    }
                 }
             } else {
                 // A list can't hold anything closer than its centroid's distance minus its radius.
@@ -2656,21 +2971,17 @@ fn lists<const DOT: bool>(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &m
             if let Some(p) = &mut top.probed {
                 p.push((m.ordinal, c as u32));
             }
-            if !tables {
-                // The query's residual from the centroid; by dot product, from its own multiple
-                // of the centroid, which leaves its part across it.
-                let centroid = if DOT { &part[..] } else { &first.centroids[c * p..(c + 1) * p] };
-                match &mut qc {
-                    Some(qc) => qc.set(qr, centroid),
-                    None => qc = Some(QueryCode::new(qr, centroid)),
-                }
-                tables = true;
-            }
-            let qc = qc.as_ref().unwrap();
             let mask = masked(m.among, loose);
             for (b, block) in (v.starts[c] as usize..v.starts[c + 1] as usize).enumerate() {
                 let j = start + b * 32;
                 let end = (j + 32).min(start + n);
+                // Nor is a block scanned that can't hold a result. (Within a list the order blocks
+                // are met in doesn't matter: the threshold moves when its candidates are read,
+                // after all of them. So a query against the centroid, which wants the last blocks,
+                // needs no other order.)
+                if DOT && v.block_spans.get(block).is_some_and(|s| !reaches(top, s.along(product) + most.map_or(f32::INFINITY, |m| m.of(s.radius)).min(across * s.radius), v.longest[c] * length)) {
+                    continue;
+                }
                 // With a filter few pass, most blocks hold no document that does (at 1%, 72% of
                 // them): looking up 32 bits costs about what scoring the block does, and saves
                 // estimating, sorting and asking about 32 candidates no threshold rules out yet.
@@ -2686,19 +2997,27 @@ fn lists<const DOT: bool>(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &m
                 if among == 0 {
                     continue;
                 }
+                // (Not before there is a block to score: they cost about what eight do, 240 ns against
+                // 30 at 256 dimensions on an M5 Pro, and many a list of dot product's has none left.)
+                if !tables {
+                    // The query's residual from the centroid; by dot product, from its own multiple
+                    // of the centroid, which leaves its part across it.
+                    let centroid = if DOT { &part[..] } else { &first.centroids[c * p..(c + 1) * p] };
+                    match &mut qc {
+                        Some(qc) => qc.set(qr, centroid),
+                        None => qc = Some(QueryCode::new(qr, centroid)),
+                    }
+                    tables = true;
+                }
+                let Some(qc) = &qc else { break };
                 qc.weighted_block(&v.blocks[block * v.block..(block + 1) * v.block], &mut weighted);
                 top.estimated += among.count_ones().min((end - j) as u32) as usize;
                 if DOT {
-                    // The codes estimate ‖q' − r‖² = ‖q'‖² + ‖r‖² − 2⟨q', r⟩, and ⟨q, x⟩ =
-                    // λ⟨q, c⟩ + ⟨q', r⟩: a product, negated, is half that distance less ‖r‖²,
-                    // 2⟨q, c⟩λ and ‖q'‖². The threshold in those terms for the scan, and what
-                    // passes back in its own.
-                    let (times, own) = (2.0 * product, qc.norm * qc.norm);
-                    qc.below_along(&weighted, &v.pre[j..end], &v.along[j..end], times, (2.0 * top.threshold() + own).next_up(), among, |i, est, low| {
-                        let rest = v.pre[j + i].norm;
-                        let off = rest * rest + v.along[j + i] * times + own;
-                        candidates.push(((est - off) / 2.0, (low - off) / 2.0, at as u32, (j + i) as u32))
-                    });
+                    // ⟨q, x⟩ = λ⟨q, c⟩ + ⟨q', r⟩, bounded as the product it is and kept as a key,
+                    // negated.
+                    let rounding = ROUNDING * v.longest[c] * length;
+                    let least = (-top.threshold() - rounding).next_down();
+                    qc.below_along(&weighted, &v.pre[j..end], &v.along[j..end], product, least, among, |i, est, most| candidates.push((-est, -(most + rounding), at as u32, (j + i) as u32)));
                 } else {
                     qc.below(&weighted, &v.pre[j..end], top.threshold().next_up(), among, |i, est, low| candidates.push((est, low, at as u32, (j + i) as u32)));
                 }
@@ -2746,6 +3065,7 @@ fn lists<const DOT: bool>(members: &[Member<'_>], q: &[f32], qr: &[f32], top: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mips_bounds::Weighting;
 
     #[test]
     fn rotation_preserves_lengths() {
@@ -2896,7 +3216,7 @@ mod tests {
         for dims in [8, 100, 256, 768] {
             let seed = 0x5EED_F0F0 ^ dims as u64;
             let v: Vec<f32> = (0..dims).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
-            let (a, b) = (Rotation::new(dims, seed).apply(&v), old(dims, seed, &v));
+            let (a, b) = (Rotation::of_width(dims, crate::rotation::power_width(dims), seed).apply(&v), old(dims, seed, &v));
             assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5), "{dims}");
         }
     }
@@ -3031,8 +3351,8 @@ mod tests {
         }
     }
 
-    /// `below_along` picks exactly the codes its condition picks one at a time, with their
-    /// numbers: four at a time and in the tail, among all codes and among some.
+    /// `below_along_by_distance` picks exactly the codes its condition picks one at a time, with
+    /// their numbers: four at a time and in the tail, among all codes and among some.
     #[test]
     fn bounds_less_a_vectors_own_terms_four_at_a_time_are_those_one_at_a_time() {
         let mut s = 77u64;
@@ -3073,11 +3393,428 @@ mod tests {
                 for among in [u32::MAX, next() as u32 & next() as u32 & next() as u32, next() as u32, 0] {
                     let want: Vec<(usize, f32, f32)> = one_by_one.iter().enumerate().filter(|(i, b)| b.2 < t && among >> i & 1 == 1).map(|(i, b)| (i, b.0, b.1)).collect();
                     let mut got = Vec::new();
-                    qc.below_along(&weighted, &pre, &along, times, t, among, |i, est, low| got.push((i, est, low)));
+                    qc.below_along_by_distance(&weighted, &pre, &along, times, t, among, |i, est, low| got.push((i, est, low)));
                     assert_eq!(got, want, "round {round}, {n} codes, threshold {t}, among {among:032b}");
                 }
             }
         }
+    }
+
+    /// `below_along` picks exactly the codes whose bound (`product_weighted`, plain arithmetic) is
+    /// over what it must be, with their numbers: four at a time (NEON, or SSE2) and in the tail,
+    /// among all codes and among some, whatever the signs, and where the cosine's bound is over 1.
+    #[test]
+    fn products_bounded_four_at_a_time_are_those_one_at_a_time() {
+        let mut s = 177u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let p = 256;
+        let unit = |x: u64| (x % 20_001) as f32 / 10_000.0 - 1.0;
+        let q: Vec<f32> = (0..p).map(|_| unit(next())).collect();
+        let c: Vec<f32> = (0..p).map(|_| 0.3 * unit(next())).collect();
+        let qc = QueryCode::new(&q, &c);
+        let (mut capped, mut uncapped) = (0, 0);
+        for round in 0..2000 {
+            let n = (next() % 33) as usize;
+            // Sums as codes have them (about half of the query's values, all of which add up to
+            // 15 a dimension at most), and any at all.
+            let weighted: [u32; 32] = std::array::from_fn(|_| if round % 2 == 0 { 600 + (next() % 1600) as u32 } else { (next() % (15 * p as u64)) as u32 });
+            let pre: Vec<Pre> = (0..n)
+                .map(|_| {
+                    let ip = 0.5 + (next() % 500) as f32 / 1000.0;
+                    Pre { inv_ip: 1.0 / ip, err: (1.0 - ip * ip).sqrt() / ip, norm: (next() % 2000) as f32 / 1000.0, ones: (next() % p as u64) as f32 }
+                })
+                .collect();
+            let along: Vec<f32> = (0..n).map(|_| 3.0 * unit(next())).collect();
+            let product = if round % 50 == 0 { 0.0 } else { 5.0 * unit(next()) };
+            let one_by_one: Vec<(f32, f32)> = (0..n).map(|i| qc.product_weighted(weighted[i], &pre[i], along[i], product)).collect();
+            for (i, &(est, most)) in one_by_one.iter().enumerate() {
+                let cauchy = along[i] * product + pre[i].norm * qc.norm;
+                assert!(est <= most && most <= cauchy, "{est} {most} {cauchy}");
+                if most == cauchy { capped += 1 } else { uncapped += 1 }
+            }
+            // Least: none pass, all pass, some, and the bounds themselves (the comparison is strict).
+            let mut leasts = vec![f32::NEG_INFINITY, f32::INFINITY, 0.0, -2.5, 4.0];
+            leasts.extend(one_by_one.iter().map(|b| b.1));
+            for least in leasts {
+                for among in [u32::MAX, next() as u32 & next() as u32 & next() as u32, next() as u32, 0] {
+                    let want: Vec<(usize, f32, f32)> = one_by_one.iter().enumerate().filter(|(i, b)| b.1 > least && among >> i & 1 == 1).map(|(i, b)| (i, b.0, b.1)).collect();
+                    let mut got = Vec::new();
+                    qc.below_along(&weighted, &pre, &along, product, least, among, |i, est, most| got.push((i, est, most)));
+                    assert_eq!(got, want, "round {round}, {n} codes, least {least}, among {among:032b}");
+                }
+            }
+        }
+        assert!(capped > 1000 && uncapped > 1000, "{capped} bounds at the lengths, {uncapped} under them");
+    }
+
+    /// The product's own bound against the one on distances that it took the place of: tighter by
+    /// min(AB(u − 1), (A − B)² / 2) where the cosine's bound u is over 1, and the same otherwise.
+    #[test]
+    fn a_products_own_bound_is_tighter_where_the_codes_say_more_than_the_lengths() {
+        let mut s = 277u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let p = 256;
+        let unit = |x: u64| (x % 20_001) as f32 / 10_000.0 - 1.0;
+        let q: Vec<f32> = (0..p).map(|_| unit(next()) / 8.0).collect();
+        let qc = QueryCode::new(&q, &vec![0.0; p]);
+        let (mut tighter, mut same) = (0, 0);
+        for _ in 0..20_000 {
+            let ip = 0.7 + (next() % 200) as f32 / 1000.0;
+            let pre = Pre { inv_ip: 1.0 / ip, err: (1.0 - ip * ip).sqrt() / ip, norm: (next() % 3000) as f32 / 1000.0, ones: 100.0 + (next() % 56) as f32 };
+            let weighted = 600 + (next() % 1200) as u32;
+            let (along, product) = (unit(next()), 2.0 * unit(next()));
+            let most = qc.product_weighted(weighted, &pre, along, product).1 as f64;
+            let low = qc.estimate_weighted(weighted, &pre).1;
+            let (a, b) = (qc.norm as f64, pre.norm as f64);
+            let by_distance = along as f64 * product as f64 + (a * a + b * b - low as f64) / 2.0;
+            let u = ((2.0 * (qc.delta * weighted as f32 + qc.low * pre.ones) - qc.sum) / qc.sqrt_p * pre.inv_ip + qc.bound_scale * pre.err) as f64;
+            let slack = (a * b * (u - 1.0).max(0.0)).min((a - b).powi(2) / 2.0);
+            assert!((by_distance - most - slack).abs() < 1e-4, "{by_distance} − {most} is {slack}, at {u}");
+            if slack > 1e-3 { tighter += 1 } else { same += 1 }
+        }
+        assert!(tighter > 1000 && same > 1000, "{tighter} {same}");
+    }
+
+    /// What a list's and a block's span say is at most: over every product in it, for queries and
+    /// vectors of every length, along the centroid, against it, across it, and for a centroid of
+    /// no length; with no more rounding than `ROUNDING` allows, with room to spare.
+    #[test]
+    fn spans_bound_every_product() {
+        let dims = 256;
+        let rot = Rotation::new(dims, 3);
+        let mut s = 131u64;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % 2000) as f32 / 1000.0 - 1.0
+        };
+        let (mut worst, mut lost, mut against, mut nearly) = (0f32, 0f32, 0, 0);
+        for round in 0..400 {
+            let mut centre: Vec<f32> = (0..dims).map(|_| rnd()).collect();
+            normalize(&mut centre);
+            let size = if round % 10 == 0 { 0.0 } else { 0.7 };
+            let c: Vec<f32> = centre.iter().map(|x| size * x).collect();
+            let rc = rot.apply(&c);
+            let cc = dot(&rc, &rc);
+            // Vectors on both sides of the centroid, some nearly along it, one of no length.
+            let vectors: Vec<Vec<f32>> = (0..40)
+                .map(|i| {
+                    let (length, noise) = (10f32.powi(i % 5 - 2) * if i % 7 == 3 { -1.0 } else { 1.0 }, [0.1, 1e-3, 0.0][i as usize % 3]);
+                    if i == 11 { vec![0.0; dims] } else { to_f16(&centre.iter().map(|t| length * (t + noise * rnd())).collect::<Vec<_>>()).into_iter().map(f16_to_f32).collect() }
+                })
+                .collect();
+            let (mut along, mut pre, mut longest) = (Vec::new(), Vec::new(), 0f32);
+            for x in &vectors {
+                let rx = rot.apply(x);
+                let times = if cc > 0.0 { dot(&rx, &rc) / cc } else { 0.0 };
+                let mut code = vec![0u64; dims / 64];
+                let f = encode(&rx, &rc.iter().map(|v| times * v).collect::<Vec<_>>(), &mut code);
+                along.push(times);
+                pre.push(Pre::of(f, &code));
+                longest = longest.max(dot(&rx, &rx).sqrt());
+            }
+            let (lists, blocks) = Span::all(&along, &pre, &[0, 0, 40, 40]);
+            assert_eq!((lists.len(), blocks.len(), lists[0], lists[2]), (3, 2, Span::default(), Span::default()), "empty lists have no blocks");
+            assert_eq!(blocks, [Span::of(&along[..32], &pre[..32]), Span::of(&along[32..], &pre[32..])]);
+            assert_eq!(lists[1], Span::of(&along, &pre));
+            for turn in 0..6 {
+                // Along the centroid and against it, exactly and nearly; across; a vector itself.
+                let sign = if turn % 2 == 0 { 1.0 } else { -1.0 };
+                let q: Vec<f32> = match turn {
+                    0 | 1 => centre.iter().map(|t| 3.0 * sign * t).collect(),
+                    2 | 3 => centre.iter().map(|t| sign * (t + 1e-3 * rnd())).collect(),
+                    4 => (0..dims).map(|_| rnd()).collect(),
+                    _ => vectors[round % 40].clone(),
+                };
+                let rq = rot.apply(&q);
+                let (product, length) = (dot(&rq, &rc), dot(&rq, &rq).sqrt());
+                let times = if cc > 0.0 { product / cc } else { 0.0 };
+                let across = dist2(&rq, &rc.iter().map(|v| times * v).collect::<Vec<_>>()).sqrt();
+                // (What is left across, from the lengths of the query and its part along: the two
+                // cancel, which is why a search measures the part itself.)
+                lost = lost.max((across - (dot(&rq, &rq) - times * product).max(0.0).sqrt()) / length);
+                against += (product < 0.0) as usize;
+                nearly += (across < 1e-2 * length) as usize;
+                for (i, x) in vectors.iter().enumerate() {
+                    let truth = dot(&q, x);
+                    for span in [lists[1], blocks[i / 32]] {
+                        let most = (longest * length).min(span.most(product, across));
+                        worst = worst.max((truth - most) / (longest * length).max(1e-30));
+                    }
+                }
+            }
+        }
+        assert!(lost > 10.0 * ROUNDING, "{lost:e} of the query's length lost by subtracting");
+        assert!(against > 300 && nearly > 300, "{against} {nearly}");
+        assert!(worst < ROUNDING / 4.0, "a product over its bound by {worst:e} of the lengths");
+        // The greatest λ for a query along the centroid, the least for one against it.
+        let span = Span { min_along: -2.0, max_along: 0.5, radius: 3.0 };
+        assert_eq!([span.most(2.0, 1.0), span.most(-2.0, 1.0), span.most(0.0, 1.0)], [4.0, 7.0, 3.0]);
+        assert_eq!(Span::of(&[], &[]), Span::default());
+    }
+
+    /// Lists of dot product's, for searching: 6,000 vectors in lists, of lengths over two orders
+    /// of magnitude, some of no length.
+    fn dot_vectors() -> Vec<Vec<f32>> {
+        let mut s = 47u64;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % 2000) as f32 / 1000.0 - 1.0
+        };
+        // (Half of them in topics, half anywhere: those hold less of their centroid, or none.)
+        let topics: Vec<Vec<f32>> = (0..40).map(|_| (0..64).map(|_| rnd()).collect()).collect();
+        (0..6000)
+            .map(|i| {
+                let by = if i % 1000 == 7 { 0.0 } else { 10f32.powf(rnd()) };
+                topics[i % 40].iter().map(|t| by * (if i % 2 == 0 { *t } else { 0.0 } + 0.6 * rnd())).collect()
+            })
+            .collect()
+    }
+
+    fn view<'a>(built: &'a Built, rotation: &'a Rotation, blocked: &'a Blocked, rows: &'a [u32], vectors: &'a [(u32, VectorRef<'a>)]) -> View<'a> {
+        View {
+            rotation,
+            centroids: &built.centroids,
+            radius: &built.radius,
+            offsets: &built.offsets,
+            docs: &built.docs,
+            pre: &built.pre,
+            blocks: &blocked.bytes,
+            starts: &blocked.starts,
+            block: blocked.block,
+            rows,
+            by_code: false,
+            full: Rows::Refs(vectors),
+            nprobe: built.nprobe as usize,
+            budgets: built.budgets,
+            metric: built.metric,
+            along: &built.along,
+            longest: &built.longest,
+            list_spans: &built.list_spans,
+            block_spans: &built.block_spans,
+            summaries: built.summaries.as_ref(),
+        }
+    }
+
+    /// Spans and axes only save work: with them a search finds what it finds without (a segment from
+    /// before they were kept, or with lists of no axes), in the order either is searched in, filtered or
+    /// not, for queries in every direction and of any length, and scans less.
+    #[test]
+    fn spans_change_what_is_scanned_and_not_what_is_found() {
+        // Lists trained on vectors that all point one way, which then hold others that don't (what
+        // a namespace was when its centroids were trained isn't what it is later): those are
+        // against every centroid. Or, where some of the first had no length, all in the list of
+        // the centroid those have, which has none either: none of a vector is along it.
+        for none_centroid in [false, true] {
+            let mut vectors = dot_vectors();
+            let first: Vec<Vec<f32>> = vectors.iter().map(|v| v.iter().map(|x| x.abs() + 0.2 * x + if none_centroid { 0.0 } else { 1e-3 }).collect()).collect();
+            let first_refs: Vec<(u32, VectorRef<'_>)> = first.iter().enumerate().map(|(i, v)| (i as u32, VectorRef::F32(v))).collect();
+            let trained = build(&first_refs, 64, 5, 1, None, None, first.len(), Metric::Dot);
+            for (i, (v, f)) in vectors.iter_mut().zip(&first).enumerate() {
+                match i % 4 {
+                    0 => v.clone_from(f),
+                    1 => *v = f.iter().map(|x| -x).collect(),
+                    _ => {}
+                }
+            }
+            let refs: Vec<(u32, VectorRef<'_>)> = vectors.iter().enumerate().map(|(i, v)| (i as u32, VectorRef::F32(v))).collect();
+            let generation = Generation { id: 1, trained_on: trained.trained_on, nprobe: trained.nprobe, budgets: trained.budgets, padded: trained.padded, centroids: &trained.centroids };
+            let built = build(&refs, 64, 5, 2, Some(generation), None, refs.len(), Metric::Dot);
+            assert!(built.radius.len() > 16 && built.list_spans.len() == built.radius.len());
+            if none_centroid {
+                assert!(built.list_spans.iter().any(|s| s.min_along == 0.0 && s.max_along == 0.0 && s.radius > 1.0), "a list of a centroid of no length");
+            } else {
+                assert!(built.along.iter().filter(|&&a| a < 0.0).count() > 1000, "some vectors are against their centroid");
+                assert!(built.list_spans.iter().any(|s| s.min_along < 0.0 && s.max_along > 0.0), "and some lists hold both");
+            }
+            let (rotation, blocked) = (Rotation::new(64, 5), Blocked::new(&built.codes, &built.offsets, 1));
+            assert_eq!(built.block_spans.len() * blocked.block, blocked.bytes.len(), "a span a block");
+            let rows: Vec<u32> = (0..6000).collect();
+            let with = view(&built, &rotation, &blocked, &rows, &refs);
+            assert!(!built.summaries.axes.is_empty(), "some lists have axes");
+            let without = View { block_spans: &[], summaries: SummariesRef { starts: &[], ..with.summaries }, ..with };
+            let before = View { summaries: SummariesRef::default(), ..with };
+            let long_before = View { list_spans: &[], block_spans: &[], ..before };
+            let (mut scanned, mut scanned_without) = (0, 0);
+            for i in 0..200 {
+                let sign = if i % 3 == 2 { -1.0 } else { 1.0 };
+                let q: Vec<f32> = if i == 50 { vec![0.0; 64] } else { vectors[i * 29].iter().map(|x| sign * x).collect() };
+                for nprobe in [0, 4, usize::MAX] {
+                    for keep in [&(|_| true) as &dyn Fn(u32) -> bool, &|d| d % 3 == 0, &|d| d < 100] {
+                        for (with, without) in [(with, without), (before, long_before)] {
+                            let (mut a, mut b) = (Nearest::new(10), Nearest::new(10));
+                            with.search(&q, 0, keep, &mut a, nprobe);
+                            without.search(&q, 0, keep, &mut b, nprobe);
+                            (scanned, scanned_without) = (scanned + a.estimated, scanned_without + b.estimated);
+                            assert_eq!(a.into_sorted(), b.into_sorted(), "query {i}, {nprobe} probes");
+                        }
+                    }
+                }
+            }
+            assert!(scanned * 10 < scanned_without * 9, "{scanned} codes scanned of {scanned_without}");
+        }
+    }
+
+    /// Within a list, vectors go by how much of the centroid they hold, the most first; every
+    /// array is in that order; and a build that copies what another holds (a merge) is the same to
+    /// the byte as one that works it out.
+    #[test]
+    fn lists_by_dot_product_go_by_length_along_the_centroid() {
+        let vectors = dot_vectors();
+        let refs: Vec<(u32, VectorRef<'_>)> = vectors.iter().enumerate().map(|(i, v)| (i as u32, VectorRef::F32(v))).collect();
+        let built = build(&refs, 64, 5, 1, None, None, refs.len(), Metric::Dot);
+        let mut docs = built.docs.clone();
+        docs.sort_unstable();
+        assert_eq!(docs, (0..6000).collect::<Vec<u32>>());
+        let rotation = Rotation::new(64, 5);
+        let (mut lists, mut codes, mut pre, mut along) = (vec![0; 6000], vec![0; 6000], vec![Pre::default(); 6000], vec![0f32; 6000]);
+        for c in 0..built.radius.len() {
+            let list = built.offsets[c] as usize..built.offsets[c + 1] as usize;
+            assert!(list.clone().zip(list.clone().skip(1)).all(|(i, j)| (-built.along[i], built.docs[i]) < (-built.along[j], built.docs[j])), "list {c}");
+            let centroid = &built.centroids[c * 64..(c + 1) * 64];
+            for j in list {
+                let (doc, x) = (built.docs[j] as usize, rotation.apply(&vectors[built.docs[j] as usize]));
+                let square = built.along[j] * built.along[j] * dot(centroid, centroid) + built.pre[j].norm * built.pre[j].norm;
+                assert!((square.sqrt() - dot(&x, &x).sqrt()).abs() <= 1e-4 * square.sqrt(), "document {doc}'s own numbers");
+                (lists[doc], codes[doc], pre[doc], along[doc]) = (c as u32, built.codes[j], built.pre[j], built.along[j]);
+            }
+        }
+        let generation = Generation { id: 1, trained_on: built.trained_on, nprobe: built.nprobe, budgets: built.budgets, padded: built.padded, centroids: &built.centroids };
+        // Half of them known, half worked out again.
+        let half: Vec<u32> = lists.iter().enumerate().map(|(d, &l)| if d % 2 == 0 { l } else { u32::MAX }).collect();
+        let merged = build(&refs, 64, 5, 2, Some(generation), Some(Known { lists: &half, codes: &codes, pre: &pre, along: &along }), refs.len(), Metric::Dot);
+        assert_eq!((&merged.docs, &merged.codes, &merged.along, &merged.offsets), (&built.docs, &built.codes, &built.along, &built.offsets));
+        assert_eq!((&merged.list_spans, &merged.block_spans), (&built.list_spans, &built.block_spans));
+        assert_eq!(merged.summaries, built.summaries);
+        // And on one thread what it is on many.
+        let alone = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| build(&refs, 64, 5, 1, None, None, refs.len(), Metric::Dot));
+        assert_eq!((&alone.centroids, &alone.codes, &alone.summaries), (&built.centroids, &built.codes, &built.summaries));
+    }
+
+    /// The most a search takes a list to hold, from one product a list and from its axes, and a block:
+    /// over every product there is. Of lists of one topic, of several, of rests that lie in a plane and
+    /// of none; of lengths from 1e-4 to 100; for queries of other data, along a centroid, against it,
+    /// along one of a list's axes, and across everything; and in two members at once.
+    #[test]
+    fn no_product_is_over_what_its_list_can_hold() {
+        let mut s = 271u64;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % 20_001) as f32 / 10_000.0 - 1.0
+        };
+        let (mut worst, mut asked, mut tighter, mut over) = (f32::MIN, 0usize, 0usize, 0usize);
+        for (round, dims) in [(0, 64), (1, 64), (2, 128), (3, 100)] {
+            let topics: Vec<Vec<f32>> = (0..60).map(|_| (0..dims).map(|_| rnd()).collect()).collect();
+            let vectors: Vec<Vec<u16>> = (0..5000)
+                .map(|i| {
+                    let length = 10f32.powf(3.0 * rnd() - 1.0);
+                    let (a, b) = (&topics[i % 60], &topics[(i / 60) % 60]);
+                    let (noise, other) = ([0.5, 0.05, 0.0, 0.2][round], [0.0, 0.6, 1.0, 0.3][round] * rnd());
+                    to_f16(&(0..dims).map(|d| length * (a[d] + other * b[d] + noise * rnd())).collect::<Vec<f32>>())
+                })
+                .collect();
+            let refs: Vec<(u32, VectorRef<'_>)> = vectors.iter().enumerate().map(|(i, v)| (i as u32, VectorRef::F16(v))).collect();
+            let built = build(&refs, dims, 9, 1, None, None, refs.len(), Metric::Dot);
+            // (A second member: every third of them, with summaries of its own.)
+            let generation = Generation { id: 1, trained_on: built.trained_on, padded: built.padded, nprobe: built.nprobe, budgets: built.budgets, centroids: &built.centroids };
+            let some: Vec<(u32, VectorRef<'_>)> = refs.iter().copied().step_by(3).collect();
+            let other = build(&some, dims, 9, 2, Some(generation), None, refs.len(), Metric::Dot);
+            let rotation = Rotation::new(dims, 9);
+            let p = rotation.padded;
+            let rows: Vec<u32> = (0..5000).collect();
+            let blocked = [&built, &other].map(|b| Blocked::new(&b.codes, &b.offsets, p / 64));
+            let views = [view(&built, &rotation, &blocked[0], &rows, &refs), view(&other, &rotation, &blocked[1], &rows, &refs)];
+            let lists = built.radius.len();
+            // An axis as a direction of the vectors themselves: the rotation is orthogonal, so its
+            // transpose, worked out a coordinate at a time, takes it back.
+            let unrotated = |direction: &[i8]| -> Vec<f32> {
+                (0..dims)
+                    .map(|d| {
+                        let mut one = vec![0f32; dims];
+                        one[d] = 1.0;
+                        rotation.apply(&one).iter().zip(direction).map(|(a, &b)| a * b as f32).sum()
+                    })
+                    .collect()
+            };
+            for turn in 0..40 {
+                let mut q: Vec<f32> = match turn % 5 {
+                    0 => (0..dims).map(|_| rnd()).collect(),
+                    1 => topics[turn].clone(),
+                    2 => topics[turn].iter().map(|x| -x + 1e-3 * rnd()).collect(),
+                    3 if !built.summaries.axes.is_empty() => {
+                        let i = turn * 31 % built.summaries.axes.len();
+                        unrotated(&built.summaries.directions[i * p..(i + 1) * p])
+                    }
+                    _ => refs[turn * 97].1.to_f32().into_owned(),
+                };
+                let by = 10f32.powf(2.0 * rnd());
+                q.iter_mut().for_each(|x| *x *= by);
+                let qr = rotation.apply(&q);
+                let qq = dot(&qr, &qr);
+                let length = qq.sqrt();
+                let ranked = rank(views.iter(), &qr, qq, length);
+                let mut beside = Across::new(p);
+                for c in 0..lists {
+                    let a = ranked.approaches[c];
+                    let centroid = &built.centroids[c * p..(c + 1) * p];
+                    let part: Vec<f32> = centroid.iter().map(|x| a.times() * x).collect();
+                    let across = dist2(&qr, &part).sqrt();
+                    assert!(across <= a.across * (1.0 + 1e-6), "across {across}, at most {}", a.across);
+                    beside.set(&qr, &part);
+                    for v in &views {
+                        let most = beside.most(&v.summaries, c, |_| true);
+                        asked += most.is_some() as usize;
+                        let lengths = (v.longest[c] * length).max(1e-30);
+                        for (k, j) in (v.offsets[c] as usize..v.offsets[c + 1] as usize).enumerate() {
+                            let truth = refs[v.docs[j] as usize].1.dot(&q);
+                            over += (truth > ranked.uppers[c]) as usize;
+                            if let Some(m) = most {
+                                let (list, block) = (v.list_spans[c], v.block_spans[v.starts[c] as usize + k / 32]);
+                                let least = (list.along(a.product) + m.of(list.radius)).min(block.along(a.product) + m.of(block.radius));
+                                worst = worst.max((truth - least) / lengths);
+                                tighter += (list.along(a.product) + m.of(list.radius) < list.most(a.product, across)) as usize;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(over, 0, "products over the most their list can hold");
+        // With room to spare in what is allowed for rounding.
+        assert!(worst < ROUNDING / 4.0, "a product over its bound by {worst:e} of the lengths");
+        assert!(asked > 1000 && tighter > 100_000, "{asked} lists asked, {tighter} bounds tighter than without axes");
+    }
+
+    /// A direction counts for its vector's squared length, if clustering says so; and not else, where
+    /// centroids are to the bit what they were.
+    #[test]
+    fn long_vectors_count_for_more_when_clustering_says_so() {
+        let rows: Vec<f32> = (0..200).flat_map(|i| if i < 190 { [1.0f32, 0.1] } else { [0.8, 0.6] }).collect();
+        let weights: Vec<f32> = (0..200).map(|i| if i < 190 { 1e-4 } else { 1.0 }).collect();
+        let by = |weighting| kmeans_by(&rows, 2, 1, 3, &weights, Clustering { weighting, iterations: 8 });
+        for weighting in [Weighting::Mean, Weighting::Axis] {
+            let c = by(weighting);
+            assert!((c[0] - 0.8).abs() < 1e-2 && (c[1] - 0.6).abs() < 1e-2, "{weighting:?}: {c:?}");
+        }
+        let even = kmeans(&rows, 2, 1, 3);
+        assert!((even[1] - 0.125).abs() < 1e-5, "{even:?}");
+        assert!(Clustering::default().weights(&rows, 2).is_empty());
+        assert_eq!(Clustering { weighting: Weighting::Mean, iterations: 8 }.weights(&[3.0, 4.0, 0.0, 0.0, 0.0, 1.0], 2), [1.0, 0.0, 0.04]);
     }
 
     /// `dot` and `dot_f16`, whichever way they are done here, against plain arithmetic, at
@@ -3177,10 +3914,7 @@ mod tests {
             let product = dot(&rq, &rc);
             let mine: Vec<f32> = rc.iter().map(|v| product / cc * v).collect();
             let qc = QueryCode::new(&rq, &mine);
-            let (est, low) = qc.estimate(&code, f);
-            // (As `search_lists` turns a distance between the rests into a product, negated.)
-            let off = f.norm * f.norm + along * 2.0 * product + qc.norm * qc.norm;
-            let (estimate, at_most) = (-(est - off) / 2.0, -(low - off) / 2.0);
+            let (estimate, at_most) = qc.product_weighted(qc.weighted_scalar(&code), &Pre::of(f, &code), along, product);
             let truth = dot(&q, &x);
             let scale = dot(&q, &q).sqrt() * dot(&x, &x).sqrt();
             far += ((estimate - truth).abs() > 0.15 * scale) as usize;
@@ -3226,18 +3960,22 @@ mod tests {
             (s % 2000) as f32 / 1000.0 - 1.0
         };
         let dims = 64;
-        let mut q: Vec<f32> = (0..dims).map(|_| rnd()).collect();
-        to_unit(&mut q);
+        let q: Vec<f32> = (0..dims).map(|_| 5.0 * rnd()).collect();
+        let mut unit = q.clone();
+        to_unit(&mut unit);
         let centroids: Vec<Vec<f32>> = (0..50).map(|_| (0..dims).map(|_| 0.1 * rnd()).collect()).collect();
         let by = |key: &dyn Fn(&Vec<f32>) -> f32| {
             let mut order: Vec<usize> = (0..centroids.len()).collect();
             order.sort_by(|a, b| key(&centroids[*a]).total_cmp(&key(&centroids[*b])));
             order
         };
-        assert_eq!(by(&|c| promise(&q, c, 3.0)), by(&|c| dist2(&q, c)));
-        let near = &centroids[by(&|c| dist2(&q, c))[0]];
-        assert!(promise(&q, near, 2.0) < promise(&q, near, 1.0));
-        assert_eq!(promise(&q, near, 0.0), 0.0, "an empty list promises nothing");
+        let qq = dot(&q, &q);
+        let promise = |c: &Vec<f32>, longest: f32| Route::Promise.key(&Approach::new(dot(&q, c), dot(c, c), qq), Span::default(), longest, 0.0, qq.sqrt(), dims);
+        assert_eq!(by(&|c| promise(c, 3.0)), by(&|c| dist2(&unit, c)));
+        let near = &centroids[by(&|c| dist2(&unit, c))[0]];
+        assert!((promise(near, 3.0) + 3.0 * (1.0 - dist2(&unit, near) / 2.0)).abs() < 1e-5);
+        assert!(promise(near, 2.0) < promise(near, 1.0));
+        assert_eq!(promise(near, 0.0), 0.0, "an empty list promises nothing");
     }
 
     #[test]

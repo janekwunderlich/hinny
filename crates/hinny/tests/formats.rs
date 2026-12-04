@@ -279,6 +279,109 @@ fn formats_by_vector_fields() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A segment of dot product's says what its lists and blocks can hold at most, and the axes its lists'
+/// rests lie along, after everything an earlier build reads of it and flagged where that wrote zeros:
+/// it is of the version it was. One without axes, or without either (the flags cleared: as earlier builds
+/// wrote it), is searched as well, over more codes, and a merge writes one with both again. Axes a file
+/// can't have are damage, not a read past its end.
+#[test]
+fn dot_segments_with_and_without_spans() {
+    let dir = std::env::temp_dir().join(format!("hinny-format-spans-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // In topics, of lengths over two orders of magnitude.
+    let vector = |k: u64| -> Vec<f32> {
+        let mut x = k.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % 2000) as f32 / 1000.0 - 1.0 };
+        let by = 10f32.powf(next());
+        (0..32).map(|i| by * ((((k % 50) * 31 + i * 17) % 23) as f32 / 11.0 - 1.0 + 0.5 * next())).collect()
+    };
+    let doc = |k: u64| Doc { key: k, version: 1, passages: vec![], attrs: vec![], vectors: vec![(0, vector(k))] };
+    let mut ix = Index::open(&dir, 1).unwrap();
+    ix.set_metric(Metric::Dot).unwrap();
+    for k in 0..6000 {
+        ix.upsert(&doc(k)).unwrap();
+    }
+    ix.checkpoint().unwrap();
+    let search = |ix: &Index| -> (Vec<Vec<(u64, f32)>>, usize) {
+        let mut scanned = 0;
+        let found = (0..100).map(|i| { let (found, e, _) = ix.nearest_with_stats(&vector(9000 + i), 10, None, 0); scanned += e; found.iter().map(|f| (f.key, f.score)).collect() }).collect();
+        (found, scanned)
+    };
+    let (found, scanned) = search(&ix);
+    drop(ix);
+    let path = named_files(&dir, ".swt").remove(0);
+    assert_eq!(file_version(&path, 4), 9);
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The vector section's header: 112 bytes, then the metric and the flags.
+    let flags = u64::from_le_bytes(bytes[168..176].try_into().unwrap()) as usize + 112 + 4;
+    assert_eq!((&bytes[flags - 4..flags], &bytes[flags..flags + 12]), (&[2, 0, 0, 0][..], &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]));
+    // Lists without the axes are probed in the order their budget was measured in by the build that
+    // wrote them, so it is every list that finds the same.
+    let all = |ix: &Index| -> Vec<Vec<u64>> { (0..100).map(|i| ix.nearest(&vector(9000 + i), 10, None, usize::MAX).iter().map(|f| f.key).collect()) .collect() };
+    let exactly = all(&Index::open(&dir, 1).unwrap());
+    let differing = |other: &[Vec<u64>]| exactly.iter().flatten().zip(other.iter().flatten()).filter(|(a, b)| a != b).count();
+    let mut before = Vec::new();
+    for flag in [1, 0] {
+        bytes[flags] = flag;
+        std::fs::write(&path, &bytes).unwrap();
+        let ix = Index::open(&dir, 1).unwrap();
+        assert!(differing(&all(&ix)) <= 10, "{} of 1000 differ with flags {flag}", differing(&all(&ix)));
+        before.push(search(&ix));
+    }
+    assert_eq!(before[0].0, before[1].0, "with spans and without, in one order");
+    assert!(before[0].1 < before[1].1, "{} codes scanned, {} without spans", before[0].1, before[1].1);
+    assert_eq!(found.len(), before[0].0.len());
+    assert!(scanned < before[1].1, "{scanned} codes scanned, {} without spans", before[1].1);
+    let mut ix = Index::open(&dir, 1).unwrap();
+    // Merged with a new one: every vector of the first copied, its spans worked out.
+    for k in 6000..6500 {
+        ix.upsert(&doc(k)).unwrap();
+    }
+    ix.checkpoint().unwrap();
+    ix.start_merge(true);
+    ix.wait_merge().unwrap();
+    assert_eq!(ix.stats().segments, 1);
+    // (A code's bound is wrong now and then: nearly all of them, with every list probed.)
+    let mut missed = 0;
+    for i in 0..100 {
+        let q = vector(9000 + i);
+        let found: Vec<u64> = ix.nearest(&q, 10, None, usize::MAX).iter().map(|f| f.key).collect();
+        missed += ix.nearest_exact(&q, 10, None).iter().filter(|f| !found.contains(&f.key)).count();
+    }
+    assert!(missed <= 10, "{missed} of 1000 neighbours missed");
+    assert_eq!(ix.view().verify().unwrap().segments, 1);
+    drop(ix);
+    let bytes = std::fs::read(named_files(&dir, ".swt").remove(0)).unwrap();
+    let flags = u64::from_le_bytes(bytes[168..176].try_into().unwrap()) as usize + 112 + 4;
+    assert_eq!(bytes[flags], 3, "the merged segment has spans and axes");
+    // Where each list's axes start, after the spans: more of them in a list than there can be, starts
+    // that go back, and more than the file holds are all refused.
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let section = u64::from_le_bytes(bytes[168..176].try_into().unwrap()) as usize;
+    let (dims, padded, clusters, count) = (u32_at(section), u32_at(section + 4), u32_at(section + 8), u32_at(section + 12));
+    let docs = count;
+    let after = |at: usize, size: usize| (at + size).next_multiple_of(16);
+    let mut at = section + 112 + 16;
+    for size in [clusters * padded * 4, clusters * 4, (clusters + 1) * 4, count * 4] {
+        at = after(at, size);
+    }
+    let blocks = u32_at(at + clusters * 4);
+    for size in [(clusters + 1) * 4, blocks * padded * 4, count * 16, count * 4, clusters * 4, docs * 4, count * dims * 2, clusters * 12, blocks * 12] {
+        at = after(at, size);
+    }
+    assert_eq!(u32_at(at), 0);
+    assert!((0..clusters).all(|c| (u32_at(at + c * 4)..=u32_at(at + c * 4) + 4).contains(&u32_at(at + c * 4 + 4))) && u32_at(at + clusters * 4) > 0, "the starts of the lists' axes");
+    let path = named_files(&dir, ".swt").remove(0);
+    for (place, value) in [(0, 1u32), (1, 5), (clusters, 0), (clusters, u32::MAX)] {
+        let mut damaged = bytes.clone();
+        damaged[at + place * 4..at + place * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        std::fs::write(&path, &damaged).unwrap();
+        let error = Index::open(&dir, 1).err().expect("damaged").to_string();
+        assert!(error.contains("invalid axes"), "{error}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A version 10 segment's extension directory: an extension this build doesn't know is
 /// skipped unless the segment says it's needed to read it, and then the segment is refused
 /// with its tag named.

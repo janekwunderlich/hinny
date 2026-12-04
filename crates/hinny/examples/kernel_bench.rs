@@ -11,7 +11,7 @@ use hinny::vector::{Blocked, Pre, QueryCode, dist2, dist2_f16, to_f16};
 
 fn main() {
     let dims: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(256);
-    let p = dims.next_power_of_two().max(64);
+    let p = hinny::rotation::width(dims);
     let words = p / 64;
     let mut s = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = move || {

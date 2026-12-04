@@ -46,11 +46,18 @@ use crate::attrs::{Bound, Column, Kind, NO_INT, Row, Value};
 use crate::bitmap::Bitmap;
 use crate::bitpack::{self, BLOCK};
 use crate::blob::{self, Blob, TextRef};
+use crate::mips_bounds::{self, SummariesRef};
+use crate::router::Router;
 use crate::vector;
 use crate::norms;
 use crate::analysis::Analyzer;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"HNYS");
+/// 11: vectors coded in a width that isn't a power of two (`rotation`), of one field or several;
+/// otherwise as version 10. Only such a segment is written as 11, so one whose dimensions pad to
+/// a power of two either way (256, 512, 1,024) is 8, 9 or 10 to the byte, and a build from before
+/// refuses the others by number. Vectors built into a generation of an earlier version are
+/// coded as wide as it is, and their segment is of the version it would have been then.
 /// 10: vectors of more than one field (a namespace's named vectors): the first field's where
 /// they always were, every other field's in a section of its own that an extension directory
 /// (`EXTS`, its offset at header byte 192) names under the tag `VECS`. Every vector section of
@@ -60,7 +67,8 @@ const MAGIC: u32 = u32::from_le_bytes(*b"HNYS");
 /// number.
 /// 9: vectors compared by another metric than cosine (`vector::Metric`), which the vector header
 /// then names; for dot product with what its search keeps per vector and per list (`along`,
-/// `longest`). Only such a segment is written as 9: one whose vectors are cosine's, or that
+/// `longest`), and where a flag says so what each list and block can hold at most
+/// (`HAS_SPANS`). Only such a segment is written as 9: one whose vectors are cosine's, or that
 /// has none, is version 8 to the byte, and a build from before metrics reads it as it always
 /// did and refuses the others by number.
 /// 8: the vectors as a search reads them (blocked codes, estimate factors, rows in code order),
@@ -72,10 +80,11 @@ const MAGIC: u32 = u32::from_le_bytes(*b"HNYS");
 /// How many conditions' matches a segment keeps (`Segment::matching_kept`): a bit a document
 /// each, so at most 4 bytes a document.
 pub const KEPT_FILTERS: usize = 32;
-/// The newest version this build reads, and the one it writes for vectors of more than one
-/// field; a single field's of another metric than cosine is `METRIC_VERSION`, and every other
-/// segment is written as `COSINE_VERSION`.
-const VERSION: u32 = 10;
+/// The newest version this build reads, and the one it writes for vectors whose width isn't a
+/// power of two; else vectors of more than one field are `FIELDS_VERSION`, a single field's of
+/// another metric than cosine `METRIC_VERSION`, and every other segment is `COSINE_VERSION`.
+const VERSION: u32 = 11;
+const FIELDS_VERSION: u32 = 10;
 const METRIC_VERSION: u32 = 9;
 const COSINE_VERSION: u32 = 8;
 /// A version 10 segment's extension directory: these 4 bytes, how many entries (u32), then per
@@ -91,9 +100,18 @@ const VECS: &[u8; 4] = b"VECS";
 /// The bytes before a version 8 segment's centroids: what earlier versions had (32), the
 /// generation, what it was trained on and measured on (16), and a probe budget per depth.
 const VECTOR_HEADER: usize = 48 + 4 * vector::DEPTHS;
-/// What version 9 adds to them: the metric (u32), and 12 bytes of zeros that keep the arrays
-/// after it where they are aligned.
+/// What version 9 adds to them: the metric (u32), flags (u32, `HAS_SPANS`), and 8 bytes of zeros
+/// that keep the arrays after it where they are aligned.
 const METRIC_HEADER: usize = 16;
+/// After the rows of a section of dot product's are what its lists and blocks can hold at most
+/// (`vector::Span`: one a list, one a block). A build from before there were any wrote 0 here and
+/// reads no flags and nothing after the rows, so it reads a segment with them as it did, and this
+/// one reads a segment without them and only skips less.
+const HAS_SPANS: u32 = 1;
+/// And after those, the directions its lists' rests lie along (`mips_bounds::Summaries`: where each
+/// list's axes start, the axes, their bytes, then per list a radius and its centroid's squared
+/// length), read and passed by in the same way.
+const HAS_SUMMARIES: u32 = 2;
 /// The bytes one checksum covers.
 const SUM_CHUNK: usize = 1 << 20;
 const SUMS_MAGIC: u32 = 0x534d_5553; // "SUMS"
@@ -304,6 +322,8 @@ pub struct Segment {
     vectors: Vec<Option<VectorSection>>,
     /// Each field's rotation, made on first use.
     rotation: Vec<std::sync::OnceLock<vector::Rotation>>,
+    /// And the groups its centroids are in, if there are so many (`router`).
+    router: Vec<std::sync::OnceLock<Router>>,
     /// Per vector, what estimates need (`vector::Pre`), made when the segment is first searched
     /// (before version 8, which had one vector field: the first's).
     pre: std::sync::OnceLock<Vec<vector::Pre>>,
@@ -361,10 +381,27 @@ struct VectorSection {
     metric: vector::Metric,
     along: usize,
     longest: usize,
+    /// Where `vector::Built`'s spans are (0: a segment without them).
+    list_spans: usize,
+    block_spans: usize,
+    /// Where `vector::Built`'s summaries are, if it has them.
+    summaries: Option<SummariesAt>,
     rows: usize,
     full: usize,
     /// Full-precision rows as f16 (else f32).
     half: bool,
+}
+
+/// Where the arrays of a vector section's summaries are (`mips_bounds::Summaries`).
+#[derive(Clone, Copy, Debug)]
+struct SummariesAt {
+    starts: usize,
+    /// How many axes there are, over all lists.
+    count: usize,
+    axes: usize,
+    directions: usize,
+    radius: usize,
+    centroid_sq: usize,
 }
 
 /// A bit per little-endian i64 of `col`: whether it's in [lo, hi]. One comparison per value, a
@@ -452,11 +489,12 @@ fn vector_section(map: &[u8], vat: usize, version: u32, docs: usize, body_end: u
     let seed = u64_at(body, vat + 16);
     let nprobe = u32_at(body, vat + 24) as usize;
     let half = u32_at(body, vat + 28) == 1;
-    if dims == 0 || dims.checked_next_power_of_two().map(|d| d.max(64)) != Some(padded) || clusters == 0 || count == 0 || count > docs || u32_at(body, vat + 28) > 1 {
+    if !crate::rotation::fits(dims, padded) || (version < 11 && !padded.is_power_of_two()) || clusters == 0 || count == 0 || count > docs || u32_at(body, vat + 28) > 1 {
         return Err(damaged("has dimensions it can't have"));
     }
     let mut budgets = vector::Budgets::default();
     let mut metric = vector::Metric::Cosine;
+    let mut flags = 0;
     let (mut generation, mut trained_on) = (0, 0);
     if summed {
         (generation, trained_on) = (u64_at(body, vat + 32), u32_at(body, vat + 40));
@@ -466,6 +504,7 @@ fn vector_section(map: &[u8], vat: usize, version: u32, docs: usize, body_end: u
         }
         if with_metric {
             metric = vector::Metric::from_code(u32_at(body, vat + VECTOR_HEADER)).ok_or_else(|| Error::new(ErrorKind::InvalidData, format!("segment {} is damaged: its vectors are of a metric this hinny doesn't know", path.display())))?;
+            flags = u32_at(body, vat + VECTOR_HEADER + 4);
         }
     }
     let mut at = vat + head;
@@ -503,6 +542,19 @@ fn vector_section(map: &[u8], vat: usize, version: u32, docs: usize, body_end: u
     let (along, longest) = if metric == vector::Metric::Dot { (take(mul(count, 4))?, take(mul(clusters, 4))?) } else { (0, 0) };
     let rows = take(mul(docs, 4))?;
     let full = take(mul(count, dims).and_then(|n| mul(n, if half { 2 } else { 4 })))?;
+    let spans = |n: usize| mul(n, std::mem::size_of::<vector::Span>());
+    let (list_spans, block_spans) = if metric == vector::Metric::Dot && flags & HAS_SPANS != 0 { (take(spans(clusters))?, take(spans(block_count))?) } else { (0, 0) };
+    let summaries = if metric == vector::Metric::Dot && flags & HAS_SPANS != 0 && flags & HAS_SUMMARIES != 0 {
+        let starts = take(lists.and_then(|n| mul(n, 4)))?;
+        let axes_before = |c: usize| u32_at(body, starts + c * 4);
+        if axes_before(0) != 0 || (0..clusters).any(|c| axes_before(c + 1).checked_sub(axes_before(c)).is_none_or(|n| n as usize > mips_bounds::MAX_AXES)) {
+            return Err(damaged("has invalid axes"));
+        }
+        let count = axes_before(clusters) as usize;
+        Some(SummariesAt { starts, count, axes: take(mul(count, std::mem::size_of::<mips_bounds::Axis>()))?, directions: take(mul(count, padded))?, radius: take(mul(clusters, 4))?, centroid_sq: take(mul(clusters, 4))? })
+    } else {
+        None
+    };
     if u32_at(body, offsets) != 0 || u32_at(body, offsets + clusters * 4) as usize != count || (summed && u32_at(body, starts) != 0) {
         return Err(damaged("has invalid list boundaries"));
     }
@@ -523,7 +575,7 @@ fn vector_section(map: &[u8], vat: usize, version: u32, docs: usize, body_end: u
         let row = u32_at(body, rows + d * 4);
         if row != u32::MAX && row as usize >= count { return Err(damaged("has an invalid vector row")); }
     }
-    Ok(VectorSection { dims, padded, clusters, count, seed, nprobe, centroids, radius, offsets, docs: docs_at, codes, norms: norms_at, ips, starts, blocks, block_count, pre, by_code: summed, generation, trained_on, budgets, metric, along, longest, rows, full, half })
+    Ok(VectorSection { dims, padded, clusters, count, seed, nprobe, centroids, radius, offsets, docs: docs_at, codes, norms: norms_at, ips, starts, blocks, block_count, pre, by_code: summed, generation, trained_on, budgets, metric, along, longest, list_spans, block_spans, summaries, rows, full, half })
 }
 
 impl Segment {
@@ -590,6 +642,7 @@ impl Segment {
             layouts: Vec::new(),
             vectors: Vec::new(),
             rotation: Vec::new(),
+            router: Vec::new(),
             pre: std::sync::OnceLock::new(),
             blocked: std::sync::OnceLock::new(),
             repeats: std::sync::OnceLock::new(),
@@ -680,6 +733,7 @@ impl Segment {
             }
         }
         s.rotation = (0..s.vectors.len()).map(|_| std::sync::OnceLock::new()).collect();
+        s.router = (0..s.vectors.len()).map(|_| std::sync::OnceLock::new()).collect();
         let sat = if s.wide { offset(u64_at(&s.map, 176)).ok_or_else(bad)? } else { 0 };
         if sat != 0 {
             if !sat.is_multiple_of(8) || !within(sat, 8) {
@@ -765,7 +819,7 @@ impl Segment {
     /// may compare exactly instead).
     pub fn rotation(&self, field: usize) -> Option<&vector::Rotation> {
         let v = self.section(field)?;
-        Some(self.rotation[field].get_or_init(|| vector::Rotation::new(v.dims, v.seed)))
+        Some(self.rotation[field].get_or_init(|| vector::Rotation::of_width(v.dims, v.padded, v.seed)))
     }
 
     /// What a search's plan needs to know of a field's vector index here, without opening it:
@@ -780,7 +834,7 @@ impl Segment {
     /// cluster and for segments from before version 8 (clusters of their own).
     pub fn vector_generation(&self, field: usize) -> Option<vector::Generation<'_>> {
         let v = self.section(field).filter(|v| v.generation != 0 && v.clusters > 1)?;
-        Some(vector::Generation { id: v.generation, trained_on: v.trained_on, nprobe: v.nprobe as u32, budgets: v.budgets, centroids: self.slice(v.centroids, v.clusters * v.padded) })
+        Some(vector::Generation { id: v.generation, trained_on: v.trained_on, nprobe: v.nprobe as u32, budgets: v.budgets, padded: v.padded, centroids: self.slice(v.centroids, v.clusters * v.padded) })
     }
 
     /// A document's vector of a field as this segment's lists hold it: its list, its code (into
@@ -802,11 +856,30 @@ impl Segment {
         Some((list as u32, self.slice::<vector::Pre>(v.pre, v.count)[j], along))
     }
 
+    /// The groups a field's centroids are in, for a search of segments that all have the same:
+    /// those one of them has made, or made of the first's and kept by it. None with too few
+    /// centroids for groups (`router::ROUTED`).
+    pub(crate) fn router<'a>(mut segments: impl Iterator<Item = &'a Segment> + Clone, field: usize) -> Option<&'a Router> {
+        if let Some(made) = segments.clone().find_map(|s| s.router.get(field)?.get()) {
+            return Some(made);
+        }
+        let first = segments.next()?;
+        let v = first.section(field)?;
+        let kept = first.router.get(field)?;
+        // Made before the cell is asked to keep them, not inside `get_or_init`: making them waits for
+        // other threads, and one that waits may take up another search, which would then wait for
+        // this one. (So two searches may both make them, and the first's are kept.)
+        let router = Router::new(first.slice(v.centroids, v.clusters * v.padded), v.padded)?;
+        Some(kept.get_or_init(|| router))
+    }
+
     /// Memory its vector scan caches take, once a search built them (FastScan's blocks and the
     /// per-vector factors): about 16 + dimensions / 8 bytes a vector for a segment from before
-    /// version 8, and nothing since (a search reads them from the file).
+    /// version 8, and nothing since (a search reads them from the file) but the groups of its
+    /// centroids where there are over 2,048 (`router`).
     pub fn vector_cache_bytes(&self) -> usize {
-        self.blocked.get().map_or(0, |b| b.bytes.len() + b.starts.len() * 4) + self.pre.get().map_or(0, |p| p.len() * std::mem::size_of::<vector::Pre>())
+        let groups: usize = self.router.iter().filter_map(|r| r.get()).map(Router::size).sum();
+        groups + self.blocked.get().map_or(0, |b| b.bytes.len() + b.starts.len() * 4) + self.pre.get().map_or(0, |p| p.len() * std::mem::size_of::<vector::Pre>())
     }
 
     /// A field's vector index here, for searching.
@@ -822,7 +895,7 @@ impl Segment {
             (&pre[..], &blocked.bytes[..], &blocked.starts[..])
         };
         Some(vector::View {
-            rotation: self.rotation[field].get_or_init(|| vector::Rotation::new(v.dims, v.seed)),
+            rotation: self.rotation[field].get_or_init(|| vector::Rotation::of_width(v.dims, v.padded, v.seed)),
             centroids: self.slice(v.centroids, v.clusters * v.padded),
             radius: self.slice(v.radius, v.clusters),
             offsets: self.slice(v.offsets, v.clusters + 1),
@@ -839,6 +912,15 @@ impl Segment {
             metric: v.metric,
             along: if v.along != 0 { self.slice(v.along, v.count) } else { &[] },
             longest: if v.longest != 0 { self.slice(v.longest, v.clusters) } else { &[] },
+            list_spans: if v.list_spans != 0 { self.slice(v.list_spans, v.clusters) } else { &[] },
+            block_spans: if v.block_spans != 0 { self.slice(v.block_spans, v.block_count) } else { &[] },
+            summaries: v.summaries.map_or_else(SummariesRef::default, |s| SummariesRef {
+                starts: self.slice(s.starts, v.clusters + 1),
+                axes: self.slice(s.axes, s.count),
+                directions: self.slice(s.directions, s.count * v.padded),
+                radius: self.slice(s.radius, v.clusters),
+                centroid_sq: self.slice(s.centroid_sq, v.clusters),
+            }),
         })
     }
 
@@ -1940,11 +2022,13 @@ impl Writer {
             section.extend_from_slice(&data);
         }
         let attrs_at = put(out, pos, &section)?;
-        // A field past the first makes it version 10, where every field's section names its
-        // metric; else another metric than cosine makes it 9, which names it too.
+        // A width that isn't a power of two makes it version 11, and a field past the first 10,
+        // where every field's section names its metric; else another metric than cosine makes
+        // it 9, which names it too.
         let extended = built.iter().skip(1).any(Option::is_some);
         let version = match built.first() {
-            _ if extended => VERSION,
+            _ if built.iter().flatten().any(|b| !b.padded.is_power_of_two()) => VERSION,
+            _ if extended => FIELDS_VERSION,
             Some(Some(b)) if b.metric != vector::Metric::Cosine => METRIC_VERSION,
             _ => COSINE_VERSION,
         };
@@ -2057,8 +2141,7 @@ fn write_vectors(out: &mut Summed, pos: &mut u64, docs: usize, vectors: &[Option
         *pos += pad;
         Ok(())
     };
-    let dims = built.dims;
-    let padded = dims.next_power_of_two().max(64);
+    let (dims, padded) = (built.dims, built.padded);
     align(out, pos)?;
     let mut head = Vec::with_capacity(32);
     for v in [dims as u32, padded as u32, built.radius.len() as u32, built.docs.len() as u32] {
@@ -2078,6 +2161,9 @@ fn write_vectors(out: &mut Summed, pos: &mut u64, docs: usize, vectors: &[Option
     // The metric, in a segment of a version that has it (another than cosine, or several fields).
     if with_metric {
         head.extend_from_slice(&built.metric.code().to_le_bytes());
+        // (Nothing is said of one cluster: it is compared exactly.)
+        let summaries = if built.summaries.starts.is_empty() { 0 } else { HAS_SUMMARIES };
+        head.extend_from_slice(&if built.metric == vector::Metric::Dot { HAS_SPANS | summaries } else { 0 }.to_le_bytes());
         head.resize(VECTOR_HEADER + METRIC_HEADER, 0);
     }
     let at = put(out, pos, &head)?;
@@ -2120,6 +2206,21 @@ fn write_vectors(out: &mut Summed, pos: &mut u64, docs: usize, vectors: &[Option
         put(out, pos, &v.to_f16().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
     }
     align(out, pos)?;
+    if built.metric == vector::Metric::Dot {
+        for spans in [&built.list_spans, &built.block_spans] {
+            put(out, pos, &spans.iter().flat_map(|s| [s.min_along, s.max_along, s.radius]).flat_map(f32::to_le_bytes).collect::<Vec<u8>>())?;
+            align(out, pos)?;
+        }
+        if !built.summaries.starts.is_empty() {
+            let s = &built.summaries;
+            let axes: Vec<f32> = s.axes.iter().flat_map(|a| [a.scale, a.min, a.max]).collect();
+            let directions: Vec<u8> = s.directions.iter().map(|&d| d as u8).collect();
+            for array in [u32s(&s.starts), f32s(&axes), directions, f32s(&s.radius), f32s(&s.centroid_sq)] {
+                put(out, pos, &array)?;
+                align(out, pos)?;
+            }
+        }
+    }
     Ok(at)
 }
 
@@ -2301,9 +2402,8 @@ pub fn write_chunks_with(path: &Path, chunks: &[&MemIndex], blob_id: u64, target
 fn build_vectors(vectors: &[Option<vector::VectorRef<'_>>], id: u64, generation: Option<vector::Generation<'_>>, known: Option<vector::Known<'_>>, total: usize, metric: vector::Metric) -> Option<vector::Built> {
     let with: Vec<(u32, vector::VectorRef)> = vectors.iter().enumerate().filter_map(|(d, v)| v.map(|v| (d as u32, v))).collect();
     let dims = with.first()?.1.len();
-    // A generation of other dimensions can't be built into (a namespace has one dimension; this
-    // is for a file that isn't what it should be).
-    let generation = generation.filter(|g| g.centroids.len() % dims.next_power_of_two().max(64) == 0);
+    // (A generation of other dimensions isn't built into, `vector::builds_into`: a namespace has
+    // one dimension; this is for a file that isn't what it should be.)
     Some(vector::build(&with, dims, 0x5EED_F0F0 ^ dims as u64, id, generation, known, total, metric))
 }
 
@@ -2432,12 +2532,13 @@ pub fn merge(path: &Path, inputs: &[(&Segment, &Bitmap)], rewrite: &std::collect
                 let target = targets.get(f).copied().unwrap_or(VectorTarget { generation: None, total: 0, metric });
                 let generation = target.generation.filter(|g| g.vector_metric(f) == Some(metric)).and_then(|g| g.vector_generation(f));
                 let vectors: usize = inputs.iter().map(|(s, d)| s.vector_count(f).saturating_sub(d.count())).sum();
-                let words = inputs.iter().find_map(|(s, _)| s.vector_dims(f)).map_or(0, |d| d.next_power_of_two().max(64) / 64);
-                let reuse = generation.filter(|g| vector::builds_into(Some(g), words * 64, vectors, target.total));
+                let dims = inputs.iter().find_map(|(s, _)| s.vector_dims(f)).unwrap_or(0);
+                let reuse = generation.filter(|g| vector::builds_into(Some(g), dims, vectors, target.total));
                 let (mut lists, mut codes, mut pre, mut along): (Vec<u32>, Vec<u64>, Vec<vector::Pre>, Vec<f32>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 if let Some(g) = reuse {
+                    let words = g.padded / 64;
                     for (seg, deleted) in inputs {
-                        let same = seg.vector_generation(f).is_some_and(|mine| mine.id == g.id && mine.centroids.len() == g.centroids.len());
+                        let same = seg.vector_generation(f).is_some_and(|mine| mine.id == g.id && mine.padded == g.padded && mine.centroids.len() == g.centroids.len());
                         for d in (0..seg.docs).filter(|&d| !deleted.get(d)) {
                             let at = codes.len();
                             codes.resize(at + words, 0);
@@ -2791,6 +2892,159 @@ mod tests {
             assert_eq!(got.ones().collect::<Vec<_>>(), want, "{f:?}");
             assert_eq!(got.count(), want.len(), "{f:?}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn unit_vectors(n: usize, dims: usize) -> Vec<Vec<u16>> {
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % 20_001) as f32 / 10_000.0 - 1.0
+        };
+        let topics: Vec<Vec<f32>> = (0..60).map(|_| (0..dims).map(|_| rnd()).collect()).collect();
+        (0..n)
+            .map(|i| {
+                let mut v: Vec<f32> = topics[i % 60].iter().map(|t| t + 0.6 * rnd()).collect();
+                assert!(vector::normalize(&mut v));
+                vector::to_f16(&v)
+            })
+            .collect()
+    }
+
+    /// Writes a segment of these vectors alone, in lists as they were built.
+    fn write_built(path: &Path, vectors: &[Vec<u16>], built: vector::Built) -> Segment {
+        let n = vectors.len();
+        let columns = Columns {
+            keys: (0..n as u64).collect(),
+            versions: vec![1; n],
+            passages: vec![0; n],
+            lengths: vec![vec![0; n]],
+            attrs: Vec::new(),
+            vectors: vec![vectors.iter().map(|v| Some(vector::VectorRef::F16(v))).collect()],
+            stored: vec![None; n],
+        };
+        let tmp = tmp_for(path);
+        Writer::create(&tmp).unwrap().finish(&tmp, path, 1, &columns, &columns.norm_ids(), vec![Some(built)]).unwrap();
+        let s = Segment::open(path).unwrap();
+        s.verify().unwrap();
+        s
+    }
+
+    fn refs(vectors: &[Vec<u16>]) -> Vec<(u32, vector::VectorRef<'_>)> {
+        vectors.iter().enumerate().map(|(d, v)| (d as u32, vector::VectorRef::F16(v))).collect()
+    }
+
+    fn version_of(path: &Path) -> u32 {
+        u32_at(&std::fs::read(path).unwrap(), 4)
+    }
+
+    /// The ten nearest of `q`, and those a comparison with every vector finds.
+    fn found(s: &Segment, q: &[f32]) -> (Vec<u64>, Vec<u64>) {
+        let view = s.vector_view(0).unwrap();
+        let (mut top, mut exact) = (vector::Nearest::new(10), vector::Nearest::new(10));
+        view.search_rotated_by(q, &view.rotation.apply(q), Segment::router([s].into_iter(), 0), 0, &|_| true, None, &mut top, 0, 1.0, &crate::stop::Stop::NEVER, &|id| id);
+        (0..s.docs).for_each(|d| exact.offer(s.vector_key(0, d, q).unwrap(), d as u64));
+        let ids = |top: vector::Nearest| top.into_sorted().into_iter().map(|(_, id)| id).collect();
+        (ids(top), ids(exact))
+    }
+
+    /// More lists than 16 bits count are written and read back, and searched by groups.
+    #[test]
+    fn a_segment_of_seventy_thousand_lists() {
+        let path = std::env::temp_dir().join(format!("hinny-lists-{}.swt", std::process::id()));
+        let (dims, lists) = (64, 70_000);
+        let vectors = unit_vectors(3000, dims);
+        let rotation = vector::Rotation::new(dims, 9);
+        // Centroids by the vectors, each with many more or less like it.
+        let mut centroids = Vec::with_capacity(lists * dims);
+        let mut s = 5u64;
+        for i in 0..lists {
+            for x in rotation.apply_ref(vector::VectorRef::F16(&vectors[i % 3000])) {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                centroids.push(x + (s % 2001) as f32 / 20_000.0 - 0.05);
+            }
+        }
+        let generation = vector::Generation { id: 1, trained_on: 3000, nprobe: 512, budgets: vector::Budgets::default(), padded: dims, centroids: &centroids };
+        let built = vector::build(&refs(&vectors), dims, 9, 2, Some(generation), None, 3000, vector::Metric::Cosine);
+        assert!(built.docs.len() == 3000 && built.offsets.len() == lists + 1);
+        let past = built.offsets.windows(2).skip(65_536).filter(|w| w[1] > w[0]).count();
+        assert!(past > 50, "{past} lists past 65,536 that hold something");
+        let s = write_built(&path, &vectors, built);
+        assert_eq!(s.vector_generation(0).unwrap().centroids.len(), lists * dims);
+        assert_eq!(s.vector_cache_bytes(), 0);
+        let mut code = vec![0u64; 1];
+        let lists_of: Vec<u32> = (0..3000).map(|d| s.vector_coded(0, d, &mut code).unwrap().0).collect();
+        assert!(lists_of.iter().any(|&l| l > 65_536));
+        let mut hits = 0;
+        for d in (0..3000).step_by(60) {
+            let (got, want) = found(&s, &vector::VectorRef::F16(&vectors[d]).to_f32());
+            assert_eq!(got[0], d as u64);
+            hits += got.iter().filter(|id| want.contains(id)).count();
+        }
+        assert!(s.vector_cache_bytes() > 0, "the groups of its centroids");
+        assert!(hits >= 450, "{hits} of 500 found");
+        drop(s);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Vectors are coded in a multiple of 64 dimensions, and the segment is then of version 11; a
+    /// generation from before that is built into, and merged, in the width and the version it has.
+    #[test]
+    fn a_generation_keeps_the_width_it_was_trained_in() {
+        let dir = std::env::temp_dir().join(format!("hinny-widths-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dims = 384;
+        let vectors = unit_vectors(5000, dims);
+        let memory = |range: std::ops::Range<usize>| {
+            let mut m = MemIndex::new(1);
+            for d in range {
+                m.add_full(d as u64, 1, 0, &[""], &[], &[(0, vector::VectorRef::F16(&vectors[d]).to_f32().into_owned())]);
+            }
+            m
+        };
+        for (padded, version) in [(512, COSINE_VERSION), (384, VERSION)] {
+            let at = |name: &str| dir.join(format!("{name}-{padded}.swt"));
+            let built = vector::build_wide(&refs(&vectors), dims, padded, 0x5EED_F0F0 ^ dims as u64, 1, None, None, 5000, vector::Metric::Cosine);
+            assert!(built.generation == 1 && built.codes.len() == 5000 * padded / 64);
+            let first = write_built(&at("first"), &vectors, built);
+            assert_eq!(version_of(&at("first")), version);
+            // A flush goes into the generation, whichever width it has.
+            let extra = memory(0..300);
+            write_chunks(&at("second"), &[&extra], 2, Some(&first), 5300).unwrap();
+            let second = Segment::open(&at("second")).unwrap();
+            assert_eq!((version_of(&at("second")), second.vector_generation(0).map(|g| (g.id, g.padded))), (version, Some((1, padded))));
+            // And so does a merge, with the codes it finds copied.
+            let none = |s: &Segment| Bitmap::new(s.docs as usize);
+            merge(&at("merged"), &[(&first, &none(&first)), (&second, &none(&second))], &Default::default(), 3, &[VectorTarget { generation: Some(&first), total: 5300, metric: vector::Metric::Cosine }]).unwrap();
+            let merged = Segment::open(&at("merged")).unwrap();
+            assert_eq!((version_of(&at("merged")), merged.vector_generation(0).map(|g| (g.id, g.padded))), (version, Some((1, padded))));
+            let (mut a, mut b) = (vec![0u64; padded / 64], vec![0u64; padded / 64]);
+            for d in (0..5000).step_by(7) {
+                let (want, got) = (first.vector_coded(0, d, &mut a).unwrap(), merged.vector_coded(0, d, &mut b).unwrap());
+                assert!(want.0 == got.0 && a == b, "document {d}");
+            }
+            let mut hits = 0;
+            for d in (0..5000).step_by(100) {
+                let (got, want) = found(&merged, &vector::VectorRef::F16(&vectors[d]).to_f32());
+                hits += got.iter().filter(|id| want.contains(id)).count();
+            }
+            assert!(hits >= 490, "{padded} wide: {hits} of 500 found");
+        }
+        // Trained by a write that has no generation: the narrow width.
+        write_chunks(&dir.join("new.swt"), &[&memory(0..5000)], 4, None, 5000).unwrap();
+        assert_eq!((version_of(&dir.join("new.swt")), Segment::open(&dir.join("new.swt")).unwrap().vector_generation(0).map(|g| g.padded)), (VERSION, Some(384)));
+        // A width that isn't a power of two can't be in a segment of an earlier version.
+        let path = dir.join("new.swt");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[4..8].copy_from_slice(&FIELDS_VERSION.to_le_bytes());
+        let sum = crc32fast::hash(&bytes[..HEADER - 4]);
+        bytes[HEADER - 4..HEADER].copy_from_slice(&sum.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        assert!(Segment::open(&path).is_err_and(|e| e.to_string().contains("dimensions it can't have")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

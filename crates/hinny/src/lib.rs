@@ -39,9 +39,13 @@ pub mod bitpack;
 #[doc(hidden)]
 pub mod faults;
 pub mod index;
+pub mod mips_bounds;
 pub mod norms;
+pub mod rotation;
+pub mod router;
 pub mod search;
 pub mod segment;
+mod simd;
 pub mod snippet;
 pub mod stop;
 mod substring;

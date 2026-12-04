@@ -289,6 +289,16 @@ pub struct Misses {
     pub reranked: usize,
 }
 
+/// How many clusters queries like some given ones take (`View::calibrate_with_queries`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Calibration {
+    /// The fewest clusters that find the target's share of their nearest (what `nprobe` takes), or if
+    /// no number does, the fewest that find as many as every cluster does.
+    pub nprobe: usize,
+    /// The share of their nearest that finds.
+    pub recall: f64,
+}
+
 /// `Misses`' mark for a segment compared exactly (its filter's matches, not clusters).
 const EXACT: u32 = u32::MAX;
 
@@ -2031,7 +2041,7 @@ impl View {
                 let mut ids: Vec<u64> = self.segments.iter().filter_map(|s| s.segment.vector_generation(f).map(|g| g.id)).collect();
                 ids.sort_unstable();
                 ids.dedup();
-                let clusters = self.segments.iter().filter_map(|s| s.segment.vector_generation(f)).max_by_key(|g| (g.trained_on, g.id)).map_or(0, |g| g.centroids.len() / dims.next_power_of_two().max(64));
+                let clusters = self.segments.iter().filter_map(|s| s.segment.vector_generation(f)).max_by_key(|g| (g.trained_on, g.id)).map_or(0, |g| g.centroids.len() / g.padded);
                 crate::api::VectorFieldStats { name: String::new(), dims, metric, generations: ids.len(), clusters }
             })
             .collect();
@@ -2839,6 +2849,50 @@ impl View {
         (found, estimated, reranked)
     }
 
+    /// How many clusters searches for the `k` nearest have to probe to find `target` of them (a share:
+    /// 0.997 is what segments' own budgets aim for), measured with `queries` against the index as it is.
+    ///
+    /// A segment's own budget is measured with its own vectors, for the ten nearest: right where queries
+    /// are like what is searched, and off where they aren't, as where users look for items by dot
+    /// product. This measures with the queries there are: a few hundred, and a `target` a little over what
+    /// is needed, as the fewest clusters that reach it on these fall a little short on others (of 0.997
+    /// with 500 queries, by 0.2 to 0.5 points: `benchmarks/mips_ablation`). It compares every vector with every query and changes nothing: what it returns is for
+    /// `nprobe`, of unfiltered searches of this field this deep, and stays about right while the
+    /// clusters do (a merge keeps them until there are four times as many vectors).
+    pub fn calibrate_with_queries(&self, field: u16, queries: &[Vec<f32>], k: usize, target: f64) -> std::io::Result<Calibration> {
+        let invalid = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
+        let &(dims, metric) = self.vectors.get(field as usize).filter(|(dims, _)| *dims > 0).ok_or_else(|| invalid("a vector field without vectors has nothing to be calibrated with".into()))?;
+        if queries.is_empty() || k == 0 || !(target > 0.0 && target <= 1.0) {
+            return Err(invalid("calibrating takes queries, results to look for and a share of them between 0 and 1".into()));
+        }
+        if let Some(q) = queries.iter().find(|q| q.len() != dims || !metric.prepare(&mut q.to_vec())) {
+            return Err(invalid(format!("a query of {} dimensions that can't be compared; the field's vectors have {dims}", q.len())));
+        }
+        // As good as the last of the nearest is as good as one of them.
+        let truth: Vec<(usize, f32)> = queries.par_iter().map(|q| self.nearest_exact_in(field, q, k, None)).map(|found| (found.len(), found.last().map_or(0.0, |f| f.score))).collect();
+        let of: usize = truth.iter().map(|t| t.0).sum();
+        let recall = |nprobe: usize| -> f64 {
+            let found: usize = queries.par_iter().zip(&truth).map(|(q, &(_, last))| self.nearest_in(field, q, k, None, nprobe).iter().filter(|f| f.score >= last).count()).sum();
+            if of == 0 { 1.0 } else { found as f64 / of as f64 }
+        };
+        let clusters = self.segments.iter().filter_map(|s| s.segment.vector_budgets(field as usize)).map(|(_, _, clusters, _)| clusters).max().unwrap_or(1);
+        let all = recall(clusters);
+        let target = target.min(all);
+        // Doubled until it is enough, then halved between that and what wasn't.
+        let (mut short, mut enough) = (0, (1, recall(1)));
+        while enough.1 < target && enough.0 < clusters {
+            short = enough.0;
+            let next = (2 * enough.0).min(clusters);
+            enough = (next, if next == clusters { all } else { recall(next) });
+        }
+        while enough.0 - short > 1 {
+            let middle = (short + enough.0) / 2;
+            let found = recall(middle);
+            if found >= target { enough = (middle, found) } else { short = middle }
+        }
+        Ok(Calibration { nprobe: enough.0, recall: enough.1 })
+    }
+
     /// Why `nearest` missed what it missed: of `truth` (a reference ranking's top k keys), those
     /// it didn't return, by cause (see `Misses`). For calibrating and checking the search, not
     /// for queries: it traces which clusters were scanned and looks each miss up.
@@ -2895,12 +2949,14 @@ impl View {
         let fresh = || if trace { crate::vector::Nearest::traced(k) } else { crate::vector::Nearest::new(k) };
         let mut top = fresh();
         let with_vectors: Vec<(usize, &SegEntry)> = self.segments.iter().enumerate().filter(|(_, s)| s.segment.vector_count(f) > 0).map(|(o, s)| (o, &**s)).collect();
-        // The query rotated once per rotation (segments of a namespace share one a field).
-        let mut rotated: Vec<(u64, Vec<f32>)> = Vec::new();
+        // The query rotated once per rotation (segments of a namespace share one a field, or have
+        // two while some are of a generation from before widths were multiples of 64).
+        let mut rotated: Vec<((u64, usize), Vec<f32>)> = Vec::new();
         for (_, s) in &with_vectors {
             if let Some(rotation) = s.segment.rotation(f) {
-                if !rotated.iter().any(|(r, _)| *r == rotation.seed) {
-                    rotated.push((rotation.seed, rotation.apply(&q)));
+                let which = (rotation.seed, rotation.padded);
+                if !rotated.iter().any(|(r, _)| *r == which) {
+                    rotated.push((which, rotation.apply(&q)));
                 }
             }
         }
@@ -3006,17 +3062,19 @@ impl View {
                 })
                 .collect();
             let Some(first) = views.first() else { return };
-            let Some((_, qr)) = rotated.iter().find(|(r, _)| *r == first.view.rotation.seed) else { return };
+            let Some((_, qr)) = rotated.iter().find(|(r, _)| *r == (first.view.rotation.seed, first.view.rotation.padded)) else { return };
+            // (Segments searched together have the same centroids.)
+            let router = crate::segment::Segment::router(parts.iter().map(|p| &*p.s.segment), f);
             if let [only] = &views[..] {
                 // (One segment: with one cluster it's compared exactly.)
                 let passing = parts.iter().find(|p| p.ordinal as u32 == only.ordinal).map_or(1.0, |p| p.passing);
-                only.view.search_rotated_by(&q, qr, only.ordinal, only.keep, only.among, top, nprobe, passing, stop, &public_key);
+                only.view.search_rotated_by(&q, qr, router, only.ordinal, only.keep, only.among, top, nprobe, passing, stop, &public_key);
                 return;
             }
             // What the members' filters and deletions keep, of all their vectors.
             let vectors: f64 = parts.iter().map(|p| p.s.segment.vector_count(f) as f64).sum();
             let passing = parts.iter().map(|p| p.passing * p.s.segment.vector_count(f) as f64).sum::<f64>() / vectors.max(1.0);
-            crate::vector::search_lists_by(&views, &q, qr, top, nprobe, passing, stop, &public_key);
+            crate::vector::search_lists_by(&views, router, &q, qr, top, nprobe, passing, stop, &public_key);
         };
         let vectors: usize = with_vectors.iter().map(|(_, s)| s.segment.vector_count(f)).sum();
         if groups.len() > 1 && vectors >= PARALLEL_VECTORS {
