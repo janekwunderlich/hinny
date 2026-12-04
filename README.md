@@ -14,6 +14,8 @@
   <a href="DESIGN.md">Design</a>
 </p>
 
+> **Status:** Development branch following `0.4.0`. To upgrade from 0.4.0 or earlier, reindex into a fresh directory. Index layouts, pruning bounds, and public APIs are actively evolving alongside ongoing retrieval experiments.
+
 **Hinny** is an open-source, embedded hybrid search engine and retrieval research testbed written in Rust. It has interfaces for Rust, Python, Node.js, C, and HTTP.
 
 Hinny stores its index in memory-mapped local files. Writes are searchable as soon as they return, and a single query can combine BM25, dense vectors, learned sparse terms, and a typed filter.
@@ -47,8 +49,6 @@ print([hit.key for hit in hits])  # [1]
 ---
 
 ## Research Focus
-
-> **Status:** Development branch following `0.4.0`. To upgrade from 0.4.0 or earlier, reindex into a fresh directory. Index layouts, pruning bounds, and public APIs are actively evolving alongside ongoing retrieval experiments.
 
 Modern retrieval systems combine lexical, dense, and sparse signals, yet core questions in approximate nearest neighbor (ANN) and maximum inner product search (MIPS) remain sensitive to data geometry—particularly when item norms vary widely.
 
