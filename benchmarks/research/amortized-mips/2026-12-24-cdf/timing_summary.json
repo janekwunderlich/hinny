@@ -1,0 +1,62 @@
+[
+  {
+    "name": "native",
+    "latency_us": [
+      555.5055,
+      1086.49711
+    ],
+    "route_us": [
+      1.7225000000000001,
+      2.7043
+    ],
+    "recall": 0.9910333333333334,
+    "codes": 0.65774536,
+    "all_rank_exact": 1.0,
+    "rank_entries_mismatched": 0,
+    "native_scan_parity": {
+      "scanned": 1.0,
+      "reranked": 1.0,
+      "hits": 1.0
+    }
+  },
+  {
+    "name": "sketch8",
+    "latency_us": [
+      1942.7005,
+      3246.420969999999
+    ],
+    "route_us": [
+      1402.9524999999999,
+      2194.3846999999996
+    ],
+    "recall": 0.9925666666666667,
+    "codes": 0.5366705399999999,
+    "all_rank_exact": 0.987,
+    "rank_entries_mismatched": 25,
+    "native_scan_parity": {
+      "scanned": 0.999,
+      "reranked": 0.999,
+      "hits": 1.0
+    }
+  },
+  {
+    "name": "sketch16",
+    "latency_us": [
+      3429.078,
+      5028.172299999999
+    ],
+    "route_us": [
+      2842.6845000000003,
+      4171.6633999999995
+    ],
+    "recall": 0.9920666666666667,
+    "codes": 0.48687452,
+    "all_rank_exact": 0.988,
+    "rank_entries_mismatched": 26,
+    "native_scan_parity": {
+      "scanned": 1.0,
+      "reranked": 1.0,
+      "hits": 1.0
+    }
+  }
+]

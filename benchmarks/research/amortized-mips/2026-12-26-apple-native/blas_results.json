@@ -1,0 +1,235 @@
+{
+  "score_parity": {
+    "mae": 3.1833047842155793e-07,
+    "max": 4.0531158447265625e-06,
+    "exact_rank": 0.977,
+    "top1": 1.0
+  },
+  "rows": [
+    {
+      "name": "native",
+      "p50_us": 392.835,
+      "p99_us": 742.74939,
+      "route_p50_us": 1.122,
+      "actual_recall": 0.9914000000000001,
+      "actual_codes": 0.6573097800000001,
+      "hit_parity": 1.0,
+      "code_parity": 1.0,
+      "native_paired_ratio": 1.0,
+      "native_paired_ratio_CI": [
+        1.0,
+        1.0
+      ],
+      "apple_simd_paired_ratio": 0.9572746158293561,
+      "apple_simd_paired_ratio_CI": [
+        0.9385639470791993,
+        0.975053192210221
+      ],
+      "apple_blas_paired_ratio": 0.6855736832200654,
+      "apple_blas_paired_ratio_CI": [
+        0.6733815823754046,
+        0.69433184090558
+      ]
+    },
+    {
+      "name": "apple",
+      "p50_us": 406.9365,
+      "p99_us": 865.7716699999999,
+      "route_p50_us": 88.6335,
+      "actual_recall": 0.9901,
+      "actual_codes": 0.58445458,
+      "hit_parity": 1.0,
+      "code_parity": 1.0,
+      "native_paired_ratio": 1.0446323634190138,
+      "native_paired_ratio_CI": [
+        1.025585073705805,
+        1.065457503692935
+      ],
+      "apple_simd_paired_ratio": 1.0,
+      "apple_simd_paired_ratio_CI": [
+        1.0,
+        1.0
+      ],
+      "apple_blas_paired_ratio": 0.7101521619273671,
+      "apple_blas_paired_ratio_CI": [
+        0.6977510668838178,
+        0.7226054412350226
+      ]
+    },
+    {
+      "name": "compact_old",
+      "p50_us": 359.18949999999995,
+      "p99_us": 772.11376,
+      "route_p50_us": 29.985,
+      "actual_recall": 0.9912666666666666,
+      "actual_codes": 0.6015071,
+      "hit_parity": 1.0,
+      "code_parity": 1.0,
+      "native_paired_ratio": 0.9297399966594456,
+      "native_paired_ratio_CI": [
+        0.9109547748708317,
+        0.9417716641019432
+      ],
+      "apple_simd_paired_ratio": 0.8775992040567617,
+      "apple_simd_paired_ratio_CI": [
+        0.8648730849256735,
+        0.887110083241399
+      ],
+      "apple_blas_paired_ratio": 0.6273552318361084,
+      "apple_blas_paired_ratio_CI": [
+        0.6162282436203109,
+        0.6361094040228972
+      ]
+    },
+    {
+      "name": "k8_old",
+      "p50_us": 595.2905000000001,
+      "p99_us": 1033.55658,
+      "route_p50_us": 239.17000000000002,
+      "actual_recall": 0.9913333333333333,
+      "actual_codes": 0.53516852,
+      "hit_parity": 0.998,
+      "code_parity": 0.922,
+      "native_paired_ratio": 1.5494925336646899,
+      "native_paired_ratio_CI": [
+        1.517509251791397,
+        1.5832141048502117
+      ],
+      "apple_simd_paired_ratio": 1.4568348528684916,
+      "apple_simd_paired_ratio_CI": [
+        1.431129589624939,
+        1.4990476383714235
+      ],
+      "apple_blas_paired_ratio": 1.0620365710728228,
+      "apple_blas_paired_ratio_CI": [
+        1.0383069172066874,
+        1.0821853052506154
+      ]
+    },
+    {
+      "name": "k1r32full0s0.65i8b1.0",
+      "p50_us": 361.4235,
+      "p99_us": 708.27028,
+      "route_p50_us": 38.438,
+      "actual_recall": 0.9897666666666667,
+      "actual_codes": 0.59298856,
+      "hit_parity": 1.0,
+      "code_parity": 1.0,
+      "native_paired_ratio": 0.9312212128595156,
+      "native_paired_ratio_CI": [
+        0.9106271893658653,
+        0.9576570021827314
+      ],
+      "apple_simd_paired_ratio": 0.8858842437736194,
+      "apple_simd_paired_ratio_CI": [
+        0.8702823853835271,
+        0.90265291662399
+      ],
+      "apple_blas_paired_ratio": 0.6399351062917389,
+      "apple_blas_paired_ratio_CI": [
+        0.6276693550398742,
+        0.6498916195422686
+      ]
+    },
+    {
+      "name": "k4r32full0s0.65i4b0.75",
+      "p50_us": 408.84000000000003,
+      "p99_us": 807.9195799999999,
+      "route_p50_us": 95.368,
+      "actual_recall": 0.9886666666666667,
+      "actual_codes": 0.5403618,
+      "hit_parity": 0.999,
+      "code_parity": 0.921,
+      "native_paired_ratio": 1.070213454468683,
+      "native_paired_ratio_CI": [
+        1.049881226881039,
+        1.0999222593739324
+      ],
+      "apple_simd_paired_ratio": 1.0187453933707045,
+      "apple_simd_paired_ratio_CI": [
+        0.995034386983787,
+        1.039241513503783
+      ],
+      "apple_blas_paired_ratio": 0.7221428246889339,
+      "apple_blas_paired_ratio_CI": [
+        0.7110953171388223,
+        0.7366810906079106
+      ]
+    },
+    {
+      "name": "k4r16full1s0.65i8b0.75",
+      "p50_us": 447.99350000000004,
+      "p99_us": 849.4288599999999,
+      "route_p50_us": 117.121,
+      "actual_recall": 0.9919,
+      "actual_codes": 0.59187198,
+      "hit_parity": 0.999,
+      "code_parity": 0.911,
+      "native_paired_ratio": 1.1754112439005755,
+      "native_paired_ratio_CI": [
+        1.151783405132601,
+        1.2013589422865887
+      ],
+      "apple_simd_paired_ratio": 1.1086660908892514,
+      "apple_simd_paired_ratio_CI": [
+        1.0818697792668601,
+        1.1367723512888557
+      ],
+      "apple_blas_paired_ratio": 0.8008534019003054,
+      "apple_blas_paired_ratio_CI": [
+        0.7904622046065828,
+        0.8111391378136684
+      ]
+    },
+    {
+      "name": "k8r16full1s0.65i4b1.0",
+      "p50_us": 495.545,
+      "p99_us": 924.64464,
+      "route_p50_us": 174.447,
+      "actual_recall": 0.9897666666666667,
+      "actual_codes": 0.5373720599999999,
+      "hit_parity": 0.998,
+      "code_parity": 0.932,
+      "native_paired_ratio": 1.304372587145283,
+      "native_paired_ratio_CI": [
+        1.2867853432652745,
+        1.3348015166253502
+      ],
+      "apple_simd_paired_ratio": 1.2532101815127925,
+      "apple_simd_paired_ratio_CI": [
+        1.2331771304379968,
+        1.2786262276163485
+      ],
+      "apple_blas_paired_ratio": 0.8991561317915613,
+      "apple_blas_paired_ratio_CI": [
+        0.8883026289069319,
+        0.9097761942097601
+      ]
+    },
+    {
+      "name": "apple_blas",
+      "p50_us": 563.7429999999999,
+      "p99_us": 1000.28188,
+      "route_p50_us": 214.142,
+      "actual_recall": 0.9901,
+      "actual_codes": 0.58445458,
+      "hit_parity": 1.0,
+      "code_parity": 1.0,
+      "native_paired_ratio": 1.4586324610885355,
+      "native_paired_ratio_CI": [
+        1.4402335327101756,
+        1.4850429659420934
+      ],
+      "apple_simd_paired_ratio": 1.4081491899165528,
+      "apple_simd_paired_ratio_CI": [
+        1.3838812251013262,
+        1.4331758831731432
+      ],
+      "apple_blas_paired_ratio": 1.0,
+      "apple_blas_paired_ratio_CI": [
+        1.0,
+        1.0
+      ]
+    }
+  ]
+}

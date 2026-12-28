@@ -1,0 +1,608 @@
+{
+  "apple_score_parity": {
+    "mae": 3.15998789801597e-07,
+    "max": 3.6954879760742188e-06,
+    "exact_ranks": 0.979,
+    "top1": 1.0
+  },
+  "0.98": [
+    {
+      "name": "native",
+      "budget": 160,
+      "recall": 0.9801666666666667,
+      "codes": 0.54751398,
+      "rerank": 1859.199,
+      "tail_lt90": 0.017
+    },
+    {
+      "name": "apple",
+      "budget": 128,
+      "recall": 0.9822333333333333,
+      "codes": 0.48082482000000004,
+      "rerank": 1488.635,
+      "tail_lt90": 0.018
+    },
+    {
+      "name": "compact_old",
+      "budget": 144,
+      "recall": 0.9831666666666667,
+      "codes": 0.49563638,
+      "rerank": 1558.252,
+      "tail_lt90": 0.01
+    },
+    {
+      "name": "k8_old",
+      "budget": 128,
+      "recall": 0.983,
+      "codes": 0.43143768,
+      "rerank": 1422.798,
+      "tail_lt90": 0.012
+    },
+    {
+      "name": "k1r32full0s0.65i8b1.0",
+      "budget": 144,
+      "recall": 0.9808666666666667,
+      "codes": 0.48857846,
+      "rerank": 1516.977,
+      "tail_lt90": 0.014
+    },
+    {
+      "name": "k4r32full0s0.65i4b0.75",
+      "budget": 144,
+      "recall": 0.9841333333333334,
+      "codes": 0.4881543,
+      "rerank": 1534.409,
+      "tail_lt90": 0.012
+    },
+    {
+      "name": "k4r16full1s0.65i8b0.75",
+      "budget": 128,
+      "recall": 0.9783000000000001,
+      "codes": 0.43405160000000004,
+      "rerank": 1479.08,
+      "tail_lt90": 0.021
+    },
+    {
+      "name": "k8r16full1s0.65i4b1.0",
+      "budget": 128,
+      "recall": 0.9808,
+      "codes": 0.43315010000000004,
+      "rerank": 1439.795,
+      "tail_lt90": 0.018
+    }
+  ],
+  "0.99": [
+    {
+      "name": "native",
+      "budget": 192,
+      "recall": 0.9914000000000001,
+      "codes": 0.6573097800000001,
+      "rerank": 1947.87,
+      "tail_lt90": 0.005,
+      "native_recall_delta_ci_pp": [
+        0.0,
+        0.0
+      ],
+      "native_codes_delta_ci_pp": [
+        0.0,
+        0.0
+      ],
+      "apple_recall_delta_ci_pp": [
+        0.013333333333333334,
+        0.25
+      ],
+      "apple_codes_delta_ci_pp": [
+        7.2312445,
+        7.34020705
+      ]
+    },
+    {
+      "name": "apple",
+      "budget": 160,
+      "recall": 0.9901,
+      "codes": 0.58445458,
+      "rerank": 1582.113,
+      "tail_lt90": 0.006,
+      "native_recall_delta_ci_pp": [
+        -0.25,
+        -0.013333333333333334
+      ],
+      "native_codes_delta_ci_pp": [
+        -7.34020705,
+        -7.2312445
+      ],
+      "apple_recall_delta_ci_pp": [
+        0.0,
+        0.0
+      ],
+      "apple_codes_delta_ci_pp": [
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "compact_old",
+      "budget": 176,
+      "recall": 0.9912666666666666,
+      "codes": 0.6015071,
+      "rerank": 1640.98,
+      "tail_lt90": 0.003,
+      "native_recall_delta_ci_pp": [
+        -0.10333333333333333,
+        0.08
+      ],
+      "native_codes_delta_ci_pp": [
+        -5.6501757,
+        -5.512363700000001
+      ],
+      "apple_recall_delta_ci_pp": [
+        0.0033333333333333335,
+        0.23008333333333217
+      ],
+      "apple_codes_delta_ci_pp": [
+        1.62049625,
+        1.7860866
+      ]
+    },
+    {
+      "name": "k8_old",
+      "budget": 160,
+      "recall": 0.9913333333333333,
+      "codes": 0.53581104,
+      "rerank": 1521.832,
+      "tail_lt90": 0.002,
+      "native_recall_delta_ci_pp": [
+        -0.13,
+        0.11666666666666668
+      ],
+      "native_codes_delta_ci_pp": [
+        -12.246149550000002,
+        -12.053687649999999
+      ],
+      "apple_recall_delta_ci_pp": [
+        -0.0033333333333333335,
+        0.2533333333333333
+      ],
+      "apple_codes_delta_ci_pp": [
+        -4.9667209,
+        -4.7634969499999995
+      ]
+    },
+    {
+      "name": "k1r32full0s0.65i8b1.0",
+      "budget": 176,
+      "recall": 0.9897666666666667,
+      "codes": 0.59298856,
+      "rerank": 1600.897,
+      "tail_lt90": 0.003,
+      "native_recall_delta_ci_pp": [
+        -0.27,
+        -0.05333333333333334
+      ],
+      "native_codes_delta_ci_pp": [
+        -6.537019700000001,
+        -6.3298505
+      ],
+      "apple_recall_delta_ci_pp": [
+        -0.15,
+        0.08666666666666667
+      ],
+      "apple_codes_delta_ci_pp": [
+        0.7458863,
+        0.9578816
+      ]
+    },
+    {
+      "name": "k4r32full0s0.65i4b0.75",
+      "budget": 160,
+      "recall": 0.9886333333333333,
+      "codes": 0.54072368,
+      "rerank": 1579.4,
+      "tail_lt90": 0.006,
+      "native_recall_delta_ci_pp": [
+        -0.38666666666666666,
+        -0.16666666666666669
+      ],
+      "native_codes_delta_ci_pp": [
+        -11.735648800000002,
+        -11.58160015
+      ],
+      "apple_recall_delta_ci_pp": [
+        -0.26,
+        -0.02666666666666667
+      ],
+      "apple_codes_delta_ci_pp": [
+        -4.457496450000001,
+        -4.29089945
+      ]
+    },
+    {
+      "name": "k4r16full1s0.65i8b0.75",
+      "budget": 176,
+      "recall": 0.9918666666666667,
+      "codes": 0.59230512,
+      "rerank": 1615.368,
+      "tail_lt90": 0.004,
+      "native_recall_delta_ci_pp": [
+        -0.05333333333333334,
+        0.14666666666666667
+      ],
+      "native_codes_delta_ci_pp": [
+        -6.576576600000001,
+        -6.428396050000001
+      ],
+      "apple_recall_delta_ci_pp": [
+        0.06666666666666667,
+        0.29333333333333333
+      ],
+      "apple_codes_delta_ci_pp": [
+        0.7017808,
+        0.8664400999999998
+      ]
+    },
+    {
+      "name": "k8r16full1s0.65i4b1.0",
+      "budget": 160,
+      "recall": 0.9897666666666667,
+      "codes": 0.53791954,
+      "rerank": 1537.308,
+      "tail_lt90": 0.001,
+      "native_recall_delta_ci_pp": [
+        -0.2866666666666666,
+        -0.04
+      ],
+      "native_codes_delta_ci_pp": [
+        -12.02270435,
+        -11.85329785
+      ],
+      "apple_recall_delta_ci_pp": [
+        -0.15666666666666668,
+        0.09
+      ],
+      "apple_codes_delta_ci_pp": [
+        -4.746662049999999,
+        -4.5643294
+      ]
+    }
+  ],
+  "timing_run1.csv": [
+    {
+      "name": "native",
+      "p50_us": 398.605,
+      "p99_us": 799.8808300000001,
+      "route_p50_us": 0.911,
+      "actual_recall": 0.9914000000000001,
+      "actual_codes": 0.6573097800000001,
+      "parity_hits": 1.0,
+      "parity_codes": 1.0,
+      "parity_rerank": 1.0,
+      "native_median_pair_ratio": 1.0,
+      "native_ratio_ci": [
+        1.0,
+        1.0
+      ],
+      "apple_median_pair_ratio": 0.8414228789605032,
+      "apple_ratio_ci": [
+        0.8316391070464221,
+        0.852408494336574
+      ]
+    },
+    {
+      "name": "apple",
+      "p50_us": 467.63300000000004,
+      "p99_us": 962.6294299999997,
+      "route_p50_us": 118.178,
+      "actual_recall": 0.9901,
+      "actual_codes": 0.58445458,
+      "parity_hits": 1.0,
+      "parity_codes": 1.0,
+      "parity_rerank": 1.0,
+      "native_median_pair_ratio": 1.188463048733391,
+      "native_ratio_ci": [
+        1.17314645107836,
+        1.2024446623883573
+      ],
+      "apple_median_pair_ratio": 1.0,
+      "apple_ratio_ci": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "name": "compact_old",
+      "p50_us": 365.7555,
+      "p99_us": 827.4041499999996,
+      "route_p50_us": 31.227,
+      "actual_recall": 0.9912666666666666,
+      "actual_codes": 0.6015071,
+      "parity_hits": 1.0,
+      "parity_codes": 1.0,
+      "parity_rerank": 1.0,
+      "native_median_pair_ratio": 0.9283405050517701,
+      "native_ratio_ci": [
+        0.9099149837745057,
+        0.9520970747126887
+      ],
+      "apple_median_pair_ratio": 0.7631104841576881,
+      "apple_ratio_ci": [
+        0.7518147328296059,
+        0.7815370202145676
+      ]
+    },
+    {
+      "name": "k8_old",
+      "p50_us": 630.7935,
+      "p99_us": 1119.9696199999998,
+      "route_p50_us": 264.3525,
+      "actual_recall": 0.9913333333333333,
+      "actual_codes": 0.53516852,
+      "parity_hits": 0.998,
+      "parity_codes": 0.922,
+      "parity_rerank": 0.946,
+      "native_median_pair_ratio": 1.6400259161622952,
+      "native_ratio_ci": [
+        1.600757593333516,
+        1.6687642388496322
+      ],
+      "apple_median_pair_ratio": 1.3688652754178035,
+      "apple_ratio_ci": [
+        1.3363829585606564,
+        1.3903402865921728
+      ]
+    },
+    {
+      "name": "k1r32full0s0.65i8b1.0",
+      "p50_us": 363.016,
+      "p99_us": 780.4633399999999,
+      "route_p50_us": 39.259,
+      "actual_recall": 0.9897666666666667,
+      "actual_codes": 0.59298856,
+      "parity_hits": 1.0,
+      "parity_codes": 1.0,
+      "parity_rerank": 1.0,
+      "native_median_pair_ratio": 0.9296408452712064,
+      "native_ratio_ci": [
+        0.9092003815262373,
+        0.9497181902850591
+      ],
+      "apple_median_pair_ratio": 0.7652493186054312,
+      "apple_ratio_ci": [
+        0.753701717693354,
+        0.7794739682936853
+      ]
+    },
+    {
+      "name": "k4r32full0s0.65i4b0.75",
+      "p50_us": 407.8935,
+      "p99_us": 823.7703599999996,
+      "route_p50_us": 92.159,
+      "actual_recall": 0.9886666666666667,
+      "actual_codes": 0.5403618,
+      "parity_hits": 0.999,
+      "parity_codes": 0.921,
+      "parity_rerank": 0.943,
+      "native_median_pair_ratio": 1.0714926287878628,
+      "native_ratio_ci": [
+        1.053305028538621,
+        1.0906116990497254
+      ],
+      "apple_median_pair_ratio": 0.8753561103515466,
+      "apple_ratio_ci": [
+        0.8576309679717751,
+        0.8898385688625263
+      ]
+    },
+    {
+      "name": "k4r16full1s0.65i8b0.75",
+      "p50_us": 460.6775,
+      "p99_us": 951.58655,
+      "route_p50_us": 119.64,
+      "actual_recall": 0.9919,
+      "actual_codes": 0.59187198,
+      "parity_hits": 0.999,
+      "parity_codes": 0.911,
+      "parity_rerank": 0.942,
+      "native_median_pair_ratio": 1.2134869940125723,
+      "native_ratio_ci": [
+        1.182644517895826,
+        1.2387012358494416
+      ],
+      "apple_median_pair_ratio": 0.996818329730719,
+      "apple_ratio_ci": [
+        0.978974428211357,
+        1.0210544384652671
+      ]
+    },
+    {
+      "name": "k8r16full1s0.65i4b1.0",
+      "p50_us": 508.5045,
+      "p99_us": 1006.31313,
+      "route_p50_us": 178.438,
+      "actual_recall": 0.9897666666666667,
+      "actual_codes": 0.5373720599999999,
+      "parity_hits": 0.998,
+      "parity_codes": 0.932,
+      "parity_rerank": 0.949,
+      "native_median_pair_ratio": 1.3267243138779787,
+      "native_ratio_ci": [
+        1.3031372749069021,
+        1.3529338697754456
+      ],
+      "apple_median_pair_ratio": 1.1030979074219454,
+      "apple_ratio_ci": [
+        1.084804088419477,
+        1.122593300541543
+      ]
+    }
+  ],
+  "timing_run2.csv": [
+    {
+      "name": "native",
+      "p50_us": 361.303,
+      "p99_us": 678.5860499999999,
+      "route_p50_us": 0.931,
+      "actual_recall": 0.9914000000000001,
+      "actual_codes": 0.6573097800000001,
+      "parity_hits": 1.0,
+      "parity_codes": 1.0,
+      "parity_rerank": 1.0,
+      "native_median_pair_ratio": 1.0,
+      "native_ratio_ci": [
+        1.0,
+        1.0
+      ],
+      "apple_median_pair_ratio": 0.8144146882822316,
+      "apple_ratio_ci": [
+        0.8029211054305498,
+        0.8295734573751259
+      ]
+    },
+    {
+      "name": "apple",
+      "p50_us": 429.26099999999997,
+      "p99_us": 808.5326899999999,
+      "route_p50_us": 121.26750000000001,
+      "actual_recall": 0.9901,
+      "actual_codes": 0.58445458,
+      "parity_hits": 1.0,
+      "parity_codes": 1.0,
+      "parity_rerank": 1.0,
+      "native_median_pair_ratio": 1.2278756954449657,
+      "native_ratio_ci": [
+        1.205443310791647,
+        1.2454529881720473
+      ],
+      "apple_median_pair_ratio": 1.0,
+      "apple_ratio_ci": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "name": "compact_old",
+      "p50_us": 336.937,
+      "p99_us": 647.6742399999999,
+      "route_p50_us": 31.116500000000002,
+      "actual_recall": 0.9912666666666666,
+      "actual_codes": 0.6015071,
+      "parity_hits": 1.0,
+      "parity_codes": 1.0,
+      "parity_rerank": 1.0,
+      "native_median_pair_ratio": 0.9449679526498778,
+      "native_ratio_ci": [
+        0.9322289887749129,
+        0.9632794525396733
+      ],
+      "apple_median_pair_ratio": 0.764429926674107,
+      "apple_ratio_ci": [
+        0.7547291224163205,
+        0.7719941079956176
+      ]
+    },
+    {
+      "name": "k8_old",
+      "p50_us": 567.0025,
+      "p99_us": 914.24867,
+      "route_p50_us": 259.06,
+      "actual_recall": 0.9913333333333333,
+      "actual_codes": 0.53516852,
+      "parity_hits": 0.998,
+      "parity_codes": 0.922,
+      "parity_rerank": 0.946,
+      "native_median_pair_ratio": 1.6307397728013218,
+      "native_ratio_ci": [
+        1.601896819126615,
+        1.655627743586506
+      ],
+      "apple_median_pair_ratio": 1.3319745775503495,
+      "apple_ratio_ci": [
+        1.3159416570259244,
+        1.35205173281556
+      ]
+    },
+    {
+      "name": "k1r32full0s0.65i8b1.0",
+      "p50_us": 335.67,
+      "p99_us": 616.1459399999999,
+      "route_p50_us": 40.1755,
+      "actual_recall": 0.9897666666666667,
+      "actual_codes": 0.59298856,
+      "parity_hits": 1.0,
+      "parity_codes": 1.0,
+      "parity_rerank": 1.0,
+      "native_median_pair_ratio": 0.9512660991611228,
+      "native_ratio_ci": [
+        0.9390121792636905,
+        0.9668460780350425
+      ],
+      "apple_median_pair_ratio": 0.7671706552572866,
+      "apple_ratio_ci": [
+        0.7555675070891931,
+        0.7845630766701055
+      ]
+    },
+    {
+      "name": "k4r32full0s0.65i4b0.75",
+      "p50_us": 374.26250000000005,
+      "p99_us": 650.88942,
+      "route_p50_us": 88.323,
+      "actual_recall": 0.9886666666666667,
+      "actual_codes": 0.5403618,
+      "parity_hits": 0.999,
+      "parity_codes": 0.921,
+      "parity_rerank": 0.943,
+      "native_median_pair_ratio": 1.074425790175944,
+      "native_ratio_ci": [
+        1.0563054178605595,
+        1.0945954728640435
+      ],
+      "apple_median_pair_ratio": 0.8700305999647795,
+      "apple_ratio_ci": [
+        0.8567334684716412,
+        0.8849064560973203
+      ]
+    },
+    {
+      "name": "k4r16full1s0.65i8b0.75",
+      "p50_us": 412.405,
+      "p99_us": 792.9540299999999,
+      "route_p50_us": 109.4045,
+      "actual_recall": 0.9919,
+      "actual_codes": 0.59187198,
+      "parity_hits": 0.999,
+      "parity_codes": 0.911,
+      "parity_rerank": 0.942,
+      "native_median_pair_ratio": 1.191480380428945,
+      "native_ratio_ci": [
+        1.1745325210846613,
+        1.2086739000529365
+      ],
+      "apple_median_pair_ratio": 0.9630392233206289,
+      "apple_ratio_ci": [
+        0.9522731979247729,
+        0.9817805828159394
+      ]
+    },
+    {
+      "name": "k8r16full1s0.65i4b1.0",
+      "p50_us": 467.0325,
+      "p99_us": 792.67036,
+      "route_p50_us": 172.499,
+      "actual_recall": 0.9897666666666667,
+      "actual_codes": 0.5373720599999999,
+      "parity_hits": 0.998,
+      "parity_codes": 0.932,
+      "parity_rerank": 0.949,
+      "native_median_pair_ratio": 1.335429639115494,
+      "native_ratio_ci": [
+        1.3092628722844033,
+        1.3565364282109993
+      ],
+      "apple_median_pair_ratio": 1.095091601186599,
+      "apple_ratio_ci": [
+        1.0793682477107711,
+        1.109612403587953
+      ]
+    }
+  ]
+}

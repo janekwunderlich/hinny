@@ -1,0 +1,213 @@
+heldout 0.98 {
+  "native": {
+    "budget": 216,
+    "recall": 0.9826333333333334,
+    "codes": 0.70638206,
+    "rerank": 0.0996999,
+    "below90": 0.011,
+    "all30": 0.652
+  },
+  "apple_score": {
+    "budget": 216,
+    "recall": 0.983,
+    "codes": 0.74692454,
+    "rerank": 0.10397569999999999,
+    "below90": 0.005,
+    "all30": 0.663
+  },
+  "apple_grad": {
+    "budget": 216,
+    "recall": 0.9855333333333333,
+    "codes": 0.75809444,
+    "rerank": 0.10458768,
+    "below90": 0.005,
+    "all30": 0.687
+  },
+  "compact": {
+    "budget": 216,
+    "recall": 0.9839333333333333,
+    "codes": 0.7243467600000001,
+    "rerank": 0.10110866,
+    "below90": 0.01,
+    "all30": 0.666
+  },
+  "mixture4": {
+    "budget": 208,
+    "recall": 0.9846333333333334,
+    "codes": 0.7011011599999999,
+    "rerank": 0.09833838,
+    "below90": 0.006,
+    "all30": 0.68
+  },
+  "witness16": {
+    "budget": 264,
+    "recall": 0.9833333333333333,
+    "codes": 0.85184348,
+    "rerank": 0.11355366,
+    "below90": 0.013,
+    "all30": 0.666
+  }
+}
+heldout 0.99 {
+  "native": {
+    "budget": 248,
+    "recall": 0.993,
+    "codes": 0.8095233000000001,
+    "rerank": 0.10668540000000001,
+    "below90": 0.0,
+    "all30": 0.826
+  },
+  "apple_score": {
+    "budget": 248,
+    "recall": 0.9920333333333333,
+    "codes": 0.84075378,
+    "rerank": 0.11024621999999999,
+    "below90": 0.0,
+    "all30": 0.808
+  },
+  "apple_grad": {
+    "budget": 240,
+    "recall": 0.9924,
+    "codes": 0.8283346,
+    "rerank": 0.10919842,
+    "below90": 0.0,
+    "all30": 0.813
+  },
+  "compact": {
+    "budget": 240,
+    "recall": 0.9913666666666666,
+    "codes": 0.7998255599999999,
+    "rerank": 0.10605208,
+    "below90": 0.0,
+    "all30": 0.8
+  },
+  "mixture4": {
+    "budget": 232,
+    "recall": 0.9919333333333333,
+    "codes": 0.77801082,
+    "rerank": 0.1036226,
+    "below90": 0.001,
+    "all30": 0.795
+  },
+  "witness16": {
+    "budget": 288,
+    "recall": 0.9935333333333334,
+    "codes": 0.92418832,
+    "rerank": 0.11847718,
+    "below90": 0.001,
+    "all30": 0.841
+  }
+}
+Apple port score max score error 4.172325e-07 top1 1.0 full rank agreement 0.988
+score actual parity 1 {'hits': 0, 'scanned': 0, 'reranked': 1}
+score actual parity 2 {'hits': 0, 'scanned': 0, 'reranked': 1}
+score actual parity 3 {'hits': 0, 'scanned': 0, 'reranked': 1}
+Apple port grad max score error 5.066395e-07 top1 1.0 full rank agreement 0.98
+grad actual parity 1 {'hits': 0, 'scanned': 0, 'reranked': 2}
+grad actual parity 2 {'hits': 0, 'scanned': 0, 'reranked': 2}
+grad actual parity 3 {'hits': 0, 'scanned': 0, 'reranked': 2}
+apple_score vs native paired recall delta/95% -0.0009666666666666668 [-0.0021  0.0002] code delta/95% 0.03123048 [0.03068727 0.03180306]
+apple_grad vs native paired recall delta/95% -0.0005999999999999998 [-0.00163333  0.00050083] code delta/95% 0.018811300000000003 [0.01828074 0.01937863]
+compact vs native paired recall delta/95% -0.0016333333333333332 [-0.0025     -0.00076667] code delta/95% -0.00969774 [-0.01016279 -0.00922127]
+mixture4 vs native paired recall delta/95% -0.001066666666666667 [-0.0019     -0.00023333] code delta/95% -0.031512479999999995 [-0.03217578 -0.03083222]
+witness16 vs native paired recall delta/95% 0.0005333333333333333 [-0.0007  0.0018] code delta/95% 0.11466501999999999 [0.11401779 0.11530847]
+timing_run1.csv native output different per query {'hits': 0, 'scanned': 0, 'reranked': 0}
+timing_run1.csv apple_score output different per query {'hits': 0, 'scanned': 0, 'reranked': 1}
+timing_run1.csv apple_grad output different per query {'hits': 0, 'scanned': 0, 'reranked': 2}
+timing_run1.csv compact output different per query {'hits': 0, 'scanned': 0, 'reranked': 1}
+timing_run1.csv mixture4 output different per query {'hits': 0, 'scanned': 18, 'reranked': 1}
+timing_run1.csv witness16 output different per query {'hits': 0, 'scanned': 0, 'reranked': 3}
+timing_run1.csv {
+  "native": {
+    "p50": 654.912,
+    "p99": 1299.14498,
+    "route_p50": 1.051,
+    "recall": 0.993,
+    "codes": 0.8095233000000001
+  },
+  "apple_score": {
+    "p50": 855.5935,
+    "p99": 1543.5484299999998,
+    "route_p50": 124.078,
+    "recall": 0.9920333333333333,
+    "codes": 0.84075378
+  },
+  "apple_grad": {
+    "p50": 834.7570000000001,
+    "p99": 1484.7627499999999,
+    "route_p50": 116.041,
+    "recall": 0.9924,
+    "codes": 0.8283346
+  },
+  "compact": {
+    "p50": 685.6724999999999,
+    "p99": 1435.1804,
+    "route_p50": 36.574,
+    "recall": 0.9913666666666666,
+    "codes": 0.7998255599999999
+  },
+  "mixture4": {
+    "p50": 739.667,
+    "p99": 1487.93069,
+    "route_p50": 110.038,
+    "recall": 0.9919333333333333,
+    "codes": 0.77796652
+  },
+  "witness16": {
+    "p50": 1159.9975,
+    "p99": 1943.8802199999998,
+    "route_p50": 254.646,
+    "recall": 0.9935333333333334,
+    "codes": 0.92418832
+  }
+}
+timing_run2.csv native output different per query {'hits': 0, 'scanned': 0, 'reranked': 0}
+timing_run2.csv apple_score output different per query {'hits': 0, 'scanned': 0, 'reranked': 1}
+timing_run2.csv apple_grad output different per query {'hits': 0, 'scanned': 0, 'reranked': 2}
+timing_run2.csv compact output different per query {'hits': 0, 'scanned': 0, 'reranked': 1}
+timing_run2.csv mixture4 output different per query {'hits': 0, 'scanned': 18, 'reranked': 1}
+timing_run2.csv witness16 output different per query {'hits': 0, 'scanned': 0, 'reranked': 3}
+timing_run2.csv {
+  "native": {
+    "p50": 654.742,
+    "p99": 1233.7802,
+    "route_p50": 1.111,
+    "recall": 0.993,
+    "codes": 0.8095233000000001
+  },
+  "apple_score": {
+    "p50": 838.0575,
+    "p99": 1521.6737,
+    "route_p50": 125.4805,
+    "recall": 0.9920333333333333,
+    "codes": 0.84075378
+  },
+  "apple_grad": {
+    "p50": 826.154,
+    "p99": 1468.0782199999999,
+    "route_p50": 114.87,
+    "recall": 0.9924,
+    "codes": 0.8283346
+  },
+  "compact": {
+    "p50": 693.108,
+    "p99": 1266.60487,
+    "route_p50": 36.414,
+    "recall": 0.9913666666666666,
+    "codes": 0.7998255599999999
+  },
+  "mixture4": {
+    "p50": 732.5715,
+    "p99": 1331.68534,
+    "route_p50": 111.4445,
+    "recall": 0.9919333333333333,
+    "codes": 0.77796652
+  },
+  "witness16": {
+    "p50": 1113.289,
+    "p99": 1798.0304299999998,
+    "route_p50": 219.925,
+    "recall": 0.9935333333333334,
+    "codes": 0.92418832
+  }
+}

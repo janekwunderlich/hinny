@@ -1,0 +1,213 @@
+{
+  "names": [
+    "native",
+    "apple",
+    "k1r0s1.0i4b0.75",
+    "k1r8s0.65i8b0.75",
+    "k4r2s0.65i4b0.75",
+    "k4r8s0.65i8b0.75",
+    "k8r8s0.65i4b1.0"
+  ],
+  "selected": [
+    {
+      "name": "k1r0s1.0i4b0.75",
+      "K": 1,
+      "r": 0,
+      "scale": 1.0,
+      "steps": 4,
+      "blend": 0.75,
+      "curve": [
+        0.952066668095657,
+        0.9894666680250627,
+        0.9944666679929786
+      ],
+      "score": 0.9786666680378994
+    },
+    {
+      "name": "k1r8s0.65i8b0.75",
+      "K": 1,
+      "r": 8,
+      "scale": 0.65,
+      "steps": 8,
+      "blend": 0.75,
+      "curve": [
+        0.9568666680236038,
+        0.9912000013232387,
+        0.9958666679886636
+      ],
+      "score": 0.9813111124451687
+    },
+    {
+      "name": "k4r2s0.65i4b0.75",
+      "K": 4,
+      "r": 2,
+      "scale": 0.65,
+      "steps": 4,
+      "blend": 0.75,
+      "curve": [
+        0.9579333346468862,
+        0.9913333346602818,
+        0.9956666680007087
+      ],
+      "score": 0.9816444457692922
+    },
+    {
+      "name": "k4r8s0.65i8b0.75",
+      "K": 4,
+      "r": 8,
+      "scale": 0.65,
+      "steps": 8,
+      "blend": 0.75,
+      "curve": [
+        0.9614000013225712,
+        0.992800001322773,
+        0.996333334662936
+      ],
+      "score": 0.9835111124360933
+    },
+    {
+      "name": "k8r8s0.65i4b1.0",
+      "K": 8,
+      "r": 8,
+      "scale": 0.65,
+      "steps": 4,
+      "blend": 1.0,
+      "curve": [
+        0.9629333346116512,
+        0.9934666679977905,
+        0.9968000013472357
+      ],
+      "score": 0.9844000013188925
+    }
+  ],
+  "budgets": [
+    128,
+    144,
+    160,
+    176,
+    192
+  ],
+  "targets": {
+    "0.98": [
+      {
+        "name": "native",
+        "budget": 160,
+        "recall": 0.9809333333333333,
+        "codes": 0.5481088
+      },
+      {
+        "name": "apple",
+        "budget": 128,
+        "recall": 0.9826666666666667,
+        "codes": 0.48102444000000005
+      },
+      {
+        "name": "k1r0s1.0i4b0.75",
+        "budget": 144,
+        "recall": 0.9855333333333333,
+        "codes": 0.49668992
+      },
+      {
+        "name": "k1r8s0.65i8b0.75",
+        "budget": 128,
+        "recall": 0.9813333333333334,
+        "codes": 0.43681144
+      },
+      {
+        "name": "k4r2s0.65i4b0.75",
+        "budget": 128,
+        "recall": 0.9827333333333333,
+        "codes": 0.44013796
+      },
+      {
+        "name": "k4r8s0.65i8b0.75",
+        "budget": 128,
+        "recall": 0.9842,
+        "codes": 0.43414904000000004
+      },
+      {
+        "name": "k8r8s0.65i4b1.0",
+        "budget": 128,
+        "recall": 0.985,
+        "codes": 0.43176048
+      }
+    ],
+    "0.99": [
+      {
+        "name": "native",
+        "budget": 192,
+        "recall": 0.9924666666666667,
+        "codes": 0.65782156
+      },
+      {
+        "name": "apple",
+        "budget": 160,
+        "recall": 0.9905333333333334,
+        "codes": 0.58501276
+      },
+      {
+        "name": "k1r0s1.0i4b0.75",
+        "budget": 176,
+        "recall": 0.9922,
+        "codes": 0.60234404
+      },
+      {
+        "name": "k1r8s0.65i8b0.75",
+        "budget": 160,
+        "recall": 0.9911333333333334,
+        "codes": 0.5417674
+      },
+      {
+        "name": "k4r2s0.65i4b0.75",
+        "budget": 160,
+        "recall": 0.9916,
+        "codes": 0.54553204
+      },
+      {
+        "name": "k4r8s0.65i8b0.75",
+        "budget": 160,
+        "recall": 0.9922,
+        "codes": 0.53899144
+      },
+      {
+        "name": "k8r8s0.65i4b1.0",
+        "budget": 160,
+        "recall": 0.9928,
+        "codes": 0.5362616
+      }
+    ]
+  },
+  "hashes": {
+    "x.bin": "9e56e938b51d628e6245c11c1bc545450285a7f77da50344022a3656fcc99989",
+    "qnew.bin": "3805e9d3d751f7ae31aab729e4cbc84f2e539a0542f5830f0019fbe8f39f07d0",
+    "qval.bin": "9de812da98f90394b8c0f5e5391fdb8edd05b9f45b7065ad141fffb21f2857e9",
+    "new_ids.npy": "ef10771c82552d87c24c12c560b20940a794849fa7825b5f9049e598058ab27d",
+    "split.npz": "d2d8f245197cfd0ab7d2836f8cdcb556fd3617b4d42668d7dfce4c49e1563182",
+    "fresh_ids.npy": "887ae441f81726c69f1b05d3e3baf587ce3ec15008c8335879aa8d0094ce77bb",
+    "qfresh.bin": "d8ee05c8929a03bf3bd78046f85008f19c17d42c8ebc1277c7c35c9ba588421b",
+    "offsets.bin": "098d27534384d4b0c634874baa4d9d32f0a7497cec37578b41ccafdf59641015",
+    "docs.bin": "6f46d03969cab40952df1f761e0e3cc6b0496983742975bb6ed3a30dfd683340",
+    "fast.py": "9ec05476432d74759fb51acb612261a334f49d9314f629879598f7d0aa14adb0",
+    "harness.rs": "5c50a236403b943542de3f6b0732a8963476624cff1cbc2479b826ecfb7ba6d9",
+    "timing_harness.rs": "7086ae4cd54d74bc80dc9b4e2c0ddb9f7d797815825bfb7612c690c317dc2b8d",
+    "timing_patch.py": "cc9d742c3df3af194a6f251bc6942b501dadb4278296ae8904885c88608f254b",
+    "apple.py": "3911704985d410817d332f2447ff64f69334ad21fc33ddac8b8afe2b41b20642",
+    "apple_state.pkl": "3e451e1f3dd1fa1906b48f45b77f18b73a5c10737bfff918aac33330cec0d85c",
+    "apple_val.bin": "fde9f872cf756dc12859a160139c5e6f30011acd1fdead665abf3aa3c05c04e4",
+    "native_val.bin": "1f1d0de24738e7cb55061bc4610fff7461e2f973c60d937158699f370605c4d3",
+    "screen.json": "25a942733e8a6078acd3bfdd862c6126ef8211b876b5c375f076d0686b3310a2",
+    "freeze.py": "a2ce84171c0b895d766f35910f1d3cbf077e151a2ed273e1c01a79c34ce98b21",
+    "scans_val.csv": "a2e94aa6ecd1f71b71043ad8d50bd9abbd434434a869af44c8d8fdbf2ce8c839",
+    "timing_budgets.txt": "2bb5153807cf492a5ed8d5bde190a16c1308c95c09fdd70aaca20088febb6abf",
+    "tail.bin": "fb6151d71849d28e593c475a72d9ee8f197a91497281780b77d0c094b80aeaa4",
+    "new.py": "c3dde99ec4e5c9b9c3444186b2af4003117a9870cdcc8109c077437d825b738c",
+    "sketch_1.npz": "33cd9380732adb337f31ca74a41097c9c802451e9d5b03dbc8c91a0a7eef6897",
+    "sketch_4.npz": "dae9da72d39de088a42afec278fe9e92676576dbf57b97eb36d1c4a15ddc8a30",
+    "sketch_8.npz": "762369cd6121440cd216bb7b3159280efe7f2b311dfba574074aeda92d71d012",
+    "fast_0.bin": "bda7f8e86aa23ddfae844039c344a1ce1395983a851695e07e3762a35d2bac4c",
+    "fast_1.bin": "d761225d64eb8e53f9e27498e8619ccf81f4178a6e55ac28b246eb00864741d6",
+    "fast_2.bin": "db38ed8e9f4a9749f17eb2ad886eb12a832f5baec85274b8a23cb4f2ff122107",
+    "fast_3.bin": "2a9e53db7217534d3fb6c7505ebaf0d6f01173ba1dd867196d9b6319139992f3",
+    "fast_4.bin": "66838d415ae9a33d8e5f6d255cc66ab8bf5d322a61d2d318dda4b4c0fe1b2858"
+  }
+}

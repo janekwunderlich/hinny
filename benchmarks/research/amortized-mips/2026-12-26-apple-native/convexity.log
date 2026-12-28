@@ -1,0 +1,27 @@
+f64 max score diff vs JAX 3.890231831560342e-06
+[
+  {
+    "name": "raw",
+    "max_gap": 0.222554182127094,
+    "positive_gt_1e4": 765516,
+    "pairs_with_violation": 2492,
+    "total": 790000,
+    "source_i": 71,
+    "source_j": 135,
+    "cluster": 283,
+    "left": 1.860939282223978,
+    "right": 1.6383851000968845
+  },
+  {
+    "name": "homogenized",
+    "max_gap": 0.0,
+    "positive_gt_1e4": 0,
+    "pairs_with_violation": 0,
+    "total": 790000,
+    "source_i": 413,
+    "source_j": 413,
+    "cluster": 0,
+    "left": 2.0032834776631847,
+    "right": 2.0032834776631847
+  }
+]

@@ -1,0 +1,4 @@
+score dev score MSE 0.0011716468 top1 list match 0.39
+score gradient MSE on 16 dev queries 0.0034769652411341667 sample estimate 0.0034777679290726926 var predicted 8.051861734172231e-08 var empirical 8.038808622399123e-08
+grad dev score MSE 0.0011190342 top1 list match 0.396
+grad gradient MSE on 16 dev queries 0.0033110070507973433 sample estimate 0.0033073503128410943 var predicted 7.323627723965083e-08 var empirical 7.112984236399598e-08

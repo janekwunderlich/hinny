@@ -1,0 +1,78 @@
+{
+  "0.98": [
+    {
+      "name": "native",
+      "budget": 216,
+      "recall": 0.9803333333333334,
+      "codes": 0.70639776
+    },
+    {
+      "name": "apple_score",
+      "budget": 216,
+      "recall": 0.9803333333333334,
+      "codes": 0.74713728
+    },
+    {
+      "name": "apple_grad",
+      "budget": 216,
+      "recall": 0.9832,
+      "codes": 0.75851752
+    },
+    {
+      "name": "compact",
+      "budget": 216,
+      "recall": 0.9822666666666666,
+      "codes": 0.7242339200000001
+    },
+    {
+      "name": "mixture4",
+      "budget": 208,
+      "recall": 0.9828666666666667,
+      "codes": 0.70073228
+    },
+    {
+      "name": "witness16",
+      "budget": 264,
+      "recall": 0.9815333333333334,
+      "codes": 0.8510846400000001
+    }
+  ],
+  "0.99": [
+    {
+      "name": "native",
+      "budget": 248,
+      "recall": 0.9924666666666667,
+      "codes": 0.80994276
+    },
+    {
+      "name": "apple_score",
+      "budget": 248,
+      "recall": 0.9918,
+      "codes": 0.8406712399999999
+    },
+    {
+      "name": "apple_grad",
+      "budget": 240,
+      "recall": 0.9922,
+      "codes": 0.82860856
+    },
+    {
+      "name": "compact",
+      "budget": 240,
+      "recall": 0.9914000000000001,
+      "codes": 0.7993575199999999
+    },
+    {
+      "name": "mixture4",
+      "budget": 232,
+      "recall": 0.9905333333333334,
+      "codes": 0.77818856
+    },
+    {
+      "name": "witness16",
+      "budget": 288,
+      "recall": 0.9931333333333333,
+      "codes": 0.9240178
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+[
+  {
+    "run": "timing_run1.csv",
+    "native_p50": 415.2745,
+    "compact_p50": 371.8895,
+    "native_p99": 988.0750299999996,
+    "compact_p99": 844.5831299999998,
+    "median_pair_ratio": 0.8818626157612623,
+    "ratio_ci": [
+      0.8710891632834586,
+      0.9000946864208533
+    ],
+    "faster_query_fraction": 0.694
+  },
+  {
+    "run": "timing_run2.csv",
+    "native_p50": 400.512,
+    "compact_p50": 348.524,
+    "native_p99": 890.7823099999995,
+    "compact_p99": 847.2608599999998,
+    "median_pair_ratio": 0.8893977626003975,
+    "ratio_ci": [
+      0.8746144446938203,
+      0.9074296325473514
+    ],
+    "faster_query_fraction": 0.699
+  }
+]

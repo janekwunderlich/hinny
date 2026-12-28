@@ -1,0 +1,11 @@
+list winner coverage by fitted witnesses 0.22223417721518987 median unique fit winner fraction 1.0
+top30 hit lists quantile [ 1.  2. 17. 25. 29.]
+native coverage at caps [0.75953 0.86753 0.94893] mean per-query all-30 row cost 0.53649488 top1 max list match 0.43
+apple-score coverage at caps [0.729   0.83447 0.93567] mean per-query all-30 row cost 0.5535488799999999 top1 max list match 0.39
+apple-grad coverage at caps [0.7298 0.8422 0.9388] mean per-query all-30 row cost 0.56510496 top1 max list match 0.396
+compact coverage at caps [0.765   0.86887 0.95133] mean per-query all-30 row cost 0.54026728 top1 max list match 0.426
+mixture4 coverage at caps [0.77967 0.87707 0.95633] mean per-query all-30 row cost 0.5255903599999999 top1 max list match 0.45
+witness16 coverage at caps [0.66047 0.77647 0.90033] mean per-query all-30 row cost 0.64346092 top1 max list match 0.308
+exact max coverage at caps [1. 1. 1.] mean per-query all-30 row cost 0.055889039999999994 top1 max list match 1.0
+oracle count coverage at caps [1. 1. 1.] mean per-query all-30 row cost 0.055889039999999994 top1 max list match 0.506
+oracle density coverage at caps [1. 1. 1.] mean per-query all-30 row cost 0.055889039999999994 top1 max list match 0.472

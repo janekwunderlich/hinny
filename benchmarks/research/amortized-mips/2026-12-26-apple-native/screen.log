@@ -1,0 +1,68 @@
+K 1 assignment count abs deviations 0 global trace fraction top32 0.24771143664874729
+done 1
+K 4 assignment count abs deviations 0 global trace fraction top32 0.24606119791491457
+done 4
+K 8 assignment count abs deviations 0 global trace fraction top32 0.24590510563078788
+done 8
+[
+  {
+    "name": "k1r32full0s0.65i8b1.0",
+    "K": 1,
+    "r": 32,
+    "full": false,
+    "scale": 0.65,
+    "steps": 8,
+    "blend": 1.0,
+    "curve": [
+      0.9498000013414459,
+      0.9875333346881283,
+      0.993600001328811
+    ],
+    "score": 0.9769777791194617
+  },
+  {
+    "name": "k4r32full0s0.65i4b0.75",
+    "K": 4,
+    "r": 32,
+    "full": false,
+    "scale": 0.65,
+    "steps": 4,
+    "blend": 0.75,
+    "curve": [
+      0.9557333346589469,
+      0.9906000013275538,
+      0.9950000013241235
+    ],
+    "score": 0.9804444457702081
+  },
+  {
+    "name": "k4r16full1s0.65i8b0.75",
+    "K": 4,
+    "r": 16,
+    "full": true,
+    "scale": 0.65,
+    "steps": 8,
+    "blend": 0.75,
+    "curve": [
+      0.9560000013193116,
+      0.990466668007678,
+      0.9953333346546471
+    ],
+    "score": 0.9806000013272124
+  },
+  {
+    "name": "k8r16full1s0.65i4b1.0",
+    "K": 8,
+    "r": 16,
+    "full": true,
+    "scale": 0.65,
+    "steps": 4,
+    "blend": 1.0,
+    "curve": [
+      0.9608666679884618,
+      0.9919333346740188,
+      0.9958666680029593
+    ],
+    "score": 0.9828888902218132
+  }
+]

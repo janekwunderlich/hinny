@@ -1,0 +1,4 @@
+n=50000, lists=316, split=val, queries=500
+native parity 8: 500 queries
+native parity 64: 500 queries
+native parity 316: 500 queries

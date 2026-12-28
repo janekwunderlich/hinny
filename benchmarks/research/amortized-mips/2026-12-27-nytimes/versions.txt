@@ -1,0 +1,12 @@
+numpy 2.3.5
+scipy 1.17.0
+sklearn 1.8.0
+jax 0.8.2
+flax 0.12.2
+optax 0.2.6
+orbax.checkpoint 0.11.33
+h5py 3.16.0
+e2fae7be0fccc3f9533363e36a9f6213cecd4e24
+2a2d4d3a0f47bdb8652eb86b57381ba8728bcfb9
+e241ec3d428909c9978e0af9e41cb440e14249dd
+rustc 1.101.0 (4fe83d837 2026-12-22)

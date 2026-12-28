@@ -1,0 +1,222 @@
+{
+  "names": [
+    "native",
+    "apple",
+    "compact_old",
+    "k8_old",
+    "k1r32full0s0.65i8b1.0",
+    "k4r32full0s0.65i4b0.75",
+    "k4r16full1s0.65i8b0.75",
+    "k8r16full1s0.65i4b1.0"
+  ],
+  "selected": [
+    {
+      "name": "k1r32full0s0.65i8b1.0",
+      "K": 1,
+      "r": 32,
+      "full": false,
+      "scale": 0.65,
+      "steps": 8,
+      "blend": 1.0,
+      "curve": [
+        0.9498000013414459,
+        0.9875333346881283,
+        0.993600001328811
+      ],
+      "score": 0.9769777791194617
+    },
+    {
+      "name": "k4r32full0s0.65i4b0.75",
+      "K": 4,
+      "r": 32,
+      "full": false,
+      "scale": 0.65,
+      "steps": 4,
+      "blend": 0.75,
+      "curve": [
+        0.9557333346589469,
+        0.9906000013275538,
+        0.9950000013241235
+      ],
+      "score": 0.9804444457702081
+    },
+    {
+      "name": "k4r16full1s0.65i8b0.75",
+      "K": 4,
+      "r": 16,
+      "full": true,
+      "scale": 0.65,
+      "steps": 8,
+      "blend": 0.75,
+      "curve": [
+        0.9560000013193116,
+        0.990466668007678,
+        0.9953333346546471
+      ],
+      "score": 0.9806000013272124
+    },
+    {
+      "name": "k8r16full1s0.65i4b1.0",
+      "K": 8,
+      "r": 16,
+      "full": true,
+      "scale": 0.65,
+      "steps": 4,
+      "blend": 1.0,
+      "curve": [
+        0.9608666679884618,
+        0.9919333346740188,
+        0.9958666680029593
+      ],
+      "score": 0.9828888902218132
+    }
+  ],
+  "budgets": [
+    128,
+    144,
+    160,
+    176,
+    192
+  ],
+  "targets": {
+    "0.98": [
+      {
+        "name": "native",
+        "budget": 160,
+        "recall": 0.9809333333333333,
+        "codes": 0.5481088
+      },
+      {
+        "name": "apple",
+        "budget": 128,
+        "recall": 0.9826666666666667,
+        "codes": 0.48102444000000005
+      },
+      {
+        "name": "compact_old",
+        "budget": 144,
+        "recall": 0.9855333333333333,
+        "codes": 0.49668992
+      },
+      {
+        "name": "k8_old",
+        "budget": 128,
+        "recall": 0.985,
+        "codes": 0.43176048
+      },
+      {
+        "name": "k1r32full0s0.65i8b1.0",
+        "budget": 144,
+        "recall": 0.9831333333333333,
+        "codes": 0.48950108
+      },
+      {
+        "name": "k4r32full0s0.65i4b0.75",
+        "budget": 144,
+        "recall": 0.9862666666666667,
+        "codes": 0.48816508000000003
+      },
+      {
+        "name": "k4r16full1s0.65i8b0.75",
+        "budget": 128,
+        "recall": 0.9804666666666667,
+        "codes": 0.43400375999999996
+      },
+      {
+        "name": "k8r16full1s0.65i4b1.0",
+        "budget": 128,
+        "recall": 0.9830666666666666,
+        "codes": 0.4330172
+      }
+    ],
+    "0.99": [
+      {
+        "name": "native",
+        "budget": 192,
+        "recall": 0.9924666666666667,
+        "codes": 0.65782156
+      },
+      {
+        "name": "apple",
+        "budget": 160,
+        "recall": 0.9905333333333334,
+        "codes": 0.58501276
+      },
+      {
+        "name": "compact_old",
+        "budget": 176,
+        "recall": 0.9922,
+        "codes": 0.60234404
+      },
+      {
+        "name": "k8_old",
+        "budget": 160,
+        "recall": 0.9928,
+        "codes": 0.5362616
+      },
+      {
+        "name": "k1r32full0s0.65i8b1.0",
+        "budget": 176,
+        "recall": 0.9913333333333333,
+        "codes": 0.59403892
+      },
+      {
+        "name": "k4r32full0s0.65i4b0.75",
+        "budget": 160,
+        "recall": 0.9905333333333334,
+        "codes": 0.54102372
+      },
+      {
+        "name": "k4r16full1s0.65i8b0.75",
+        "budget": 176,
+        "recall": 0.993,
+        "codes": 0.59226452
+      },
+      {
+        "name": "k8r16full1s0.65i4b1.0",
+        "budget": 160,
+        "recall": 0.9913333333333333,
+        "codes": 0.53799208
+      }
+    ]
+  },
+  "hashes": {
+    "x.bin": "9e56e938b51d628e6245c11c1bc545450285a7f77da50344022a3656fcc99989",
+    "qtoday.bin": "bcccec26a43f6fb37e2b6d4c5ebac27285097d3ed76379c974fb7d7eac8d3c9b",
+    "qval.bin": "9de812da98f90394b8c0f5e5391fdb8edd05b9f45b7065ad141fffb21f2857e9",
+    "today_ids.npy": "1bb0468f3ea15252453e8d2de42d8c85d73ce11a6f79ea7ba5a173532acc3b92",
+    "split.npz": "d2d8f245197cfd0ab7d2836f8cdcb556fd3617b4d42668d7dfce4c49e1563182",
+    "fresh_ids.npy": "887ae441f81726c69f1b05d3e3baf587ce3ec15008c8335879aa8d0094ce77bb",
+    "new_ids.npy": "ef10771c82552d87c24c12c560b20940a794849fa7825b5f9049e598058ab27d",
+    "offsets.bin": "098d27534384d4b0c634874baa4d9d32f0a7497cec37578b41ccafdf59641015",
+    "docs.bin": "6f46d03969cab40952df1f761e0e3cc6b0496983742975bb6ed3a30dfd683340",
+    "fast.py": "9ec05476432d74759fb51acb612261a334f49d9314f629879598f7d0aa14adb0",
+    "shared.py": "6d916b24e10d1c76b206e662b9e0d9297ae588a203a1bb718d9db71c2f02d2f1",
+    "harness.rs": "5c50a236403b943542de3f6b0732a8963476624cff1cbc2479b826ecfb7ba6d9",
+    "timed26.rs": "82a769da50af2694935bd96c497dd12c0deb8007c5f1864fc6c4f73e4e0bef43",
+    "patch26.py": "0f5be003b2e8e02e6f6a83721b31921d9f93f44a6d0baea74291c4e2d2097f63",
+    "export_apple.py": "a41503f408ea61a7bba105e8e7c9a2fdcaec64e6c8f46d346b488543499b88c0",
+    "apple_state.pkl": "3e451e1f3dd1fa1906b48f45b77f18b73a5c10737bfff918aac33330cec0d85c",
+    "apple_val.bin": "fde9f872cf756dc12859a160139c5e6f30011acd1fdead665abf3aa3c05c04e4",
+    "apple_native.bin": "1b6ff45cfbb740c5ba5c9812688bcb58fec7a759edc8391bae9de9d25260441a",
+    "native_val.bin": "1f1d0de24738e7cb55061bc4610fff7461e2f973c60d937158699f370605c4d3",
+    "screen.json": "4a2a5a0e60d70a39908347911dd3803285b27a692b245ddf72ba5f76ea2ce25a",
+    "freeze26.py": "588b254310132423deb33eab5f077f30eb72496102439aab8edf83fb9e7ec075",
+    "scans_val.csv": "715b8e096d85eda4493a320e02c6ccce65d64c27fc3dd78936951ab057242b7c",
+    "timing_budgets.txt": "01cdd6d21966052da6912243c8ed6bdcb4069923138a712b065df3dae3b69cfd",
+    "tail.bin": "fb6151d71849d28e593c475a72d9ee8f197a91497281780b77d0c094b80aeaa4",
+    "fresh26.py": "8e7dd7d57b3901bda5620dd349549f3bda8922bc09d146f66e37d4c62fa22d80",
+    "fast_0.bin": "bda7f8e86aa23ddfae844039c344a1ce1395983a851695e07e3762a35d2bac4c",
+    "fast_4.bin": "66838d415ae9a33d8e5f6d255cc66ab8bf5d322a61d2d318dda4b4c0fe1b2858",
+    "sketch_1.npz": "33cd9380732adb337f31ca74a41097c9c802451e9d5b03dbc8c91a0a7eef6897",
+    "sketch_4.npz": "dae9da72d39de088a42afec278fe9e92676576dbf57b97eb36d1c4a15ddc8a30",
+    "sketch_8.npz": "762369cd6121440cd216bb7b3159280efe7f2b311dfba574074aeda92d71d012",
+    "shared_1.npz": "a1fcdb4f8b1429268c53761c523730c05a05cb10bffa9c43c820b234660132f6",
+    "shared_4.npz": "b82060b82bb4faaa62c5726165979de9dfc58f5fe7d38c9d2eee302e07d12611",
+    "shared_8.npz": "4256fa34b6221b5699c31c0b7d184a0366fcc6138c9115447cb6bacfd666d05d",
+    "packed_0.bin": "c12b15ff2ad45e1eab77d9b3ae7332ca0d53ceb941b7fa3993e13fc83169e616",
+    "packed_1.bin": "26716dc964cb78439ff5ca605b40419ae72e82e82bd1521363c5dc6760b812c4",
+    "packed_2.bin": "81c27b7152cb9139f4897741d136707e3223b8395a8faf05ca1f7fb940c2e7e1",
+    "packed_3.bin": "1ffa0384c2b85f0e1ea42890a36afb12355cdeb63c439f178f1379f720f4faf7"
+  }
+}
